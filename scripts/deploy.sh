@@ -61,9 +61,14 @@ fi
 # unanswered prompt is an aborted install; and the only acceptable answer is
 # "keep the router's own configuration" anyway. --force-confdef lets dpkg take
 # its default for any other conffile, none of which this package owns.
+# --reinstall matters more than it looks. During development the version is
+# derived from the git description and does not change between builds, and apt
+# treats "same version already installed" as nothing to do — so the new
+# binaries never land, the services are never restarted, and the deploy
+# reports success having changed nothing at all.
 say "Installing"
 ssh "${SSH_OPTS[@]}" "$HOST" "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-	--allow-downgrades \
+	--allow-downgrades --reinstall \
 	-o Dpkg::Options::=--force-confold \
 	-o Dpkg::Options::=--force-confdef \
 	$remote_package" \
@@ -116,10 +121,20 @@ if [[ "$healthy" != true ]]; then
 		die "This was a first install, so there is nothing to roll back to. \
 Fix the configuration and re-run, or remove the package."
 	fi
+	# Reinstalling the version that just failed is not a rollback; saying so
+	# would be worse than useless to whoever is reading this at the time.
+	if [[ "$previous" == "$VERSION" ]]; then
+		die "The version that failed is the version that was already installed, \
+so there is nothing to roll back to. Fix it and re-run."
+	fi
 
 	warn "Rolling back to $previous"
 	if ssh "${SSH_OPTS[@]}" "$HOST" \
-		"sudo apt-get install -y --allow-downgrades $REMOTE_DIR/pi-router_${previous}_arm64.deb"; then
+		"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+		--allow-downgrades --reinstall \
+		-o Dpkg::Options::=--force-confold \
+		-o Dpkg::Options::=--force-confdef \
+		$REMOTE_DIR/pi-router_${previous}_arm64.deb"; then
 		die "Rolled back to $previous. The router should be reachable again."
 	fi
 	die "Rollback also failed. The router needs attention: \

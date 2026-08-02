@@ -42,7 +42,7 @@ read -rp "Continue? [y/N] " answer
 # reverted the site configuration along with the binaries would be a second,
 # unasked-for change at exactly the moment someone is trying to undo one.
 ssh "${SSH_OPTS[@]}" "$HOST" "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-	--allow-downgrades \
+	--allow-downgrades --reinstall \
 	-o Dpkg::Options::=--force-confold \
 	-o Dpkg::Options::=--force-confdef \
 	$target"
