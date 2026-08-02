@@ -61,7 +61,7 @@ Translate the old deployment into `site.toml`. The mapping:
 | NetworkManager `upstream-*` profiles | `[[uplink.profile]]` entries |
 | NetworkManager `downstream` profile | `[downstream]` |
 | `/etc/xray/config.json` | `[egress.xray]` (rendered from configuration) |
-| `pi-router-relay.service` | `[remote] mode = "ssh-relay"` |
+| `pi-router-relay.service` | `[remote] mode = "ssh-relay"` — converge now renders the unit |
 
 Wireless keys and the tunnel identifier go in `secrets.toml`, referenced by
 name. Read them out of the old system:
@@ -123,7 +123,38 @@ sudo routerctl status
 Then check the console: credentials present with their history, usage totals
 matching, events continuous across the cutover.
 
-### 6. Set a password and sign in
+### 6. Move remote access across
+
+The old stack ran the reverse forward as the `cloudflared` account with its
+key under `/etc/cloudflared`, authenticating to the relay host as whatever
+login account was handy. The new one runs it as `pi-router-relay` with the key
+under `/etc/pi-router`, authenticating as a dedicated account there.
+
+The key itself does not have to change — the relay host's installer authorises
+the same public key against the new account — so this is a move, not a
+reissue:
+
+```bash
+sudo install -m 0640 -o root -g pi-router-relay \
+    /etc/cloudflared/relay_ed25519 /etc/pi-router/relay_ed25519
+sudo install -m 0644 -o root -g root \
+    /etc/cloudflared/known_hosts /etc/pi-router/relay_known_hosts
+```
+
+Set `user = "pi-router-relay"` in `[remote.relay]`, run `sudo routerctl
+converge`, and the old unit can go:
+
+```bash
+sudo systemctl disable --now pi-router-relay.service   # the old one
+sudo routerctl converge                                # writes the new one
+```
+
+Both units have the same name, so converge replaces the file in place; the
+disable above is only needed if you want the forward down while you switch.
+Once the router is off the old login account, drop it from
+`RELAY_LEGACY_USERS` on the relay host and rerun its installer.
+
+### 7. Set a password and sign in
 
 The administrator password does not carry over — the hashes are not compatible,
 and rehashing would require the plaintext, which is the point of a hash.
@@ -132,7 +163,7 @@ and rehashing would require the plaintext, which is the point of a hash.
 sudo routerctl passwd
 ```
 
-### 7. Remove the old stack
+### 8. Remove the old stack
 
 Once you are satisfied, and not before:
 

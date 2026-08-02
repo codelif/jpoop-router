@@ -52,6 +52,13 @@ sudo routerctl check                # validate configuration and secrets
 
 From the workstation: `make status`, `make logs`, `make converge-check`.
 
+The relay host, if remote access is enabled, has its own two:
+
+```bash
+make vps-install VPS=relay      # apply deploy/vps/relay.env there
+make vps-status  VPS=relay      # check the whole path, hop by hop
+```
+
 ## Deploying an update
 
 ```bash

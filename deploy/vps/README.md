@@ -82,6 +82,31 @@ nothing else wrong anywhere. Seen from the relay host it is an idle sshd.
 forty-five seconds. The router's `RestartSec=15s` then reconnects on its next
 attempt.
 
+## Two things the drop-in gets right that are easy to get wrong
+
+**It closes its `Match` block.** Ubuntu puts `Include sshd_config.d/*.conf` at
+the *top* of `sshd_config`, so a drop-in that ends inside a `Match` makes
+every global setting below it conditional on this one account — including
+`Subsystem`, which is not permitted inside a `Match` at all, so sshd refuses
+to start. The file ends with `Match all`.
+
+**`RELAY_LEGACY_USERS` gets the keepalive and nothing else.** Those are
+ordinary login accounts that a previous deployment happened to use for the
+forward. Giving them the relay account's policy would repoint their
+`AuthorizedKeysFile` at the relay's single restricted key and refuse them a
+terminal — locking real people out of a host to tidy up a migration. They get
+`ClientAliveInterval` alone, which only ever disconnects a client that has
+stopped answering.
+
+## Reclaiming a stranded forward
+
+Whether the port is held tells you nothing: a session whose client vanished
+holds it exactly as a working one does, and its TCP connection stays
+`ESTABLISHED` because the kernel has not noticed yet. So the installer asks
+the question that matters — it makes a request through the port. If nothing
+answers, the forward is stranded, and it closes the session, but only when
+that session belongs to an account this deployment authorises.
+
 ## What the key can do
 
 ```

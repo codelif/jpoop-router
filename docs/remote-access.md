@@ -145,6 +145,14 @@ permanently unreachable — the one thing remote access exists to prevent.
 host, a keepalive policy that reaps other people's sessions is not ours to
 set.
 
+A session that predates the policy keeps the old, effectively infinite,
+timeout — so installing the fix does not by itself clear one that is already
+stranded. The installer therefore checks, and it checks by making a request
+through the port rather than by looking at the socket, because a stranded
+session and a working one are indistinguishable from the outside. If nothing
+answers, it closes the session; and it will only close one belonging to an
+account the deployment authorises.
+
 ### The address the connector dials does not exist
 
 The connector's ingress rule points at `https://192.168.50.1`, the router's
