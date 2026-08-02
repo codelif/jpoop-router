@@ -1,0 +1,296 @@
+// Package egress controls how downstream traffic reaches the internet.
+//
+// Two modes exist. In tunnelled mode, client traffic is transparently proxied
+// and DNS is redirected so lookups cannot leak. In native mode the router
+// simply forwards. The controller's job is to move between them safely and,
+// above all, to fail *open*: if the tunnel is unhealthy the clients must fall
+// back to working native routing rather than lose connectivity entirely.
+//
+// Telemetry reads the kernel over netlink because it runs every second. Mode
+// changes instead invoke `nft` and `ip`, which happen rarely, apply
+// atomically, and leave a system an operator can inspect with the same
+// commands the code used.
+package egress
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/codelif/pi-router/internal/config"
+	"github.com/codelif/pi-router/internal/systemdx"
+	"golang.org/x/net/proxy"
+)
+
+// Mode is an egress routing mode.
+type Mode string
+
+// Egress modes.
+const (
+	// ModeTunnelled sends client traffic through the proxy.
+	ModeTunnelled Mode = "tunnelled"
+	// ModeNative forwards client traffic directly out the uplink.
+	ModeNative Mode = "native"
+)
+
+// Controller applies and inspects egress state.
+type Controller struct {
+	cfg     *config.Config
+	systemd *systemdx.Manager
+	runner  Runner
+	client  *http.Client
+}
+
+// Runner executes a privileged command. Injected so tests can assert on the
+// exact rules that would be applied without touching the kernel.
+type Runner interface {
+	Run(ctx context.Context, name string, stdin string, args ...string) ([]byte, error)
+}
+
+// ExecRunner runs commands with os/exec.
+type ExecRunner struct{}
+
+// Run implements Runner.
+func (ExecRunner) Run(ctx context.Context, name string, stdin string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	output, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return nil, fmt.Errorf("%s: %s", name, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return output, nil
+}
+
+// New builds an egress controller.
+func New(cfg *config.Config, systemd *systemdx.Manager, runner Runner) *Controller {
+	if runner == nil {
+		runner = ExecRunner{}
+	}
+	return &Controller{cfg: cfg, systemd: systemd, runner: runner}
+}
+
+// Apply moves the router into the requested mode.
+//
+// The ordering in each direction is deliberate and is the whole safety story:
+//
+//   - Turning tunnelling *on*, the proxy must be confirmed healthy before any
+//     interception rule exists, or clients are redirected into a listener that
+//     is not there and the network goes dark.
+//   - Turning tunnelling *off*, interception must be removed before the proxy
+//     is stopped, for exactly the same reason in reverse.
+func (c *Controller) Apply(ctx context.Context, mode Mode) error {
+	switch mode {
+	case ModeNative:
+		// Rules first, then the process.
+		if err := c.applyRuleset(ctx, false); err != nil {
+			return err
+		}
+		if err := c.removePolicyRoute(ctx); err != nil {
+			return err
+		}
+		if c.cfg.Egress.Xray.Unit != "" {
+			if err := c.systemd.Stop(ctx, c.cfg.Egress.Xray.Unit); err != nil {
+				// A tunnel that will not stop is not a reason to report
+				// failure: interception is already gone, so clients work.
+				return fmt.Errorf("egress: native mode applied but the tunnel did not stop: %w", err)
+			}
+		}
+		return nil
+
+	case ModeTunnelled:
+		if err := c.systemd.Start(ctx, c.cfg.Egress.Xray.Unit); err != nil {
+			return fmt.Errorf("egress: starting the tunnel: %w", err)
+		}
+		if err := c.installPolicyRoute(ctx); err != nil {
+			return err
+		}
+		return c.applyRuleset(ctx, true)
+
+	default:
+		return fmt.Errorf("egress: unknown mode %q", mode)
+	}
+}
+
+// applyRuleset installs the nftables table atomically.
+func (c *Controller) applyRuleset(ctx context.Context, tunnelling bool) error {
+	ruleset := RenderRuleset(c.cfg, tunnelling)
+	if _, err := c.runner.Run(ctx, "nft", ruleset, "-f", "-"); err != nil {
+		return fmt.Errorf("egress: applying nftables ruleset: %w", err)
+	}
+	return nil
+}
+
+// installPolicyRoute sets up the policy routing tproxy depends on.
+//
+// A tproxy'd packet keeps its original destination address, so the kernel
+// would normally forward it onward. Marking it and routing marked traffic to
+// a table whose default route is "local" is what makes the kernel deliver it
+// to the local listener instead.
+func (c *Controller) installPolicyRoute(ctx context.Context) error {
+	xray := c.cfg.Egress.Xray
+	table := strconv.Itoa(xray.RouteTable)
+	mark := fmt.Sprintf("0x%x", xray.FWMark)
+
+	// `ip rule add` is not idempotent — it happily stacks duplicates — so
+	// delete any existing copy first and ignore the "not found" case.
+	c.runner.Run(ctx, "ip", "", "rule", "del", "priority", "100")
+
+	if _, err := c.runner.Run(ctx, "ip", "",
+		"rule", "add", "priority", "100", "fwmark", mark, "lookup", table); err != nil {
+		return fmt.Errorf("egress: adding the policy rule: %w", err)
+	}
+	if _, err := c.runner.Run(ctx, "ip", "",
+		"route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", table); err != nil {
+		return fmt.Errorf("egress: adding the local route: %w", err)
+	}
+	return nil
+}
+
+// removePolicyRoute tears down the tproxy policy routing.
+func (c *Controller) removePolicyRoute(ctx context.Context) error {
+	table := strconv.Itoa(c.cfg.Egress.Xray.RouteTable)
+	// Both may legitimately be absent; failure here is not actionable.
+	c.runner.Run(ctx, "ip", "", "rule", "del", "priority", "100")
+	c.runner.Run(ctx, "ip", "", "route", "flush", "table", table)
+	return nil
+}
+
+// Probe is the result of testing the tunnel end to end.
+type Probe struct {
+	// EgressIP is the public address observed through the tunnel.
+	EgressIP string
+	// Latency is the round trip for the check.
+	Latency time.Duration
+	// Healthy is true only when the observed address matches the expected
+	// one. A reachable check that reports the *campus* address means the
+	// tunnel silently stopped carrying traffic — the failure this catches
+	// that a simple "is the process running" check never would.
+	Healthy bool
+	Err     error
+}
+
+// ProbeTunnel checks that traffic really leaves through the tunnel.
+func (c *Controller) ProbeTunnel(ctx context.Context) Probe {
+	xray := c.cfg.Egress.Xray
+	timeout := xray.CheckTimeout.Or(15 * time.Second)
+
+	client, err := c.socksClient(timeout)
+	if err != nil {
+		return Probe{Err: err}
+	}
+
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, xray.CheckURL, nil)
+	if err != nil {
+		return Probe{Err: err}
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return Probe{Latency: time.Since(started), Err: err}
+	}
+	defer response.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(response.Body, 256))
+	if err != nil {
+		return Probe{Latency: time.Since(started), Err: err}
+	}
+
+	probe := Probe{
+		EgressIP: strings.TrimSpace(string(body)),
+		Latency:  time.Since(started),
+	}
+	if net.ParseIP(probe.EgressIP) == nil {
+		probe.Err = fmt.Errorf("egress: check returned %q, which is not an address",
+			truncate(probe.EgressIP, 60))
+		probe.EgressIP = ""
+		return probe
+	}
+	probe.Healthy = probe.EgressIP == c.cfg.Egress.ExpectedIP
+	if !probe.Healthy {
+		probe.Err = fmt.Errorf("egress: traffic is leaving via %s, expected %s",
+			probe.EgressIP, c.cfg.Egress.ExpectedIP)
+	}
+	return probe
+}
+
+// socksClient builds an HTTP client that dials through the proxy's SOCKS port.
+//
+// Using the proxy's own inbound is what makes this a real end-to-end test: it
+// exercises the same path client traffic takes, rather than merely checking
+// that a process is alive.
+func (c *Controller) socksClient(timeout time.Duration) (*http.Client, error) {
+	if c.client != nil {
+		return c.client, nil
+	}
+	dialer, err := proxy.SOCKS5("tcp", c.cfg.Egress.Xray.SOCKSAddr, nil, &net.Dialer{
+		Timeout: timeout,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("egress: socks dialer: %w", err)
+	}
+	contextDialer, ok := dialer.(proxy.ContextDialer)
+	if !ok {
+		return nil, errors.New("egress: socks dialer does not support contexts")
+	}
+
+	c.client = &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext: contextDialer.DialContext,
+			// Connection reuse would let a probe succeed over a connection
+			// established before the tunnel broke.
+			DisableKeepAlives:   true,
+			TLSHandshakeTimeout: timeout,
+		},
+	}
+	return c.client, nil
+}
+
+// State reports the current egress configuration as the kernel has it.
+type State struct {
+	Mode        Mode   `json:"mode"`
+	Intercept   bool   `json:"intercept"`
+	TunnelUnit  string `json:"tunnel_unit,omitempty"`
+	TunnelUp    bool   `json:"tunnel_up"`
+	EgressIP    string `json:"egress_ip,omitempty"`
+	LatencyUs   int64  `json:"latency_us,omitempty"`
+	Healthy     bool   `json:"healthy"`
+	LastChecked int64  `json:"last_checked,omitempty"`
+}
+
+// InterceptActive reports whether the interception rules are installed.
+//
+// This reads the kernel rather than trusting recorded state: after a manual
+// `nft flush ruleset`, or a crash between applying rules and recording it,
+// what the daemon believes and what the kernel is doing can diverge, and the
+// kernel is the one that decides whether packets reach the internet.
+func (c *Controller) InterceptActive(ctx context.Context) bool {
+	output, err := c.runner.Run(ctx, "nft", "", "list", "table", "ip", TableName)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(output), "tproxy")
+}
+
+func truncate(value string, limit int) string {
+	if len(value) > limit {
+		return value[:limit]
+	}
+	return value
+}

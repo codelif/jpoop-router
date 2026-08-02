@@ -1,0 +1,218 @@
+package egress
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/codelif/pi-router/internal/config"
+)
+
+func testConfig(t *testing.T) *config.Config {
+	t.Helper()
+	cfg, err := config.Parse([]byte(`
+version = 1
+
+[downstream]
+interface = "eth0"
+cidr = "192.168.50.1/24"
+
+[uplink]
+interface = "wlan0"
+
+[[uplink.profile]]
+name = "ap"
+ssid = "AP1207"
+security = "none"
+
+[captive]
+driver = "none"
+
+[egress]
+mode = "xray"
+expected_ip = "203.0.113.10"
+
+[egress.xray]
+server = "tunnel.example.net"
+secret_ref = "xray.uuid"
+block_quic = true
+
+[web]
+listen = "192.168.50.1:443"
+`))
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	return cfg
+}
+
+func TestRenderRulesetTunnelled(t *testing.T) {
+	ruleset := RenderRuleset(testConfig(t), true)
+
+	// The table is replaced wholesale in one atomic apply. A partial ruleset
+	// would send clients into a listener that may not exist.
+	if !strings.HasPrefix(ruleset, "destroy table ip "+TableName) {
+		t.Error("the ruleset must begin by destroying the previous table")
+	}
+
+	for _, want := range []string{
+		"tproxy ip to 192.168.50.1:12345",
+		"meta mark set 0x1",
+		"redirect to :1053",
+		"ip daddr @bypass counter return",
+		"reject with icmp type port-unreachable",
+	} {
+		if !strings.Contains(ruleset, want) {
+			t.Errorf("ruleset is missing %q:\n%s", want, ruleset)
+		}
+	}
+
+	// DNS must return before the tproxy rules: it is already redirected in
+	// the nat hook, and tproxying it as well would send it somewhere with no
+	// resolver listening.
+	dnsReturn := strings.Index(ruleset, "th dport 53 counter return")
+	tproxy := strings.Index(ruleset, "meta l4proto tcp counter tproxy")
+	if dnsReturn < 0 || tproxy < 0 || dnsReturn > tproxy {
+		t.Error("the DNS return rule must precede the tproxy rules")
+	}
+
+	// Bypass must be evaluated before tproxy, or LAN and uplink-subnet
+	// traffic gets tunnelled and the tunnel's own packets can loop.
+	bypass := strings.Index(ruleset, "ip daddr @bypass")
+	if bypass < 0 || bypass > tproxy {
+		t.Error("the bypass rule must precede the tproxy rules")
+	}
+
+	// The uplink's own /12 must be bypassed, or the tunnel cannot reach its
+	// server.
+	if !strings.Contains(ruleset, "172.16.0.0/12") {
+		t.Error("the bypass set should include the special-use ranges")
+	}
+}
+
+func TestRenderRulesetNative(t *testing.T) {
+	ruleset := RenderRuleset(testConfig(t), false)
+
+	// Native mode must contain no interception at all: this is the fail-open
+	// path, and any leftover rule would keep clients pointed at a proxy that
+	// is about to stop.
+	for _, forbidden := range []string{"tproxy", "redirect to", "@bypass"} {
+		if strings.Contains(ruleset, forbidden) {
+			t.Errorf("native ruleset must not contain %q:\n%s", forbidden, ruleset)
+		}
+	}
+
+	// Accounting is the router's own bookkeeping and survives both modes.
+	if !strings.Contains(ruleset, "client_upload") ||
+		!strings.Contains(ruleset, "client_download") {
+		t.Error("per-client accounting should exist in native mode too")
+	}
+}
+
+func TestRenderRulesetRespectsBlockQUIC(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Egress.Xray.BlockQUIC = false
+
+	ruleset := RenderRuleset(cfg, true)
+	if strings.Contains(ruleset, "udp dport 443") {
+		t.Error("QUIC should not be rejected when block_quic is disabled")
+	}
+}
+
+// recordingRunner captures commands instead of running them.
+type recordingRunner struct {
+	calls  []call
+	output map[string]string
+	fail   map[string]error
+}
+
+type call struct {
+	name  string
+	args  []string
+	stdin string
+}
+
+func (r *recordingRunner) Run(_ context.Context, name string, stdin string, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, call{name: name, args: args, stdin: stdin})
+	key := name + " " + strings.Join(args, " ")
+	if err, ok := r.fail[key]; ok {
+		return nil, err
+	}
+	return []byte(r.output[key]), nil
+}
+
+func (r *recordingRunner) commandOrder() []string {
+	var order []string
+	for _, c := range r.calls {
+		order = append(order, c.name+" "+strings.Join(c.args, " "))
+	}
+	return order
+}
+
+func TestInstallPolicyRouteIsIdempotent(t *testing.T) {
+	runner := &recordingRunner{}
+	controller := New(testConfig(t), nil, runner)
+
+	if err := controller.installPolicyRoute(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// `ip rule add` stacks duplicates rather than replacing, so repeated
+	// converges would accumulate identical rules forever. The delete first is
+	// what keeps it idempotent.
+	order := runner.commandOrder()
+	if len(order) < 3 {
+		t.Fatalf("expected at least 3 commands, got %v", order)
+	}
+	if !strings.HasPrefix(order[0], "ip rule del") {
+		t.Errorf("first command = %q, want a rule delete", order[0])
+	}
+	if !strings.Contains(order[1], "rule add priority 100 fwmark 0x1 lookup 100") {
+		t.Errorf("second command = %q", order[1])
+	}
+	if !strings.Contains(order[2], "route replace local 0.0.0.0/0 dev lo table 100") {
+		t.Errorf("third command = %q", order[2])
+	}
+}
+
+func TestInterceptActiveReadsTheKernel(t *testing.T) {
+	// What the daemon believes and what the kernel is doing can diverge after
+	// a manual flush or a crash mid-apply, and the kernel is what decides
+	// whether packets reach the internet.
+	runner := &recordingRunner{output: map[string]string{
+		"nft list table ip " + TableName: "table ip pi_router { chain tproxy { tproxy ip to ... } }",
+	}}
+	controller := New(testConfig(t), nil, runner)
+	if !controller.InterceptActive(t.Context()) {
+		t.Error("interception should be detected when tproxy rules are present")
+	}
+
+	runner = &recordingRunner{output: map[string]string{
+		"nft list table ip " + TableName: "table ip pi_router { chain accounting { } }",
+	}}
+	controller = New(testConfig(t), nil, runner)
+	if controller.InterceptActive(t.Context()) {
+		t.Error("interception should not be detected without tproxy rules")
+	}
+}
+
+func TestApplyRulesetIsPipedToNft(t *testing.T) {
+	runner := &recordingRunner{}
+	controller := New(testConfig(t), nil, runner)
+
+	if err := controller.applyRuleset(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.calls) != 1 {
+		t.Fatalf("expected one nft call, got %d", len(runner.calls))
+	}
+	got := runner.calls[0]
+	if got.name != "nft" || strings.Join(got.args, " ") != "-f -" {
+		t.Errorf("command = %s %v, want nft -f -", got.name, got.args)
+	}
+	// Passing the ruleset on stdin rather than via a temporary file keeps the
+	// whole change atomic and leaves nothing on disk to go stale.
+	if !strings.Contains(got.stdin, "tproxy") {
+		t.Error("the ruleset should be delivered on stdin")
+	}
+}
