@@ -1,0 +1,167 @@
+/*
+ * Console styling.
+ *
+ * Dark-first, because this is an instrument panel that is usually open in a
+ * background tab, not a page anyone browses to. Light mode is a selected set of
+ * values rather than an inversion.
+ *
+ * Colour roles come from a validated palette: the two chart series are
+ * categorical slots 1 and 2, and every status colour is reserved — a status
+ * hue never doubles as a series, and a series hue never signals health.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --surface-0: #0d0d0f; /* page plane */
+  --surface-1: #141416; /* cards, chart surface */
+  --surface-2: #1b1b1e; /* raised: inputs, hover */
+  --surface-3: #232327; /* selected */
+
+  /* Ink */
+  --ink-1: #f4f4f2;
+  --ink-2: #b9b8b2;
+  --ink-3: #8a8983;
+
+  /* Lines */
+  --line: #26262a;
+  --line-strong: #33333a;
+
+  /* Chart series — categorical slots 1 and 2, validated for this surface */
+  --series-1: #3987e5; /* download */
+  --series-2: #d95926; /* upload */
+
+  /* Status — reserved, never used for a series */
+  --good: #0ca30c;
+  --warning: #fab219;
+  --serious: #ec835a;
+  --critical: #d03b3b;
+
+  --accent: var(--series-1);
+
+  --radius: 6px;
+  --radius-sm: 4px;
+
+  --font: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
+
+  --rail: 200px;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --surface-0: #f4f4f2;
+  --surface-1: #ffffff;
+  --surface-2: #f7f7f5;
+  --surface-3: #ececea;
+
+  --ink-1: #101012;
+  --ink-2: #4e4e52;
+  --ink-3: #77777c;
+
+  --line: #e2e2de;
+  --line-strong: #cdcdc8;
+
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) {
+    color-scheme: light;
+
+    --surface-0: #f4f4f2;
+    --surface-1: #ffffff;
+    --surface-2: #f7f7f5;
+    --surface-3: #ececea;
+
+    --ink-1: #101012;
+    --ink-2: #4e4e52;
+    --ink-3: #77777c;
+
+    --line: #e2e2de;
+    --line-strong: #cdcdc8;
+
+    --series-1: #2a78d6;
+    --series-2: #eb6834;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+}
+
+body {
+  background: var(--surface-0);
+  color: var(--ink-1);
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+#app {
+  min-height: 100%;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: var(--accent);
+}
+
+/* Numbers that stack vertically must align; standalone display numbers use
+   proportional figures, where tabular spacing looks loose. */
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--accent) 35%, transparent);
+}
+
+/* Focus is always visible: this is an admin console reached by keyboard as
+   often as by pointer. */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* Scrollbars, restrained. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

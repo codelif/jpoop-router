@@ -130,7 +130,10 @@ func NewServer(opts ServerOptions) (*Server, error) {
 
 	mode := os.FileMode(0o600)
 	if opts.GroupID > 0 {
-		if err := os.Chown(opts.Path, 0, opts.GroupID); err != nil {
+		// Only the group changes. The owner is already whoever bound the
+		// socket — root in production — and passing an explicit uid would
+		// require privileges we do not need and may not have.
+		if err := os.Chown(opts.Path, -1, opts.GroupID); err != nil {
 			listener.Close()
 			return nil, fmt.Errorf("ipc: setting socket group: %w", err)
 		}

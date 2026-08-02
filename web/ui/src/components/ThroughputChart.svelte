@@ -1,0 +1,269 @@
+<script>
+  import { bitrate, clockTime } from '../lib/format.js';
+
+  /**
+   * Live WAN throughput: download and upload against one shared axis.
+   *
+   * Both series are bits per second, so they belong on the same scale — a
+   * second y-axis would invent a relationship between them that the data does
+   * not contain. Upload on this link is roughly a tenth of download, and the
+   * chart showing that honestly is the point.
+   */
+  let { points = [], height = 190 } = $props();
+
+  const WIDTH = 1000;
+  const PAD = { top: 12, right: 12, bottom: 20, left: 52 };
+
+  let hover = $state(null);
+  let svg;
+
+  const plot = $derived.by(() => {
+    const width = WIDTH - PAD.left - PAD.right;
+    const plotHeight = height - PAD.top - PAD.bottom;
+
+    if (points.length < 2) {
+      return { empty: true, width, plotHeight };
+    }
+
+    const rx = points.map((p) => Number(p.rx_bps) || 0);
+    const tx = points.map((p) => Number(p.tx_bps) || 0);
+
+    // A floor on the ceiling keeps an idle link from rendering as violent
+    // noise amplified from a handful of stray bytes.
+    const peak = Math.max(...rx, ...tx, 64_000);
+    const ceiling = niceCeiling(peak);
+
+    const x = (i) => PAD.left + (i / (points.length - 1)) * width;
+    const y = (value) => PAD.top + plotHeight - (value / ceiling) * plotHeight;
+
+    const line = (values) =>
+      values.map((v, i) => `${i === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('');
+    const area = (values) =>
+      `${line(values)}L${x(values.length - 1).toFixed(1)},${PAD.top + plotHeight}L${PAD.left},${PAD.top + plotHeight}Z`;
+
+    return {
+      empty: false,
+      width,
+      plotHeight,
+      ceiling,
+      x,
+      y,
+      rxLine: line(rx),
+      rxArea: area(rx),
+      txLine: line(tx),
+      txArea: area(tx),
+      // Four gridlines including zero: enough to read magnitude, few enough
+      // to stay recessive.
+      ticks: [0, 0.25, 0.5, 0.75, 1].map((fraction) => ({
+        value: ceiling * fraction,
+        y: PAD.top + plotHeight - fraction * plotHeight,
+      })),
+    };
+  });
+
+  /** Rounds a peak up to a clean 1/2/5 × 10ⁿ so axis labels read well. */
+  function niceCeiling(value) {
+    const magnitude = 10 ** Math.floor(Math.log10(value));
+    const normalised = value / magnitude;
+    const step = normalised <= 1 ? 1 : normalised <= 2 ? 2 : normalised <= 5 ? 5 : 10;
+    return step * magnitude;
+  }
+
+  function onMove(event) {
+    if (plot.empty || !svg) return;
+    const box = svg.getBoundingClientRect();
+    const ratio = (event.clientX - box.left) / box.width;
+    const index = Math.round(ratio * WIDTH - PAD.left) / (WIDTH - PAD.left - PAD.right);
+    const i = Math.round(index * (points.length - 1));
+    if (i >= 0 && i < points.length) hover = i;
+  }
+</script>
+
+<div class="wrap">
+  <div class="legend">
+    <span class="key"><i style="background: var(--series-1)"></i>Download</span>
+    <span class="key"><i style="background: var(--series-2)"></i>Upload</span>
+  </div>
+
+  <svg
+    bind:this={svg}
+    viewBox="0 0 {WIDTH} {height}"
+    preserveAspectRatio="none"
+    role="img"
+    aria-label="WAN throughput over the last fifteen minutes"
+    onmousemove={onMove}
+    onmouseleave={() => (hover = null)}
+  >
+    {#if plot.empty}
+      <text x={WIDTH / 2} y={height / 2} class="empty" text-anchor="middle">
+        Waiting for samples
+      </text>
+    {:else}
+      {#each plot.ticks as tick}
+        <line
+          x1={PAD.left}
+          x2={WIDTH - PAD.right}
+          y1={tick.y}
+          y2={tick.y}
+          class="grid"
+          vector-effect="non-scaling-stroke"
+        />
+        <text x={PAD.left - 8} y={tick.y + 3} class="tick" text-anchor="end">
+          {bitrate(tick.value)}
+        </text>
+      {/each}
+
+      <path d={plot.rxArea} fill="var(--series-1)" opacity="0.1" />
+      <path d={plot.txArea} fill="var(--series-2)" opacity="0.1" />
+      <path
+        d={plot.rxLine}
+        fill="none"
+        stroke="var(--series-1)"
+        stroke-width="2"
+        stroke-linejoin="round"
+        vector-effect="non-scaling-stroke"
+      />
+      <path
+        d={plot.txLine}
+        fill="none"
+        stroke="var(--series-2)"
+        stroke-width="2"
+        stroke-linejoin="round"
+        vector-effect="non-scaling-stroke"
+      />
+
+      {#if hover !== null && points[hover]}
+        <line
+          x1={plot.x(hover)}
+          x2={plot.x(hover)}
+          y1={PAD.top}
+          y2={PAD.top + plot.plotHeight}
+          class="crosshair"
+          vector-effect="non-scaling-stroke"
+        />
+        <!-- 2px surface ring keeps the markers legible where the two series
+             cross each other. -->
+        <circle
+          cx={plot.x(hover)}
+          cy={plot.y(points[hover].rx_bps || 0)}
+          r="4"
+          fill="var(--series-1)"
+          stroke="var(--surface-1)"
+          stroke-width="2"
+        />
+        <circle
+          cx={plot.x(hover)}
+          cy={plot.y(points[hover].tx_bps || 0)}
+          r="4"
+          fill="var(--series-2)"
+          stroke="var(--surface-1)"
+          stroke-width="2"
+        />
+      {/if}
+    {/if}
+  </svg>
+
+  {#if hover !== null && points[hover]}
+    <div
+      class="tip"
+      style="left: {((plot.x(hover) / WIDTH) * 100).toFixed(2)}%"
+      role="status"
+    >
+      <span class="tip-time tnum">{clockTime(points[hover].at)}</span>
+      <span class="tip-row">
+        <i style="background: var(--series-1)"></i>
+        <span class="tnum">{bitrate(points[hover].rx_bps || 0)}</span>
+      </span>
+      <span class="tip-row">
+        <i style="background: var(--series-2)"></i>
+        <span class="tnum">{bitrate(points[hover].tx_bps || 0)}</span>
+      </span>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .wrap {
+    position: relative;
+  }
+
+  svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+
+  .grid {
+    stroke: var(--line);
+    stroke-width: 1;
+  }
+
+  .crosshair {
+    stroke: var(--line-strong);
+    stroke-width: 1;
+  }
+
+  .tick,
+  .empty {
+    fill: var(--ink-3);
+    font-size: 9px;
+    font-family: var(--font);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .empty {
+    font-size: 11px;
+  }
+
+  .legend {
+    display: flex;
+    gap: 14px;
+    margin-bottom: 6px;
+  }
+
+  .key {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    /* Legend text wears an ink token; the swatch beside it carries identity. */
+    color: var(--ink-2);
+    font-size: 11px;
+  }
+
+  .key i,
+  .tip-row i {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    display: inline-block;
+    flex: none;
+  }
+
+  .tip {
+    position: absolute;
+    top: 8px;
+    transform: translateX(-50%);
+    background: var(--surface-2);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    padding: 6px 8px;
+    display: grid;
+    gap: 3px;
+    pointer-events: none;
+    font-size: 11px;
+    white-space: nowrap;
+    z-index: 2;
+  }
+
+  .tip-time {
+    color: var(--ink-3);
+    font-size: 10px;
+  }
+
+  .tip-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--ink-1);
+  }
+</style>

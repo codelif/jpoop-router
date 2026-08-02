@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,6 +33,8 @@ type Daemon struct {
 	store   *store.Store
 	log     *slog.Logger
 	version string
+	// consoleUser is the only non-root account allowed on the control socket.
+	consoleUser string
 
 	systemd    *systemdx.Manager
 	egress     *egress.Controller
@@ -54,6 +57,11 @@ type Options struct {
 	Secrets *config.Secrets
 	Version string
 	Logger  *slog.Logger
+
+	// ConsoleUser is the account permitted on the control socket. Empty means
+	// the packaged default. Overriding it exists for development, where the
+	// console runs as the developer rather than as a system account.
+	ConsoleUser string
 }
 
 // New builds and wires the daemon.
@@ -76,12 +84,13 @@ func New(ctx context.Context, opts Options) (*Daemon, error) {
 	}
 
 	d := &Daemon{
-		cfg:     opts.Config,
-		secrets: opts.Secrets,
-		store:   database,
-		log:     logger,
-		version: opts.Version,
-		limiter: auth.NewLimiter(opts.Config.Web.RateLimit),
+		cfg:         opts.Config,
+		secrets:     opts.Secrets,
+		store:       database,
+		log:         logger,
+		version:     opts.Version,
+		limiter:     auth.NewLimiter(opts.Config.Web.RateLimit),
+		consoleUser: cmp.Or(opts.ConsoleUser, ConsoleUser),
 	}
 
 	if d.systemd, err = systemdx.Connect(ctx); err != nil {
@@ -152,9 +161,9 @@ func (d *Daemon) startControlSocket() error {
 	allowed := map[uint32]string{}
 	groupID := 0
 
-	if account, err := user.Lookup(ConsoleUser); err == nil {
+	if account, err := user.Lookup(d.consoleUser); err == nil {
 		if uid, err := strconv.ParseUint(account.Uid, 10, 32); err == nil {
-			allowed[uint32(uid)] = ConsoleUser
+			allowed[uint32(uid)] = d.consoleUser
 		}
 		if gid, err := strconv.Atoi(account.Gid); err == nil {
 			groupID = gid
@@ -163,7 +172,7 @@ func (d *Daemon) startControlSocket() error {
 		// Before the package's postinst has created the account this is
 		// expected; the daemon still runs, root-only.
 		d.log.Warn("the console account does not exist; the socket will be root-only",
-			"user", ConsoleUser)
+			"user", d.consoleUser)
 	}
 
 	server, err := ipc.NewServer(ipc.ServerOptions{

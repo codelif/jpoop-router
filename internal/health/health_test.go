@@ -356,6 +356,27 @@ func TestSubscribeReceivesNotifications(t *testing.T) {
 	}
 }
 
+func TestRequestedModeDefaultsToConfiguration(t *testing.T) {
+	h := newHarness(t, nil)
+	h.supervisor.cfg.Egress.Mode = "native"
+
+	// Until an operator chooses, the configured mode governs. A seeded
+	// database row here would mean a site configured for direct routing came
+	// up tunnelled on its first boot, ignoring its own configuration.
+	if got := h.supervisor.requestedMode(h.ctx); got != "native" {
+		t.Errorf("requested mode = %q, want the configured %q", got, "native")
+	}
+
+	// Once chosen, the operator's selection persists over the configured
+	// default — that is the whole point of storing it.
+	if err := h.supervisor.SetMode(h.ctx, "xray", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.supervisor.requestedMode(h.ctx); got != "xray" {
+		t.Errorf("requested mode after SetMode = %q, want xray", got)
+	}
+}
+
 func TestOutcomeToStatusMapping(t *testing.T) {
 	for outcome, want := range map[captive.Outcome]string{
 		captive.OutcomeQuotaExceeded: store.StatusQuotaExceeded,

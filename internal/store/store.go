@@ -213,7 +213,12 @@ var migrations = []migration{
 				temperature_mc INTEGER
 			)`,
 
-			`INSERT INTO settings(key, value) VALUES ('egress_mode', 'xray')`,
+			// Deliberately no seed row for egress_mode. The settings table
+			// records what an *operator* chose; seeding it here would make
+			// the database shadow the configured default forever, so a site
+			// configured for direct routing would come up tunnelled on its
+			// very first boot. Absence means "nobody has chosen", and the
+			// supervisor falls back to the configured mode.
 		},
 	},
 }

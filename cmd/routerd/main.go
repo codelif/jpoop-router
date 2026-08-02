@@ -33,6 +33,8 @@ func main() {
 		configPath  = flag.String("config", "/etc/pi-router/router.toml", "site configuration file")
 		logLevel    = flag.String("log-level", "info", "log level: debug, info, warn, error")
 		showVersion = flag.Bool("version", false, "print the version and exit")
+		consoleUser = flag.String("console-user", routerdaemon.ConsoleUser,
+			"account permitted on the control socket")
 	)
 	flag.Parse()
 
@@ -44,13 +46,13 @@ func main() {
 	logger := newLogger(*logLevel)
 	slog.SetDefault(logger)
 
-	if err := run(logger, *configPath); err != nil {
+	if err := run(logger, *configPath, *consoleUser); err != nil {
 		logger.Error("routerd is exiting", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(logger *slog.Logger, configPath string) error {
+func run(logger *slog.Logger, configPath, consoleUser string) error {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
@@ -73,10 +75,11 @@ func run(logger *slog.Logger, configPath string) error {
 	defer stop()
 
 	service, err := routerdaemon.New(ctx, routerdaemon.Options{
-		Config:  cfg,
-		Secrets: secrets,
-		Version: version,
-		Logger:  logger,
+		Config:      cfg,
+		Secrets:     secrets,
+		Version:     version,
+		Logger:      logger,
+		ConsoleUser: consoleUser,
 	})
 	if err != nil {
 		return err
