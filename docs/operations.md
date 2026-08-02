@@ -174,6 +174,51 @@ sudo deploy/vps/status.sh
 This is the failure [remote-access.md](remote-access.md) covers at length; the
 permanent fix is the ssh keepalive policy the relay installer writes.
 
+### The clock is wrong
+
+A Raspberry Pi has no battery-backed clock, so every boot starts from whatever
+systemd last recorded and stays wrong until something corrects it. On a network
+that blocks outbound UDP/123 — which captive campus networks routinely do —
+nothing ever does, and the router runs indefinitely hours out. That misfiles
+traffic accounting, timestamps the event log wrongly, expires console sessions
+at the wrong moment, and eventually breaks certificate validation.
+
+```bash
+timedatectl                       # "System clock synchronized" is the answer
+timedatectl show-timesync --all   # which server, and whether it replied
+```
+
+With `time.mode = "tunnelled"`, NTP travels the one path this kind of network
+does allow. The chain is worth knowing when it breaks:
+
+```
+timesyncd → 127.0.0.2:123 → nft dnat → 127.0.0.1:11123 → xray → tunnel → time.cloudflare.com:123
+```
+
+Each hop can be checked:
+
+```bash
+sudo nft list chain ip pi_router ntp_output      # counters should climb
+sudo journalctl -u xray | grep ntp-in            # "accepted udp:...:123 [ntp-in-0 -> tunnel]"
+sudo journalctl -u systemd-timesyncd -n 20
+```
+
+No counters means timesyncd is not sending: check the drop-in names addresses
+and not `host:port`, because it reads a port suffix as part of a hostname and
+then syncs with nothing at all, silently. Counters but no xray line means the
+tunnel is down — the clock will catch up on its own once it returns.
+
+If the tunnel is unavailable for a long time and the clock must be corrected
+now, take it from any authenticated source:
+
+```bash
+sudo date -u -s "$(curl -sI https://api.ipify.org | sed -n 's/^[Dd]ate: //p')"
+```
+
+Use HTTPS, not HTTP: a plain `Date` header on a WEP segment is settable by
+anyone nearby, and a clock an attacker controls is worse than one that is
+merely wrong.
+
 ### Locked out of the console
 
 From a shell on the router:

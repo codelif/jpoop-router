@@ -135,7 +135,7 @@ Everything on the one-second path reads the kernel directly:
 |---|---|
 | Interface counters | rtnetlink (`Stats64`, so no 4 GiB wrap) |
 | Wireless signal, rate, BSSID | nl80211 |
-| Per-device traffic | nftables counter maps, read as JSON |
+| Per-device traffic | nftables dynamic sets with counters, read as JSON |
 | DHCP leases | inotify on the lease directory |
 | Unit states | systemd D-Bus |
 | Temperature, load, memory | `/proc`, `/sys`, cached where it changes slowly |
@@ -146,9 +146,11 @@ inode-based watch on the first update.
 
 ### Per-device accounting
 
-Two nftables maps in the forward hook, one keyed on source address and one on
-destination, give exact per-device byte counts for free — the kernel already
-sees every forwarded packet. Counters are keyed by address; the database is
+Two nftables dynamic sets in the forward hook, one keyed on source address and
+one on destination, give exact per-device byte counts for free — the kernel
+already sees every forwarded packet. Sets carrying a counter statement, not
+maps to a counter datatype: the latter reads more naturally and the kernel
+rejects it outright. Counters are keyed by address; the database is
 keyed by MAC, because addresses churn while devices do not.
 
 A counter that moves backwards means the ruleset was reloaded (which happens on
@@ -197,6 +199,32 @@ JSON API and a server-sent-events stream.
   no inline styles, no external origins. The UI is compiled and embedded
   precisely so that no CDN is needed — a CDN would require loosening the policy
   that makes an XSS here unexploitable.
+
+## The clock
+
+A Raspberry Pi has no battery-backed clock, and this campus blocks outbound
+UDP/123 — every NTP server, public or local, times out. The result is a router
+that boots hours out of date and never corrects itself, quietly misfiling the
+accounting and event history the rest of this system exists to keep honest.
+
+The tunnel is the way out, because its exit can reach NTP even though this
+network cannot. Each configured server is published on its own loopback
+address, which a rule in the nat output hook redirects to a fixed-destination
+inbound on the tunnel:
+
+```
+timesyncd → 127.0.0.2:123 → nft → 127.0.0.1:11123 → tunnel → time.cloudflare.com:123
+```
+
+The loopback aliases exist because systemd-timesyncd takes hostnames with no
+port: give it `127.0.0.1:11123` and it treats the whole string as a name to
+resolve, finds nothing, and reports no error. Addresses on the standard port
+sidestep that, and cost two redirect rules rather than granting the tunnel
+process CAP_NET_BIND_SERVICE.
+
+This is the router's own traffic, so the redirect is in the output hook.
+Client traffic is intercepted in prerouting, which locally generated packets
+never traverse.
 
 ## Configuration
 

@@ -30,14 +30,14 @@ type ClientRates struct {
 	Tx    int64
 }
 
-// ClientMeter measures per-device traffic using nftables counter maps.
+// ClientMeter measures per-device traffic using nftables counter sets.
 //
 // The kernel already sees every forwarded packet, so a counter keyed on the
 // downstream address costs essentially nothing and is exact. The alternative —
 // sampling conntrack or parsing per-flow accounting from userspace — is both
 // heavier and lossy for short flows.
 //
-// Two maps are used because a single counter cannot distinguish direction:
+// Two sets are used because a single counter cannot distinguish direction:
 // one is keyed on the source address for upload, the other on the destination
 // for download.
 type ClientMeter struct {
@@ -96,7 +96,7 @@ type nftJSON struct {
 	} `json:"nftables"`
 }
 
-// Sample reads the counter maps and returns per-device rates since the last
+// Sample reads the counter sets and returns per-device rates since the last
 // call. The first call establishes a baseline and reports no traffic.
 func (m *ClientMeter) Sample(ctx context.Context) ([]ClientRates, error) {
 	current, err := m.read(ctx)
