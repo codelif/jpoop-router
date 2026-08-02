@@ -1,0 +1,334 @@
+package converge
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/codelif/pi-router/internal/config"
+)
+
+// xrayConfig mirrors the tunnel client's configuration document.
+//
+// Rendering it from the site configuration rather than keeping a hand-edited
+// file means the transparent-proxy ports here and the nftables rules that feed
+// them cannot drift apart — a mismatch that presents as "the internet is
+// broken" with nothing obviously wrong in either file.
+type xrayConfig struct {
+	Log       xrayLog        `json:"log"`
+	Inbounds  []xrayInbound  `json:"inbounds"`
+	Outbounds []xrayOutbound `json:"outbounds"`
+	Routing   xrayRouting    `json:"routing"`
+}
+
+type xrayLog struct {
+	LogLevel string `json:"loglevel"`
+}
+
+type xrayInbound struct {
+	Tag            string          `json:"tag"`
+	Listen         string          `json:"listen"`
+	Port           int             `json:"port"`
+	Protocol       string          `json:"protocol"`
+	Settings       any             `json:"settings"`
+	StreamSettings *xrayStreamOpts `json:"streamSettings,omitempty"`
+	Sniffing       *xraySniffing   `json:"sniffing,omitempty"`
+}
+
+type xraySocksSettings struct {
+	Auth string `json:"auth"`
+	UDP  bool   `json:"udp"`
+}
+
+type xrayDokodemoSettings struct {
+	Network        string `json:"network"`
+	FollowRedirect bool   `json:"followRedirect,omitempty"`
+	Address        string `json:"address,omitempty"`
+	Port           int    `json:"port,omitempty"`
+}
+
+type xrayStreamOpts struct {
+	Sockopt *xraySockopt `json:"sockopt,omitempty"`
+}
+
+type xraySockopt struct {
+	TProxy string `json:"tproxy,omitempty"`
+}
+
+type xraySniffing struct {
+	Enabled      bool     `json:"enabled"`
+	DestOverride []string `json:"destOverride"`
+	RouteOnly    bool     `json:"routeOnly"`
+}
+
+type xrayOutbound struct {
+	Tag            string            `json:"tag"`
+	Protocol       string            `json:"protocol"`
+	Settings       any               `json:"settings,omitempty"`
+	StreamSettings *xrayOutboundOpts `json:"streamSettings,omitempty"`
+	Mux            *xrayMux          `json:"mux,omitempty"`
+}
+
+type xrayVLESSSettings struct {
+	Vnext []xrayVnext `json:"vnext"`
+}
+
+type xrayVnext struct {
+	Address string     `json:"address"`
+	Port    int        `json:"port"`
+	Users   []xrayUser `json:"users"`
+}
+
+type xrayUser struct {
+	ID         string `json:"id"`
+	Encryption string `json:"encryption"`
+}
+
+type xrayOutboundOpts struct {
+	Network       string             `json:"network"`
+	Security      string             `json:"security"`
+	TLSSettings   *xrayTLSSettings   `json:"tlsSettings,omitempty"`
+	XHTTPSettings *xrayXHTTPSettings `json:"xhttpSettings,omitempty"`
+}
+
+type xrayTLSSettings struct {
+	ServerName    string   `json:"serverName"`
+	AllowInsecure bool     `json:"allowInsecure"`
+	ALPN          []string `json:"alpn,omitempty"`
+}
+
+type xrayXHTTPSettings struct {
+	Path string `json:"path"`
+	Host string `json:"host"`
+	Mode string `json:"mode"`
+}
+
+type xrayMux struct {
+	Enabled bool `json:"enabled"`
+}
+
+type xrayRouting struct {
+	DomainStrategy string     `json:"domainStrategy"`
+	Rules          []xrayRule `json:"rules"`
+}
+
+type xrayRule struct {
+	Type        string   `json:"type"`
+	InboundTag  []string `json:"inboundTag"`
+	OutboundTag string   `json:"outboundTag"`
+}
+
+// renderXray builds the tunnel configuration document.
+func (c *Converger) renderXray() ([]byte, error) {
+	x := c.cfg.Egress.Xray
+
+	uuid, err := c.secrets.Get(x.SecretRef)
+	if err != nil {
+		return nil, err
+	}
+
+	socksHost, socksPort, err := splitHostPort(x.SOCKSAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	router := c.cfg.Downstream.Address().String()
+
+	document := xrayConfig{
+		Log: xrayLog{LogLevel: "warning"},
+		Inbounds: []xrayInbound{
+			{
+				// Loopback only: this inbound exists for the health check to
+				// test the tunnel end to end, and must not be reachable from
+				// the LAN as an open proxy.
+				Tag:      "socks-in",
+				Listen:   socksHost,
+				Port:     socksPort,
+				Protocol: "socks",
+				Settings: xraySocksSettings{Auth: "noauth", UDP: true},
+			},
+			{
+				Tag:      "tproxy-in",
+				Listen:   router,
+				Port:     x.TProxyPort,
+				Protocol: "dokodemo-door",
+				Settings: xrayDokodemoSettings{
+					Network:        "tcp,udp",
+					FollowRedirect: true,
+				},
+				StreamSettings: &xrayStreamOpts{
+					Sockopt: &xraySockopt{TProxy: "tproxy"},
+				},
+				Sniffing: &xraySniffing{
+					Enabled:      true,
+					DestOverride: []string{"http", "tls", "quic"},
+					// routeOnly keeps the original destination address for
+					// the connection while still using the sniffed name for
+					// routing decisions.
+					RouteOnly: true,
+				},
+			},
+			{
+				Tag:      "dns-in",
+				Listen:   router,
+				Port:     x.DNSPort,
+				Protocol: "dokodemo-door",
+				Settings: xrayDokodemoSettings{
+					Network: "tcp,udp",
+					Address: x.UpstreamDNS,
+					Port:    53,
+				},
+			},
+		},
+		Outbounds: []xrayOutbound{
+			{
+				Tag:      "tunnel",
+				Protocol: "vless",
+				Settings: xrayVLESSSettings{
+					Vnext: []xrayVnext{{
+						Address: x.Server,
+						Port:    x.ServerPort,
+						Users:   []xrayUser{{ID: uuid, Encryption: "none"}},
+					}},
+				},
+				StreamSettings: &xrayOutboundOpts{
+					Network:  "xhttp",
+					Security: "tls",
+					TLSSettings: &xrayTLSSettings{
+						ServerName: x.ServerName,
+						// Never true. A tunnel that does not verify its
+						// server's certificate provides no protection against
+						// exactly the network it exists to defend against.
+						AllowInsecure: false,
+						ALPN:          []string{"h2"},
+					},
+					XHTTPSettings: &xrayXHTTPSettings{
+						Path: orDefault(x.Path, "/"),
+						Host: x.ServerName,
+						Mode: "stream-one",
+					},
+				},
+				Mux: &xrayMux{Enabled: false},
+			},
+			{Tag: "direct", Protocol: "freedom"},
+			{Tag: "block", Protocol: "blackhole"},
+		},
+		Routing: xrayRouting{
+			DomainStrategy: "AsIs",
+			Rules: []xrayRule{{
+				Type:        "field",
+				InboundTag:  []string{"socks-in", "tproxy-in", "dns-in"},
+				OutboundTag: "tunnel",
+			}},
+		},
+	}
+
+	return json.MarshalIndent(document, "", "  ")
+}
+
+// convergeXray writes the tunnel configuration when it differs.
+func (c *Converger) convergeXray(_ context.Context, plan *Plan) error {
+	if c.cfg.Egress.Mode != config.EgressXray {
+		plan.add(Change{Resource: "xray/config", Action: ActionNoop})
+		return nil
+	}
+
+	rendered, err := c.renderXray()
+	if err != nil {
+		return err
+	}
+	rendered = append(rendered, '\n')
+
+	path := c.cfg.Egress.Xray.ConfigPath
+	existing, readErr := os.ReadFile(path)
+
+	if readErr == nil && sha256.Sum256(existing) == sha256.Sum256(rendered) {
+		plan.add(Change{Resource: "xray/config", Action: ActionNoop})
+		return nil
+	}
+
+	action := ActionUpdate
+	detail := "tunnel configuration differs from the rendered one"
+	if readErr != nil {
+		action = ActionCreate
+		detail = "write the tunnel configuration"
+	}
+
+	change := plan.add(Change{
+		Resource: "xray/config",
+		Action:   action,
+		// The digest, never the content: this document contains the tunnel's
+		// identifier.
+		Detail: fmt.Sprintf("%s (sha256 %s)", detail,
+			hex.EncodeToString(sha256Sum(rendered))[:12]),
+	})
+	if c.DryRun {
+		return nil
+	}
+
+	if err := writeFileAtomic(path, rendered, 0o640); err != nil {
+		change.Err = err
+		return nil
+	}
+	change.Applied = true
+	return nil
+}
+
+func sha256Sum(data []byte) []byte {
+	sum := sha256.Sum256(data)
+	return sum[:]
+}
+
+// writeFileAtomic replaces a file without ever leaving it partially written.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	directory := filepath.Dir(path)
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(directory, ".converge-*")
+	if err != nil {
+		return err
+	}
+	name := temp.Name()
+	defer os.Remove(name)
+
+	if _, err := temp.Write(data); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(name, mode); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+func splitHostPort(address string) (string, int, error) {
+	for i := len(address) - 1; i >= 0; i-- {
+		if address[i] == ':' {
+			port := 0
+			if _, err := fmt.Sscanf(address[i+1:], "%d", &port); err != nil {
+				return "", 0, fmt.Errorf("converge: %q has no port", address)
+			}
+			return address[:i], port, nil
+		}
+	}
+	return "", 0, fmt.Errorf("converge: %q is not host:port", address)
+}
+
+func orDefault(value, fallback string) string {
+	if value == "" {
+		return fallback
+	}
+	return value
+}

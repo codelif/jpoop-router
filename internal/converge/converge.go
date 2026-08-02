@@ -1,0 +1,207 @@
+// Package converge brings the running system in line with the site
+// configuration.
+//
+// Everything here is idempotent and diff-driven: it reads what the system
+// currently does, compares it against what the configuration says, and applies
+// only the difference. Running it twice changes nothing the second time, which
+// is what makes it safe to run on every deploy rather than only on first
+// install.
+package converge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+
+	"github.com/codelif/pi-router/internal/config"
+)
+
+// Change is one difference between desired and actual state.
+type Change struct {
+	// Resource names what is being changed, e.g. "networkmanager/ap-5g".
+	Resource string
+	// Action is what will happen: create, update, delete, or noop.
+	Action string
+	// Detail explains the difference in a line an operator can act on.
+	Detail string
+	// Applied is set once the change has been made.
+	Applied bool
+	// Err records a failure to apply.
+	Err error
+}
+
+// Actions a change can take.
+const (
+	ActionCreate = "create"
+	ActionUpdate = "update"
+	ActionDelete = "delete"
+	ActionNoop   = "noop"
+)
+
+// Plan is the full set of changes convergence would make.
+type Plan struct {
+	Changes []Change
+}
+
+// Pending returns the changes that are not no-ops.
+func (p *Plan) Pending() []Change {
+	var pending []Change
+	for _, change := range p.Changes {
+		if change.Action != ActionNoop {
+			pending = append(pending, change)
+		}
+	}
+	return pending
+}
+
+// Failed returns the changes that could not be applied.
+func (p *Plan) Failed() []Change {
+	var failed []Change
+	for _, change := range p.Changes {
+		if change.Err != nil {
+			failed = append(failed, change)
+		}
+	}
+	return failed
+}
+
+func (p *Plan) add(change Change) *Change {
+	p.Changes = append(p.Changes, change)
+	return &p.Changes[len(p.Changes)-1]
+}
+
+// Runner executes a command, optionally with stdin.
+type Runner interface {
+	Run(ctx context.Context, name string, stdin string, args ...string) ([]byte, error)
+}
+
+// ExecRunner runs commands with os/exec.
+type ExecRunner struct{}
+
+// Run implements Runner.
+func (ExecRunner) Run(ctx context.Context, name string, stdin string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	output, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return output, fmt.Errorf("%s: %s", name, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return output, fmt.Errorf("%s: %w", name, err)
+	}
+	return output, nil
+}
+
+// Converger applies configuration to the system.
+type Converger struct {
+	cfg     *config.Config
+	secrets *config.Secrets
+	runner  Runner
+	// DryRun plans without changing anything.
+	DryRun bool
+}
+
+// New builds a converger.
+func New(cfg *config.Config, secrets *config.Secrets, runner Runner) *Converger {
+	if runner == nil {
+		runner = ExecRunner{}
+	}
+	return &Converger{cfg: cfg, secrets: secrets, runner: runner}
+}
+
+// Run converges every subsystem and returns what changed.
+//
+// Secrets are checked up front rather than as each resource needs them: a
+// deploy that fails halfway through rewriting the network leaves the router in
+// a state that is neither the old configuration nor the new one, which is far
+// worse than refusing to start.
+func (c *Converger) Run(ctx context.Context) (*Plan, error) {
+	if missing := c.cfg.Missing(c.secrets); len(missing) > 0 {
+		return nil, fmt.Errorf(
+			"converge: these secrets are referenced by the configuration but not defined: %s",
+			strings.Join(missing, ", "))
+	}
+
+	plan := &Plan{}
+
+	if err := c.convergeXray(ctx, plan); err != nil {
+		return plan, err
+	}
+	if err := c.convergeDownstream(ctx, plan); err != nil {
+		return plan, err
+	}
+	// The uplink comes last, and deliberately so: it is the only step that can
+	// disconnect the machine running the deploy.
+	if err := c.convergeUplink(ctx, plan); err != nil {
+		return plan, err
+	}
+	return plan, nil
+}
+
+// nmcli runs an nmcli subcommand.
+//
+// nmcli rather than libnm over D-Bus: the resulting system is one an operator
+// can inspect and repair with the same commands this code used, and the
+// terse-mode output is a stable parsing contract.
+func (c *Converger) nmcli(ctx context.Context, args ...string) ([]byte, error) {
+	return c.runner.Run(ctx, "nmcli", "", args...)
+}
+
+// existingConnections returns the NetworkManager profile names present.
+func (c *Converger) existingConnections(ctx context.Context) (map[string]string, error) {
+	output, err := c.nmcli(ctx, "-t", "-f", "NAME,DEVICE", "connection", "show")
+	if err != nil {
+		return nil, err
+	}
+	connections := map[string]string{}
+	for line := range strings.SplitSeq(string(output), "\n") {
+		if line == "" {
+			continue
+		}
+		// Terse output escapes colons inside fields as "\:", so split on the
+		// last unescaped separator rather than the first.
+		name, device, ok := splitTerse(line)
+		if !ok {
+			continue
+		}
+		connections[name] = device
+	}
+	return connections, nil
+}
+
+// splitTerse splits one nmcli terse line into its two fields.
+func splitTerse(line string) (first, second string, ok bool) {
+	for i := len(line) - 1; i >= 0; i-- {
+		if line[i] != ':' {
+			continue
+		}
+		if i > 0 && line[i-1] == '\\' {
+			continue
+		}
+		return unescapeTerse(line[:i]), unescapeTerse(line[i+1:]), true
+	}
+	return "", "", false
+}
+
+func unescapeTerse(value string) string {
+	return strings.ReplaceAll(value, `\:`, ":")
+}
+
+// connectionField reads one property of a profile.
+func (c *Converger) connectionField(ctx context.Context, name, field string) (string, error) {
+	output, err := c.nmcli(ctx, "-t", "-f", field, "connection", "show", name)
+	if err != nil {
+		return "", err
+	}
+	line := strings.TrimSpace(string(output))
+	_, value, ok := splitTerse(line)
+	if !ok {
+		return "", nil
+	}
+	return value, nil
+}
