@@ -9,7 +9,7 @@
    * not contain. Upload on this link is roughly a tenth of download, and the
    * chart showing that honestly is the point.
    */
-  let { points = [], height = 190 } = $props();
+  let { points = [], height = 150 } = $props();
 
   const WIDTH = 1000;
   const PAD = { top: 12, right: 12, bottom: 20, left: 52 };
@@ -79,7 +79,7 @@
   }
 </script>
 
-<div class="wrap">
+<div class="wrap" style:--plot-height={`${height}px`}>
   <div class="legend">
     <span class="key"><i class="swatch-rx"></i>Download</span>
     <span class="key"><i class="swatch-tx"></i>Upload</span>
@@ -113,12 +113,12 @@
         </text>
       {/each}
 
-      <path d={plot.rxArea} fill="var(--chart-1)" opacity="0.1" />
-      <path d={plot.txArea} fill="var(--chart-2)" opacity="0.1" />
+      <path d={plot.rxArea} fill="var(--trace-rx)" opacity="0.1" />
+      <path d={plot.txArea} fill="var(--trace-tx)" opacity="0.1" />
       <path
         d={plot.rxLine}
         fill="none"
-        stroke="var(--chart-1)"
+        stroke="var(--trace-rx)"
         stroke-width="2"
         stroke-linejoin="round"
         vector-effect="non-scaling-stroke"
@@ -126,7 +126,7 @@
       <path
         d={plot.txLine}
         fill="none"
-        stroke="var(--chart-2)"
+        stroke="var(--trace-tx)"
         stroke-width="2"
         stroke-linejoin="round"
         vector-effect="non-scaling-stroke"
@@ -147,16 +147,16 @@
           cx={plot.x(hover)}
           cy={plot.y(points[hover].rx_bps || 0)}
           r="4"
-          fill="var(--chart-1)"
-          stroke="var(--card)"
+          fill="var(--trace-rx)"
+          stroke="var(--panel)"
           stroke-width="2"
         />
         <circle
           cx={plot.x(hover)}
           cy={plot.y(points[hover].tx_bps || 0)}
           r="4"
-          fill="var(--chart-2)"
-          stroke="var(--card)"
+          fill="var(--trace-tx)"
+          stroke="var(--panel)"
           stroke-width="2"
         />
       {/if}
@@ -190,23 +190,27 @@
   svg {
     display: block;
     width: 100%;
-    height: auto;
+    /* Fixed, not auto. preserveAspectRatio="none" means auto would scale the
+       plot with its width, so a wide screen produced a tall chart that was
+       mostly empty. */
+    height: var(--plot-height);
   }
 
   .grid {
-    stroke: var(--border);
+    stroke: var(--etch-soft);
     stroke-width: 1;
   }
 
   .crosshair {
-    stroke: var(--border);
+    stroke: var(--etch-soft);
     stroke-width: 1;
   }
 
   .tick,
   .empty {
-    fill: var(--muted-foreground);
+    fill: var(--ink-faint);
     font-size: 9px;
+    font-family: var(--font-mono);
     font-family: inherit;
     font-variant-numeric: tabular-nums;
   }
@@ -226,7 +230,7 @@
     align-items: center;
     gap: 6px;
     /* Legend text wears an ink token; the swatch beside it carries identity. */
-    color: var(--muted-foreground);
+    color: var(--ink-faint);
     font-size: 11px;
   }
 
@@ -243,11 +247,11 @@
   }
 
   .swatch-rx {
-    background: var(--chart-1);
+    background: var(--trace-rx);
   }
 
   .swatch-tx {
-    background: var(--chart-2);
+    background: var(--trace-tx);
   }
 
   .tip {
@@ -255,7 +259,7 @@
     top: 8px;
     transform: translateX(-50%);
     background: var(--popover);
-    border: 1px solid var(--border);
+    border: 1px solid var(--etch-soft);
     border-radius: var(--radius-md);
     padding: 6px 8px;
     display: grid;
@@ -267,7 +271,7 @@
   }
 
   .tip-time {
-    color: var(--muted-foreground);
+    color: var(--ink-faint);
     font-size: 10px;
   }
 
@@ -275,6 +279,6 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    color: var(--popover-foreground);
+    color: var(--ink);
   }
 </style>

@@ -1,10 +1,7 @@
 <script>
   import { api, ApiError, setCsrf } from '$lib/api.js';
-  import * as Card from '$lib/components/ui/card/index.js';
   import { Button } from '$lib/components/ui/button/index.js';
   import { Input } from '$lib/components/ui/input/index.js';
-  import { Label } from '$lib/components/ui/label/index.js';
-  import RouterIcon from '@lucide/svelte/icons/router';
 
   let { onSignedIn } = $props();
 
@@ -40,61 +37,76 @@
   }
 </script>
 
-<div class="grid min-h-svh place-items-center p-4">
-  <Card.Root class="w-full max-w-sm">
-    <Card.Header class="items-center text-center">
-      <div
-        class="bg-primary text-primary-foreground mx-auto mb-2 flex size-10 items-center justify-center rounded-lg"
-      >
-        <RouterIcon class="size-5" />
-      </div>
-      <Card.Title class="text-xl">Router</Card.Title>
-      <Card.Description>Sign in to the console</Card.Description>
-    </Card.Header>
+<!-- Sign-in is the instrument powered down: one lit indicator, one field, and
+     nothing else on the case. -->
+<div class="grid min-h-svh place-items-center px-5">
+  <form onsubmit={submit} class="panel relative w-full max-w-[19rem] overflow-hidden">
+    <span class="edge" aria-hidden="true"></span>
 
-    <form onsubmit={submit}>
-      <Card.Content class="space-y-4">
-        <div class="space-y-2">
-          <Label for="password">Administrator password</Label>
-          <!-- svelte-ignore a11y_autofocus -->
+    <div class="flex items-center gap-2.5 border-b px-4 py-3">
+      <span class="mark" aria-hidden="true"></span>
+      <span class="readout text-ink text-[13px] font-medium">pi-router</span>
+      <span class="silk ml-auto">console</span>
+    </div>
+
+    <div class="flex flex-col gap-3 px-4 py-4">
+      <label class="flex flex-col gap-1.5">
+        <span class="silk">Administrator password</span>
+        <!-- svelte-ignore a11y_autofocus -->
+        <Input
+          type="password"
+          bind:value={password}
+          autocomplete="current-password"
+          required
+          autofocus
+          disabled={busy}
+          class="readout"
+        />
+      </label>
+
+      {#if needsTotp}
+        <label class="flex flex-col gap-1.5">
+          <span class="silk">Authentication code</span>
           <Input
-            id="password"
-            type="password"
-            bind:value={password}
-            autocomplete="current-password"
-            required
-            autofocus
+            bind:value={totp}
+            inputmode="numeric"
+            pattern="[0-9]*"
+            maxlength={6}
+            autocomplete="one-time-code"
             disabled={busy}
+            class="readout tracking-[0.3em]"
           />
-        </div>
+        </label>
+      {/if}
 
-        {#if needsTotp}
-          <div class="space-y-2">
-            <Label for="totp">Authentication code</Label>
-            <Input
-              id="totp"
-              type="text"
-              bind:value={totp}
-              inputmode="numeric"
-              pattern="[0-9]*"
-              maxlength={6}
-              autocomplete="one-time-code"
-              class="tnum"
-              disabled={busy}
-            />
-          </div>
-        {/if}
+      {#if error}
+        <p class="text-critical text-[11.5px]" role="alert">{error}</p>
+      {/if}
 
-        {#if error}
-          <p class="text-destructive text-sm" role="alert">{error}</p>
-        {/if}
-      </Card.Content>
-
-      <Card.Footer class="mt-6">
-        <Button type="submit" class="w-full" disabled={busy}>
-          {busy ? 'Signing in…' : 'Sign in'}
-        </Button>
-      </Card.Footer>
-    </form>
-  </Card.Root>
+      <Button type="submit" class="mt-1 w-full" disabled={busy}>
+        {busy ? 'Signing in…' : 'Sign in'}
+      </Button>
+    </div>
+  </form>
 </div>
+
+<style>
+  .edge {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: var(--protected);
+    box-shadow: 0 0 12px color-mix(in oklab, var(--protected) 55%, transparent);
+  }
+
+  .mark {
+    width: 7px;
+    height: 7px;
+    flex: none;
+    border-radius: 1px;
+    background: var(--protected);
+    box-shadow: 0 0 6px color-mix(in oklab, var(--protected) 70%, transparent);
+  }
+</style>

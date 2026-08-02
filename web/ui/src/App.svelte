@@ -3,13 +3,14 @@
   import { toast } from 'svelte-sonner';
 
   import { api, subscribe, setCsrf, ApiError } from '$lib/api.js';
-  import * as Sidebar from '$lib/components/ui/sidebar/index.js';
+  import * as Sheet from '$lib/components/ui/sheet/index.js';
   import { Toaster } from '$lib/components/ui/sonner/index.js';
-  import { Separator } from '$lib/components/ui/separator/index.js';
-  import { Skeleton } from '$lib/components/ui/skeleton/index.js';
-  import AppSidebar from '$lib/components/app-sidebar.svelte';
+  import { Button } from '$lib/components/ui/button/index.js';
+  import Rail from '$lib/components/rail.svelte';
   import ThemeToggle from '$lib/components/theme-toggle.svelte';
   import CommandPalette from '$lib/components/command-palette.svelte';
+  import Status from '$lib/components/status.svelte';
+  import MenuIcon from '@lucide/svelte/icons/menu';
 
   import Login from './views/Login.svelte';
   import Overview from './views/Overview.svelte';
@@ -19,36 +20,41 @@
   import Usage from './views/Usage.svelte';
   import Events from './views/Events.svelte';
   import Control from './views/Control.svelte';
-  import Account from './views/Account.svelte';
   import Maintenance from './views/Maintenance.svelte';
+  import Account from './views/Account.svelte';
 
-  const VIEWS = {
-    overview: 'Overview',
-    clients: 'Clients',
-    uplink: 'Uplink',
-    credentials: 'Credentials',
-    usage: 'Usage',
-    events: 'Events',
-    control: 'Control',
-    maintenance: 'Maintenance',
-    account: 'Account',
-  };
+  // Ordered the way an operator reads the router: what it is doing, who is on
+  // it, what it connects through, then the things you only open on purpose.
+  const SECTIONS = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'clients', label: 'Clients' },
+    { id: 'uplink', label: 'Uplink' },
+    { id: 'credentials', label: 'Credentials' },
+    { id: 'usage', label: 'Usage' },
+    { id: 'events', label: 'Events' },
+    { id: 'control', label: 'Control' },
+    { id: 'maintenance', label: 'Maintenance' },
+    { id: 'account', label: 'Account' },
+  ];
+  const TITLES = Object.fromEntries(SECTIONS.map((s) => [s.id, s.label]));
 
   let authenticated = $state(false);
   let ready = $state(false);
   let snapshot = $state(null);
   let connection = $state('connecting');
   let view = $state(readHash());
+  let navOpen = $state(false);
   let unsubscribe = null;
 
   function readHash() {
     const hash = location.hash.replace('#', '');
-    return hash in VIEWS ? hash : 'overview';
+    return SECTIONS.some((s) => s.id === hash) ? hash : 'overview';
   }
 
-  // pushState, not replaceState, and a popstate listener: the previous version
-  // did neither, so browser back and forward did nothing at all.
+  // pushState with a popstate listener: the previous version replaced state and
+  // listened for nothing, so browser back and forward did nothing at all.
   function navigate(next) {
+    navOpen = false;
     if (next === view) return;
     view = next;
     history.pushState(null, '', `#${next}`);
@@ -131,17 +137,20 @@
 
 <svelte:window onpopstate={() => (view = readHash())} />
 
-<!-- disableTransitions injects a <style> element to suppress transitions
-     across a theme switch, which `style-src 'self'` blocks — so it never
-     worked here, and only produced a CSP violation on every toggle. Our own
-     sheet animates almost nothing, and prefers-reduced-motion already covers
-     what it does. -->
-<ModeWatcher disableTransitions={false} />
-<Toaster richColors closeButton position="bottom-right" />
+<!-- Dark is the instrument's resting state, so it is the default and daylight
+     is the override. disableTransitions stays off: suppressing them means
+     injecting a <style> element, which `style-src 'self'` blocks. -->
+<ModeWatcher
+  defaultMode="dark"
+  disableTransitions={false}
+  lightClassNames={['light']}
+  darkClassNames={[]}
+/>
+<Toaster closeButton position="bottom-right" />
 
 {#if !ready}
   <div class="grid min-h-svh place-items-center" role="status">
-    <Skeleton class="h-4 w-40" />
+    <span class="silk">connecting</span>
   </div>
 {:else if !authenticated}
   <Login onSignedIn={onSignedIn} />
@@ -150,30 +159,41 @@
     onNavigate={navigate}
     {act}
     onSignOut={signOut}
+    sections={SECTIONS}
     requestedMode={snapshot?.health?.requested_mode ?? 'xray'}
   />
 
-  <Sidebar.Provider>
-    <AppSidebar
+  <div class="flex min-h-svh">
+    <Rail
       {view}
       onNavigate={navigate}
       router={snapshot?.router ?? {}}
       {connection}
+      sections={SECTIONS}
     />
 
-    <!-- min-w-0: as a flex item this is otherwise sized by its widest child, so
-         a wide table pushes the whole page instead of scrolling in its own
-         container. -->
-    <Sidebar.Inset class="min-w-0">
+    <div class="flex min-w-0 flex-1 flex-col">
       <header
-        class="bg-background/95 supports-[backdrop-filter]:bg-background/60 sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 border-b px-4 backdrop-blur"
+        class="bg-background/90 sticky top-0 z-10 flex h-14 flex-none items-center gap-3 border-b px-4 backdrop-blur sm:px-6"
       >
-        <Sidebar.Trigger class="-ml-1" />
-        <Separator orientation="vertical" class="mr-2 h-4" />
-        <span class="text-sm font-medium">{VIEWS[view]}</span>
-        <div class="ml-auto flex items-center gap-1">
+        <Button
+          variant="ghost"
+          size="icon"
+          class="-ml-1 md:hidden"
+          aria-label="Sections"
+          onclick={() => (navOpen = true)}
+        >
+          <MenuIcon class="size-4" />
+        </Button>
+
+        <h1 class="silk text-ink">{TITLES[view]}</h1>
+
+        <div class="ml-auto flex items-center gap-3">
+          <span class="md:hidden">
+            <Status status={connection === 'live' ? 'good' : 'warning'} />
+          </span>
           <kbd
-            class="bg-muted text-muted-foreground pointer-events-none hidden h-5 items-center gap-1 rounded border px-1.5 font-mono text-[10px] font-medium select-none sm:flex"
+            class="readout text-ink-faint border-etch hidden h-5 items-center rounded-[2px] border px-1.5 text-[10px] select-none sm:flex"
           >
             ⌘K
           </kbd>
@@ -181,18 +201,9 @@
         </div>
       </header>
 
-      <!-- A div, not a main: Sidebar.Inset already renders the page's main. -->
-      <div class="min-w-0 flex-1 p-4 pb-16 md:p-6">
+      <main class="min-w-0 flex-1 px-4 py-5 pb-16 sm:px-6">
         {#if !snapshot}
-          <div class="space-y-4" role="status" aria-label="Waiting for the router">
-            <Skeleton class="h-8 w-48" />
-            <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              {#each Array(8) as _, i (i)}
-                <Skeleton class="h-32" />
-              {/each}
-            </div>
-            <Skeleton class="h-64" />
-          </div>
+          <p class="silk">waiting for the router</p>
         {:else if view === 'overview'}
           <Overview {snapshot} {act} onNavigate={navigate} />
         {:else if view === 'clients'}
@@ -212,7 +223,23 @@
         {:else if view === 'account'}
           <Account {snapshot} {act} onSignOut={signOut} />
         {/if}
-      </div>
-    </Sidebar.Inset>
-  </Sidebar.Provider>
+      </main>
+    </div>
+  </div>
+
+  <Sheet.Root bind:open={navOpen}>
+    <Sheet.Content side="left" class="w-[240px] p-0">
+      <Sheet.Header class="sr-only">
+        <Sheet.Title>Sections</Sheet.Title>
+      </Sheet.Header>
+      <Rail
+        {view}
+        onNavigate={navigate}
+        router={snapshot?.router ?? {}}
+        {connection}
+        sections={SECTIONS}
+        class="flex w-full border-r-0"
+      />
+    </Sheet.Content>
+  </Sheet.Root>
 {/if}

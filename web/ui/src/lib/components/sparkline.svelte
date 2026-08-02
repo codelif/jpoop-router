@@ -9,7 +9,7 @@
    */
   let {
     points = [],
-    color = 'var(--chart-1)',
+    color = 'var(--trace-rx)',
     height = 28,
     /** Fills under the line at 10% — a wash, never a saturated block. */
     fill = true,
@@ -67,6 +67,10 @@
   .spark {
     display: block;
     width: 100%;
+    /* Explicit, because preserveAspectRatio="none" with height:auto sizes the
+       trace from its width — in a fixed-height slot it grows straight out of
+       the box and collides with whatever sits below it. */
+    height: 100%;
     overflow: visible;
   }
 </style>

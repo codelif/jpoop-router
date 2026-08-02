@@ -110,7 +110,7 @@
   }
 </script>
 
-<div class="relative">
+<div class="relative" style:--plot-height={`${height}px`}>
   <div class="mb-2 flex gap-4 text-xs">
     <span class="text-muted-foreground inline-flex items-center gap-1.5">
       <i class="swatch-rx"></i>Download
@@ -154,12 +154,12 @@
         </text>
       {/each}
 
-      <path d={plot.rxArea} fill="var(--chart-1)" opacity="0.1" />
-      <path d={plot.txArea} fill="var(--chart-2)" opacity="0.1" />
+      <path d={plot.rxArea} fill="var(--trace-rx)" opacity="0.1" />
+      <path d={plot.txArea} fill="var(--trace-tx)" opacity="0.1" />
       <path
         d={plot.rxLine}
         fill="none"
-        stroke="var(--chart-1)"
+        stroke="var(--trace-rx)"
         stroke-width="1.5"
         stroke-linejoin="round"
         vector-effect="non-scaling-stroke"
@@ -167,7 +167,7 @@
       <path
         d={plot.txLine}
         fill="none"
-        stroke="var(--chart-2)"
+        stroke="var(--trace-tx)"
         stroke-width="1.5"
         stroke-linejoin="round"
         vector-effect="non-scaling-stroke"
@@ -212,23 +212,24 @@
   svg {
     display: block;
     width: 100%;
-    height: auto;
+    height: var(--plot-height);
   }
 
   .grid {
-    stroke: var(--border);
+    stroke: var(--etch-soft);
     stroke-width: 1;
   }
 
   .crosshair {
-    stroke: var(--muted-foreground);
+    stroke: var(--ink-faint);
     stroke-width: 1;
   }
 
   .tick,
   .empty {
-    fill: var(--muted-foreground);
+    fill: var(--ink-faint);
     font-size: 9px;
+    font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
 
@@ -247,10 +248,10 @@
   }
 
   .swatch-rx {
-    background: var(--chart-1);
+    background: var(--trace-rx);
   }
 
   .swatch-tx {
-    background: var(--chart-2);
+    background: var(--trace-tx);
   }
 </style>

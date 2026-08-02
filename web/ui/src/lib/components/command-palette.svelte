@@ -3,7 +3,7 @@
   import { toggleMode } from 'mode-watcher';
   import { api } from '$lib/api.js';
 
-  let { onNavigate, act, onSignOut, requestedMode = 'xray' } = $props();
+  let { onNavigate, act, onSignOut, sections = [], requestedMode = 'xray' } = $props();
 
   let open = $state(false);
 
@@ -11,18 +11,6 @@
     open = false;
     fn();
   }
-
-  const views = [
-    ['overview', 'Overview'],
-    ['clients', 'Clients'],
-    ['uplink', 'Uplink'],
-    ['credentials', 'Credentials'],
-    ['usage', 'Usage'],
-    ['events', 'Events'],
-    ['control', 'Control'],
-    ['maintenance', 'Maintenance'],
-    ['account', 'Account'],
-  ];
 
   function onkeydown(event) {
     if (event.key === 'k' && (event.metaKey || event.ctrlKey)) {
@@ -40,8 +28,10 @@
     <Command.Empty>Nothing matches.</Command.Empty>
 
     <Command.Group heading="Go to">
-      {#each views as [id, label] (id)}
-        <Command.Item onSelect={() => run(() => onNavigate(id))}>{label}</Command.Item>
+      {#each sections as section (section.id)}
+        <Command.Item onSelect={() => run(() => onNavigate(section.id))}>
+          {section.label}
+        </Command.Item>
       {/each}
     </Command.Group>
 
