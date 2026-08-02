@@ -109,23 +109,7 @@ func (d *Daemon) snapshot(ctx context.Context) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Overlay live throughput, which lives in memory rather than the database.
-	live := d.supervisor.LiveClientRates()
-	leaseExpiry := map[string]int64{}
-	for _, lease := range d.supervisor.Leases() {
-		leaseExpiry[lease.MAC] = lease.ExpiresAt
-	}
-	for i := range clients {
-		if rate, ok := live[clients[i].MAC]; ok {
-			clients[i].RxBps = rate.RxBps
-			clients[i].TxBps = rate.TxBps
-		}
-		// A device is "online" if it holds an unexpired lease, not merely if
-		// we have ever seen it.
-		if expiry, ok := leaseExpiry[clients[i].MAC]; ok {
-			clients[i].Online = expiry > now.Unix()
-		}
-	}
+	d.enrichClients(clients, now)
 	snapshot.Clients = clients
 
 	events, err := d.store.Events(ctx, 50)

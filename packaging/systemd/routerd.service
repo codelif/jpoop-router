@@ -40,7 +40,15 @@ ProtectControlGroups=true
 # Not ProtectKernelTunables: policy routing for the transparent proxy needs to
 # write /proc/sys/net.
 ProtectProc=invisible
-ProcSubset=pid
+# Not ProcSubset=pid. It hides everything in /proc that is not a process
+# directory — including /proc/uptime, /proc/meminfo, and /proc/loadavg, which
+# are exactly the files the system telemetry reads. With it set the daemon
+# starts, runs, and reports uptime 0, no load, and zero memory, with no error
+# anywhere: readings are best-effort by design, so a blocked file looks
+# identical to a board that has no such sensor.
+#
+# ProtectProc=invisible above is the half that matters here anyway — it hides
+# other processes, which is what this daemon should not be able to inspect.
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true

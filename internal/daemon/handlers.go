@@ -115,14 +115,37 @@ func (d *Daemon) handleClients(ctx context.Context, _ *ipc.Call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	d.enrichClients(clients, time.Now())
+	return clients, nil
+}
+
+// enrichClients overlays what the database does not hold: live throughput,
+// which is in memory, and liveness, which comes from the DHCP leases.
+//
+// One function, called from both the snapshot and the clients method. They
+// used to enrich separately and had drifted: the snapshot resolved liveness
+// from leases while the method returned the stored rows untouched, so the
+// dashboard showed devices online and `routerctl clients` showed every one of
+// them offline at the same moment.
+func (d *Daemon) enrichClients(clients []store.Client, now time.Time) {
 	live := d.supervisor.LiveClientRates()
+
+	leaseExpiry := map[string]int64{}
+	for _, lease := range d.supervisor.Leases() {
+		leaseExpiry[lease.MAC] = lease.ExpiresAt
+	}
+
 	for i := range clients {
 		if rate, ok := live[clients[i].MAC]; ok {
 			clients[i].RxBps = rate.RxBps
 			clients[i].TxBps = rate.TxBps
 		}
+		// A device is "online" if it holds an unexpired lease, not merely if
+		// we have ever seen it.
+		if expiry, ok := leaseExpiry[clients[i].MAC]; ok {
+			clients[i].Online = expiry > now.Unix()
+		}
 	}
-	return clients, nil
 }
 
 func (d *Daemon) handleSessions(ctx context.Context, _ *ipc.Call) (any, error) {
