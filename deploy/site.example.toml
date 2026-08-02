@@ -85,10 +85,8 @@ mode = "xray"
 expected_ip = "203.0.113.10"
 
 [egress.xray]
-unit         = "xray.service"
-routing_unit = "xray-routing.service"
-config_path  = "/etc/xray/config.json"
-nft_path     = "/etc/xray/nftables.conf"
+unit        = "xray.service"
+config_path = "/etc/xray/config.json"
 
 socks_addr  = "127.0.0.1:10808"
 tproxy_port = 12345

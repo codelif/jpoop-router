@@ -65,6 +65,7 @@ Firmware
 
 Options:
   --config PATH       Site configuration (default /etc/pi-router/router.toml)
+  --secrets PATH      Secrets file, for checking a configuration before it ships
   --json              Machine-readable output where supported
   --version           Print the version and exit
 `
@@ -78,8 +79,12 @@ func main() {
 
 type options struct {
 	configPath string
-	jsonOut    bool
-	args       []string
+	// secretsPath overrides paths.secrets, so a configuration can be checked
+	// on the workstation that composed it — before it is shipped — rather
+	// than only on the router where both files already live.
+	secretsPath string
+	jsonOut     bool
+	args        []string
 }
 
 func run(argv []string) error {
@@ -97,6 +102,12 @@ func run(argv []string) error {
 			}
 			i++
 			opts.configPath = argv[i]
+		case "--secrets":
+			if i+1 >= len(argv) {
+				return errors.New("--secrets needs a path")
+			}
+			i++
+			opts.secretsPath = argv[i]
 		case "--json":
 			opts.jsonOut = true
 		case "--version", "-V":
@@ -442,7 +453,11 @@ func cmdCheck(ctx context.Context, opts options) error {
 	}
 	fmt.Printf("configuration %s is valid\n", opts.configPath)
 
-	secrets, err := config.LoadSecrets(cfg.Paths.Secrets)
+	secretsPath := cfg.Paths.Secrets
+	if opts.secretsPath != "" {
+		secretsPath = opts.secretsPath
+	}
+	secrets, err := config.LoadSecrets(secretsPath)
 	if err != nil {
 		fmt.Printf("warning: secrets are unavailable: %v\n", err)
 		return nil

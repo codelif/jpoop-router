@@ -169,10 +169,8 @@ type EgressConfig struct {
 
 // XrayConfig parameterises the Xray client and the transparent-proxy rules.
 type XrayConfig struct {
-	Unit        string `toml:"unit"`
-	RoutingUnit string `toml:"routing_unit"`
-	ConfigPath  string `toml:"config_path"`
-	NFTPath     string `toml:"nft_path"`
+	Unit       string `toml:"unit"`
+	ConfigPath string `toml:"config_path"`
 
 	SOCKSAddr  string `toml:"socks_addr"`
 	TProxyPort int    `toml:"tproxy_port"`
@@ -417,9 +415,7 @@ func (c *Config) applyDefaults() {
 	setDefault((*string)(&c.Egress.Mode), string(EgressXray))
 	x := &c.Egress.Xray
 	setDefault(&x.Unit, "xray.service")
-	setDefault(&x.RoutingUnit, "xray-routing.service")
 	setDefault(&x.ConfigPath, "/etc/xray/config.json")
-	setDefault(&x.NFTPath, "/etc/xray/nftables.conf")
 	setDefault(&x.SOCKSAddr, "127.0.0.1:10808")
 	setDefault(&x.CheckURL, "https://api.ipify.org")
 	setDefault(&x.UpstreamDNS, "1.1.1.1")
