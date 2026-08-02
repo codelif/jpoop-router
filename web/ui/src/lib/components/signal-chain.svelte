@@ -45,7 +45,7 @@
   <div class="edge" aria-hidden="true"></div>
   <div class="wash" aria-hidden="true"></div>
 
-  <div class="relative flex flex-col gap-5 lg:flex-row lg:items-stretch lg:gap-0">
+  <div class="chain relative flex flex-col gap-1 lg:flex-row lg:items-stretch lg:gap-0">
     <!-- LAN -->
     <div class="stage">
       <span class="silk">LAN</span>
@@ -224,26 +224,34 @@
     text-decoration-thickness: 1px;
   }
 
+  /*
+   * Stacked, the chain becomes a rail: one continuous run down the left with
+   * the stages beside it. The wide layout's centred connector does not survive
+   * the rotation — the stages left-align while the line stays mid-column, so it
+   * visibly joins nothing, and each label's own background chops the run into
+   * stubs. One line drawn for the whole chain instead of one per gap.
+   */
   @media (max-width: 1023px) {
-    .link {
-      min-height: 1.75rem;
+    .chain {
+      padding-left: 1.375rem;
     }
 
-    .link::before {
-      left: 50%;
-      right: auto;
-      top: 0;
-      bottom: 0;
-      height: auto;
+    .chain::before {
+      content: '';
+      position: absolute;
+      left: 0.3125rem;
+      top: 0.35rem;
+      bottom: 0.35rem;
       width: 1px;
       background: repeating-linear-gradient(
         to bottom,
         var(--protected) 0 5px,
         transparent 5px 11px
       );
+      opacity: 0.9;
     }
 
-    [data-exposed] .link::before {
+    [data-exposed] .chain::before {
       background: repeating-linear-gradient(
         to bottom,
         var(--exposed) 0 5px,
@@ -251,14 +259,51 @@
       );
     }
 
-    .link.flowing::before {
-      animation: flow-down var(--period) linear infinite;
+    /* A node on the rail, marking where each stage sits. Centred on the line:
+       the stage starts 22px in, the run sits at 5px and is 1px wide, so a 5px
+       node begins at 3px — 19px back from the stage's own origin. */
+    .stage::before {
+      content: '';
+      position: absolute;
+      left: -19px;
+      top: 0.55rem;
+      width: 5px;
+      height: 5px;
+      border-radius: 1px;
+      background: var(--protected);
+    }
+
+    [data-exposed] .stage::before {
+      background: var(--exposed);
+    }
+
+    .stage {
+      position: relative;
+      padding-block: 0.35rem;
+    }
+
+    .link {
+      justify-content: flex-start;
+      min-height: 0;
+      padding: 0 0 0 0.125rem;
+    }
+
+    /* The run is drawn once by the container, so the per-gap connector is not
+       wanted here — only its label, sitting on the line. */
+    .link::before {
+      display: none;
+    }
+
+    /* The run no longer passes behind these, so the background that was
+       masking it would just read as a chip. */
+    .link-label {
+      padding: 0 0.5rem 0 0;
+      background: none;
+    }
+
+    .link-label:empty {
+      display: none;
     }
   }
 
-  @keyframes flow-down {
-    to {
-      background-position: 0 11px;
-    }
-  }
 </style>

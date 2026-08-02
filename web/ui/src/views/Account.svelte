@@ -2,7 +2,7 @@
   import * as Card from '$lib/components/ui/card/index.js';
   import * as Table from '$lib/components/ui/table/index.js';
   import * as AlertDialog from '$lib/components/ui/alert-dialog/index.js';
-  import { Button, buttonVariants } from '$lib/components/ui/button/index.js';
+  import { Button } from '$lib/components/ui/button/index.js';
   import { Input } from '$lib/components/ui/input/index.js';
   import { Label } from '$lib/components/ui/label/index.js';
   import { Skeleton } from '$lib/components/ui/skeleton/index.js';
@@ -363,7 +363,7 @@
     </AlertDialog.Header>
     <AlertDialog.Footer>
       <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
-      <AlertDialog.Action class={buttonVariants({ variant: 'outline' })} onclick={revokeOne}>
+      <AlertDialog.Action variant="outline" onclick={revokeOne}>
         Sign out
       </AlertDialog.Action>
     </AlertDialog.Footer>
@@ -381,7 +381,7 @@
     <AlertDialog.Footer>
       <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
       <AlertDialog.Action
-        class={buttonVariants({ variant: 'outline' })}
+        variant="outline"
         onclick={async () => {
           await act(() => api.revokeAllSessions());
           location.reload();

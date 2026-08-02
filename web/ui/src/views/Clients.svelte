@@ -3,7 +3,7 @@
   import * as Table from '$lib/components/ui/table/index.js';
   import * as Sheet from '$lib/components/ui/sheet/index.js';
   import * as AlertDialog from '$lib/components/ui/alert-dialog/index.js';
-  import { Button, buttonVariants } from '$lib/components/ui/button/index.js';
+  import { Button } from '$lib/components/ui/button/index.js';
   import { Input } from '$lib/components/ui/input/index.js';
   import { Label } from '$lib/components/ui/label/index.js';
   import { Progress } from '$lib/components/ui/progress/index.js';
@@ -260,7 +260,7 @@
     <AlertDialog.Footer>
       <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
       <AlertDialog.Action
-        class={buttonVariants({ variant: 'outline' })}
+        variant="outline"
         onclick={() => setBlocked(true)}
       >
         Block

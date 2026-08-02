@@ -1,7 +1,7 @@
 <script>
   import * as Card from '$lib/components/ui/card/index.js';
   import * as AlertDialog from '$lib/components/ui/alert-dialog/index.js';
-  import { Button, buttonVariants } from '$lib/components/ui/button/index.js';
+  import { Button } from '$lib/components/ui/button/index.js';
   import Status from '$lib/components/status.svelte';
   import PageHeader from '$lib/components/page-header.svelte';
   import EmptyState from '$lib/components/empty-state.svelte';
@@ -195,14 +195,16 @@
     </AlertDialog.Header>
     <AlertDialog.Footer>
       <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
-      <!-- Outlined rather than filled: this is one click from making every
+      <!-- Outlined rather than filled: this is one press from making every
            client's traffic visible upstream, and a filled button invites the
-           reflexive press. -->
+           reflexive press. It carries the exposure hue because that is the
+           state it produces — the button previews what the panel becomes. -->
       <AlertDialog.Action
-        class={buttonVariants({ variant: 'outline' })}
+        variant="outline"
+        class="border-exposed/50 text-exposed hover:bg-exposed/10 hover:text-exposed"
         onclick={() => setMode('native')}
       >
-        Switch
+        Switch to direct
       </AlertDialog.Action>
     </AlertDialog.Footer>
   </AlertDialog.Content>
