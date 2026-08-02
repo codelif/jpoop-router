@@ -1,7 +1,10 @@
 # Build output
 /build/
 /dist/
-web/ui/dist/
+# The dashboard bundle is a build artefact, but the directory must exist for
+# go:embed to compile before `make ui` has ever run.
+web/ui/dist/*
+!web/ui/dist/.gitkeep
 web/ui/node_modules/
 
 # Site-specific configuration and secrets — never commit these.

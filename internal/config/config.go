@@ -283,6 +283,9 @@ type PathConfig struct {
 	Socket     string `toml:"socket"`
 	SecretKey  string `toml:"secret_key"`
 	Secrets    string `toml:"secrets"`
+	// AuthFile holds the administrator password verifier. Root-only: the
+	// console asks the daemon to verify a password rather than reading it.
+	AuthFile string `toml:"auth_file"`
 }
 
 // Duration wraps time.Duration with TOML string decoding, so the file can say
@@ -414,6 +417,10 @@ func (c *Config) applyDefaults() {
 	setDefault(&c.Paths.RuntimeDir, "/run/pi-router")
 	setDefault(&c.Paths.SecretKey, "/etc/pi-router/secret.key")
 	setDefault(&c.Paths.Secrets, "/etc/pi-router/secrets.toml")
+	if c.Paths.AuthFile == "" {
+		c.Paths.AuthFile = filepath.Join(
+			filepath.Dir(c.Paths.SecretKey), "admin-auth.json")
+	}
 	if c.Paths.Database == "" {
 		c.Paths.Database = filepath.Join(c.Paths.StateDir, "router.db")
 	}

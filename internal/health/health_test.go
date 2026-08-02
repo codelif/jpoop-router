@@ -1,0 +1,382 @@
+package health
+
+import (
+	"context"
+	"crypto/rand"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/codelif/pi-router/internal/captive"
+	"github.com/codelif/pi-router/internal/config"
+	"github.com/codelif/pi-router/internal/store"
+)
+
+func TestRingWrapsAndPreservesOrder(t *testing.T) {
+	ring := NewRing(3)
+	if points := ring.Points(); len(points) != 0 {
+		t.Errorf("a new ring should be empty, got %d points", len(points))
+	}
+
+	for i := int64(1); i <= 3; i++ {
+		ring.Add(Point{At: i, RxBps: i * 100})
+	}
+	points := ring.Points()
+	if len(points) != 3 || points[0].At != 1 || points[2].At != 3 {
+		t.Fatalf("points = %+v", points)
+	}
+
+	// Overwriting the oldest is the point of a ring: memory stays constant
+	// however long the daemon runs.
+	ring.Add(Point{At: 4, RxBps: 400})
+	points = ring.Points()
+	if len(points) != 3 {
+		t.Fatalf("ring grew beyond its size: %d", len(points))
+	}
+	if points[0].At != 2 || points[2].At != 4 {
+		t.Errorf("after wrapping, points = %+v; want 2,3,4 in order", points)
+	}
+}
+
+func TestRingSince(t *testing.T) {
+	ring := NewRing(10)
+	for i := int64(1); i <= 5; i++ {
+		ring.Add(Point{At: i})
+	}
+	recent := ring.Since(3)
+	if len(recent) != 2 || recent[0].At != 4 {
+		t.Errorf("Since(3) = %+v, want points 4 and 5", recent)
+	}
+	if got := ring.Since(99); len(got) != 0 {
+		t.Errorf("Since(future) = %+v, want nothing", got)
+	}
+}
+
+func TestBackoffGrowsAndIsCapped(t *testing.T) {
+	supervisor := &Supervisor{cfg: mustConfig(t)}
+
+	// A single failure retries at the normal cadence; only sustained failure
+	// should slow things down.
+	supervisor.captiveFails = 1
+	if got := supervisor.backoff(); got != 0 {
+		t.Errorf("backoff after one failure = %v, want 0", got)
+	}
+
+	supervisor.captiveFails = 2
+	first := supervisor.backoff()
+	supervisor.captiveFails = 4
+	later := supervisor.backoff()
+	if later <= first {
+		t.Errorf("backoff should grow: %v then %v", first, later)
+	}
+
+	// A portal outage lasting hours must not generate thousands of login
+	// attempts, so the delay is capped.
+	supervisor.captiveFails = 1000
+	capped := supervisor.backoff()
+	maximum := supervisor.cfg.Captive.MaxBackoff.Or(10 * time.Minute)
+	if capped > maximum {
+		t.Errorf("backoff = %v, want it capped at %v", capped, maximum)
+	}
+}
+
+// stubDriver returns scripted outcomes per username.
+type stubDriver struct {
+	results  map[string]captive.Result
+	attempts atomic.Int64
+	order    []string
+}
+
+func (d *stubDriver) Name() string { return "stub" }
+
+func (d *stubDriver) Login(_ context.Context, _ *http.Client, username, _ string) captive.Result {
+	d.attempts.Add(1)
+	d.order = append(d.order, username)
+	if result, ok := d.results[username]; ok {
+		return result
+	}
+	return captive.Result{Outcome: captive.OutcomePortalError, Message: "unscripted"}
+}
+
+type harness struct {
+	supervisor *Supervisor
+	store      *store.Store
+	driver     *stubDriver
+	online     *atomic.Bool
+	ctx        context.Context
+}
+
+func newHarness(t *testing.T, results map[string]captive.Result) *harness {
+	t.Helper()
+
+	online := &atomic.Bool{}
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if online.Load() {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// A captive portal intercepts by answering with its own page.
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("<html>sign in</html>"))
+	}))
+	t.Cleanup(probe.Close)
+
+	cfg := mustConfig(t)
+	cfg.Captive.ProbeURL = probe.URL
+
+	key := make([]byte, store.KeySize)
+	rand.Read(key)
+	database, err := store.Open(store.Options{
+		Path: filepath.Join(t.TempDir(), "router.db"),
+		Key:  key,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+
+	driver := &stubDriver{results: results}
+	supervisor := New(Options{
+		Config:  cfg,
+		Store:   database,
+		Captive: driver,
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	return &harness{
+		supervisor: supervisor,
+		store:      database,
+		driver:     driver,
+		online:     online,
+		ctx:        t.Context(),
+	}
+}
+
+func mustConfig(t *testing.T) *config.Config {
+	t.Helper()
+	cfg, err := config.Parse([]byte(`
+version = 1
+[downstream]
+interface = "eth0"
+cidr = "192.168.50.1/24"
+[uplink]
+interface = "wlan0"
+[[uplink.profile]]
+name = "ap"
+ssid = "AP1207"
+security = "none"
+[captive]
+driver = "sophos"
+endpoint = "http://portal.invalid"
+probe_interval = "30s"
+retry_cooldown = "5m"
+error_cooldown = "1m"
+max_backoff = "10m"
+[egress]
+mode = "xray"
+expected_ip = "203.0.113.10"
+[egress.xray]
+server = "tunnel.example.net"
+secret_ref = "xray.uuid"
+[web]
+listen = "192.168.50.1:443"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func (h *harness) addCredential(t *testing.T, username string) int64 {
+	t.Helper()
+	id, err := h.store.SaveCredential(h.ctx, store.SaveCredentialRequest{
+		Username: username, Password: "password-" + username, Enabled: true,
+	}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestLoginRotatesPastExhaustedAccounts(t *testing.T) {
+	h := newHarness(t, map[string]captive.Result{
+		"spent":   {Outcome: captive.OutcomeQuotaExceeded, Message: "data transfer limit exceeded"},
+		"wrong":   {Outcome: captive.OutcomeRejected, Message: "invalid username or password"},
+		"working": {Outcome: captive.OutcomeAccepted, Message: "logged in"},
+	})
+	h.addCredential(t, "spent")
+	h.addCredential(t, "wrong")
+	workingID := h.addCredential(t, "working")
+
+	// The probe only starts succeeding once the driver reports acceptance,
+	// mirroring a portal that binds the session on a successful login.
+	h.driver.results["working"] = captive.Result{Outcome: captive.OutcomeAccepted}
+	go func() {
+		for range 100 {
+			if h.driver.attempts.Load() >= 3 {
+				h.online.Store(true)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	if !h.supervisor.attemptLogin(h.ctx) {
+		t.Fatal("login should have succeeded on the third credential")
+	}
+	if got := h.driver.order; len(got) != 3 {
+		t.Errorf("tried %v, want all three in order", got)
+	}
+
+	active, _ := h.store.Runtime(h.ctx, store.RuntimeActiveCredential, "")
+	if active != itoa(workingID) {
+		t.Errorf("active credential = %q, want %d", active, workingID)
+	}
+
+	// Each failure must be recorded with the portal's own verdict, which is
+	// usually the only clue about why an account stopped working.
+	spent, _ := h.store.Credentials(h.ctx)
+	if spent[0].LastStatus != store.StatusQuotaExceeded {
+		t.Errorf("exhausted account status = %q", spent[0].LastStatus)
+	}
+	if spent[1].LastStatus != store.StatusRejected {
+		t.Errorf("rejected account status = %q", spent[1].LastStatus)
+	}
+}
+
+func TestLoginSkipsCredentialsInCooldown(t *testing.T) {
+	h := newHarness(t, map[string]captive.Result{
+		"fresh": {Outcome: captive.OutcomeAccepted},
+	})
+	cooling := h.addCredential(t, "cooling")
+	h.addCredential(t, "fresh")
+
+	// A definitive rejection puts an account in cooldown; retrying it
+	// immediately just burns attempts and can trip lockout upstream.
+	if err := h.store.RecordFailure(h.ctx, cooling,
+		store.StatusRejected, "invalid credentials"); err != nil {
+		t.Fatal(err)
+	}
+
+	h.online.Store(true)
+	if !h.supervisor.attemptLogin(h.ctx) {
+		t.Fatal("login should have succeeded")
+	}
+	for _, tried := range h.driver.order {
+		if tried == "cooling" {
+			t.Error("a credential in cooldown should have been skipped")
+		}
+	}
+}
+
+func TestReportedSuccessMustBeConfirmed(t *testing.T) {
+	h := newHarness(t, map[string]captive.Result{
+		"optimistic": {Outcome: captive.OutcomeAccepted, Message: "logged in"},
+	})
+	id := h.addCredential(t, "optimistic")
+
+	// Some gateways answer optimistically and only then bind the session —
+	// or fail to. Believing the response without confirming would leave the
+	// router convinced it is online while every client sees the portal.
+	h.online.Store(false)
+
+	if h.supervisor.attemptLogin(h.ctx) {
+		t.Fatal("an unconfirmed login should not be treated as success")
+	}
+	credential, err := h.store.Credential(h.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credential.LastStatus != store.StatusPortalError {
+		t.Errorf("status = %q, want %q", credential.LastStatus, store.StatusPortalError)
+	}
+	if active, _ := h.store.Runtime(h.ctx, store.RuntimeActiveCredential, ""); active != "" {
+		t.Errorf("no credential should be marked active, got %q", active)
+	}
+}
+
+func TestLoginWithNoCredentialsIsLogged(t *testing.T) {
+	h := newHarness(t, nil)
+
+	if h.supervisor.attemptLogin(h.ctx) {
+		t.Fatal("login cannot succeed with no credentials")
+	}
+	events, err := h.store.Events(h.ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 || events[0].Level != store.LevelError {
+		t.Errorf("expected an error event, got %+v", events)
+	}
+}
+
+func TestAllCredentialsCoolingIsNotAnError(t *testing.T) {
+	h := newHarness(t, nil)
+	id := h.addCredential(t, "only")
+	h.store.RecordFailure(h.ctx, id, store.StatusRejected, "invalid")
+
+	before, _ := h.store.Events(h.ctx, 100)
+	if h.supervisor.attemptLogin(h.ctx) {
+		t.Fatal("login should not succeed while everything is cooling")
+	}
+	after, _ := h.store.Events(h.ctx, 100)
+
+	// Everything being in cooldown is the retry policy working as designed,
+	// not a new fault, so it must not spam the event log every cycle.
+	if len(after) != len(before) {
+		t.Errorf("cooldown produced %d new events, want none", len(after)-len(before))
+	}
+	if h.driver.attempts.Load() != 0 {
+		t.Errorf("the portal was contacted %d times during cooldown", h.driver.attempts.Load())
+	}
+}
+
+func TestSubscribeReceivesNotifications(t *testing.T) {
+	h := newHarness(t, nil)
+
+	updates, unsubscribe := h.supervisor.Subscribe()
+	defer unsubscribe()
+
+	h.supervisor.notify()
+	select {
+	case <-updates:
+	case <-time.After(time.Second):
+		t.Fatal("subscriber was not notified")
+	}
+
+	// Notifications are edge signals, not a queue: a slow subscriber must not
+	// block the supervisor.
+	for range 100 {
+		h.supervisor.notify()
+	}
+}
+
+func TestOutcomeToStatusMapping(t *testing.T) {
+	for outcome, want := range map[captive.Outcome]string{
+		captive.OutcomeQuotaExceeded: store.StatusQuotaExceeded,
+		captive.OutcomeRejected:      store.StatusRejected,
+		captive.OutcomeNetworkError:  store.StatusNetworkError,
+		captive.OutcomePortalError:   store.StatusPortalError,
+	} {
+		if got := outcomeToStatus(outcome); got != want {
+			t.Errorf("outcomeToStatus(%s) = %q, want %q", outcome, got, want)
+		}
+	}
+}
+
+func itoa(value int64) string {
+	if value == 0 {
+		return "0"
+	}
+	var digits []byte
+	for value > 0 {
+		digits = append([]byte{byte('0' + value%10)}, digits...)
+		value /= 10
+	}
+	return string(digits)
+}

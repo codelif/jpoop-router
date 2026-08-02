@@ -1,0 +1,499 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/codelif/pi-router/internal/auth"
+	"github.com/codelif/pi-router/internal/ipc"
+	"github.com/codelif/pi-router/internal/store"
+	"github.com/codelif/pi-router/internal/telemetry"
+)
+
+// registerHandlers wires every callable method.
+//
+// The set registered here must match the protocol registry exactly; ipc.Handle
+// panics on an unregistered name, so a method cannot reach the socket without
+// an access class having been chosen for it.
+func (d *Daemon) registerHandlers() {
+	s := d.server
+
+	s.Handle(ipc.MethodStatus, d.handleStatus)
+	s.Handle(ipc.MethodSnapshot, d.handleSnapshot)
+	s.Handle(ipc.MethodEvents, d.handleEvents)
+	s.Handle(ipc.MethodUsage, d.handleUsage)
+	s.Handle(ipc.MethodSamples, d.handleSamples)
+	s.Handle(ipc.MethodClients, d.handleClients)
+	s.Handle(ipc.MethodSessions, d.handleSessions)
+	s.Handle(ipc.MethodScan, d.handleScan)
+
+	s.Handle(ipc.MethodSaveCredential, d.handleSaveCredential)
+	s.Handle(ipc.MethodToggleCredential, d.handleToggleCredential)
+	s.Handle(ipc.MethodArchiveCredential, d.handleArchiveCredential)
+	s.Handle(ipc.MethodMoveCredential, d.handleMoveCredential)
+	s.Handle(ipc.MethodPreferCredential, d.handlePreferCredential)
+
+	s.Handle(ipc.MethodSetEgressMode, d.handleSetEgressMode)
+	s.Handle(ipc.MethodRestartTunnel, d.handleRestartTunnel)
+	s.Handle(ipc.MethodRunHealth, d.handleRunHealth)
+	s.Handle(ipc.MethodCaptiveLogin, d.handleCaptiveLogin)
+
+	s.Handle(ipc.MethodLabelClient, d.handleLabelClient)
+
+	s.Handle(ipc.MethodAuthVerify, d.handleAuthVerify)
+	s.Handle(ipc.MethodAuthSetPass, d.handleSetPassword)
+	s.Handle(ipc.MethodSessionNew, d.handleSessionNew)
+	s.Handle(ipc.MethodSessionCheck, d.handleSessionCheck)
+	s.Handle(ipc.MethodSessionEnd, d.handleSessionEnd)
+	s.Handle(ipc.MethodSessionEndAll, d.handleSessionEndAll)
+
+	s.Handle(ipc.MethodBackup, d.handleBackup)
+}
+
+// --- read methods -----------------------------------------------------------
+
+func (d *Daemon) handleStatus(ctx context.Context, _ *ipc.Call) (any, error) {
+	state := d.supervisor.State()
+	return map[string]any{
+		"version":        d.version,
+		"captive_online": state.CaptiveOnline,
+		"tunnel_healthy": state.TunnelHealthy,
+		"effective_mode": state.EffectiveMode,
+		"requested_mode": state.RequestedMode,
+		"rx_bps":         state.RxBps,
+		"tx_bps":         state.TxBps,
+		"last_cycle":     state.LastCycle.Unix(),
+	}, nil
+}
+
+func (d *Daemon) handleSnapshot(ctx context.Context, _ *ipc.Call) (any, error) {
+	return d.snapshot(ctx)
+}
+
+func (d *Daemon) handleEvents(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Limit int   `json:"limit"`
+		After int64 `json:"after"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	if params.After > 0 {
+		return d.store.EventsSince(ctx, params.After, params.Limit)
+	}
+	return d.store.Events(ctx, params.Limit)
+}
+
+func (d *Daemon) handleUsage(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Limit int `json:"limit"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	return d.store.Usage(ctx, params.Limit)
+}
+
+func (d *Daemon) handleSamples(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		SinceHours int `json:"since_hours"`
+		Limit      int `json:"limit"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	hours := params.SinceHours
+	if hours <= 0 || hours > 24*14 {
+		hours = 24
+	}
+	return d.store.Samples(ctx, time.Now().Add(-time.Duration(hours)*time.Hour), params.Limit)
+}
+
+func (d *Daemon) handleClients(ctx context.Context, _ *ipc.Call) (any, error) {
+	clients, err := d.store.Clients(ctx, 24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	live := d.supervisor.LiveClientRates()
+	for i := range clients {
+		if rate, ok := live[clients[i].MAC]; ok {
+			clients[i].RxBps = rate.RxBps
+			clients[i].TxBps = rate.TxBps
+		}
+	}
+	return clients, nil
+}
+
+func (d *Daemon) handleSessions(ctx context.Context, _ *ipc.Call) (any, error) {
+	return d.store.Sessions(ctx)
+}
+
+func (d *Daemon) handleScan(ctx context.Context, _ *ipc.Call) (any, error) {
+	if d.wireless == nil {
+		return nil, ipc.Errorf(ipc.CodeUnavailable, "this router has no wireless uplink")
+	}
+	results, err := d.wireless.Scan(d.cfg.Uplink.Interface)
+	if err != nil {
+		if errors.Is(err, telemetry.ErrNoInterface) {
+			return nil, ipc.Errorf(ipc.CodeUnavailable,
+				"interface %s is not present", d.cfg.Uplink.Interface)
+		}
+		return nil, err
+	}
+	return results, nil
+}
+
+// --- credential methods -----------------------------------------------------
+
+func (d *Daemon) handleSaveCredential(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		ID       int64  `json:"id"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Enabled  bool   `json:"enabled"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+
+	// Back up before any change that could lose a working credential.
+	d.backupQuietly(ctx)
+
+	id, err := d.store.SaveCredential(ctx, store.SaveCredentialRequest{
+		ID:       params.ID,
+		Username: params.Username,
+		Password: params.Password,
+		Enabled:  params.Enabled,
+	}, call.Actor())
+	if err != nil {
+		return nil, asInvalid(err)
+	}
+	return map[string]int64{"id": id}, nil
+}
+
+func (d *Daemon) handleToggleCredential(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		ID      int64 `json:"id"`
+		Enabled bool  `json:"enabled"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	if err := d.store.SetCredentialEnabled(ctx, params.ID, params.Enabled, call.Actor()); err != nil {
+		return nil, asInvalid(err)
+	}
+	return nil, nil
+}
+
+func (d *Daemon) handleArchiveCredential(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		ID int64 `json:"id"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	d.backupQuietly(ctx)
+	if err := d.store.ArchiveCredential(ctx, params.ID, call.Actor()); err != nil {
+		return nil, asInvalid(err)
+	}
+	return nil, nil
+}
+
+func (d *Daemon) handleMoveCredential(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		ID int64  `json:"id"`
+		To string `json:"direction"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	if params.To != "up" && params.To != "down" {
+		return nil, ipc.Errorf(ipc.CodeInvalid, "direction must be up or down")
+	}
+	if err := d.store.MoveCredential(ctx, params.ID, params.To == "up"); err != nil {
+		return nil, asInvalid(err)
+	}
+	return nil, nil
+}
+
+func (d *Daemon) handlePreferCredential(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		ID int64 `json:"id"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	if err := d.store.PreferCredential(ctx, params.ID, call.Actor()); err != nil {
+		return nil, asInvalid(err)
+	}
+	return nil, nil
+}
+
+// --- control methods --------------------------------------------------------
+
+func (d *Daemon) handleSetEgressMode(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Mode string `json:"mode"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	if err := d.supervisor.SetMode(ctx, params.Mode, call.Actor()); err != nil {
+		return nil, ipc.Errorf(ipc.CodeInvalid, "%s", err.Error())
+	}
+	return nil, nil
+}
+
+func (d *Daemon) handleRestartTunnel(ctx context.Context, call *ipc.Call) (any, error) {
+	if err := d.supervisor.RestartTunnel(ctx, call.Actor()); err != nil {
+		return nil, ipc.Errorf(ipc.CodeInvalid, "%s", err.Error())
+	}
+	return nil, nil
+}
+
+func (d *Daemon) handleRunHealth(ctx context.Context, call *ipc.Call) (any, error) {
+	d.supervisor.Trigger()
+	d.store.AddEvent(ctx, store.LevelInfo, "admin",
+		"Requested an immediate health check", 0, call.Actor())
+	return nil, nil
+}
+
+func (d *Daemon) handleCaptiveLogin(ctx context.Context, call *ipc.Call) (any, error) {
+	d.store.AddEvent(ctx, store.LevelInfo, "admin",
+		"Requested a captive portal login", 0, call.Actor())
+	d.supervisor.Trigger()
+	return nil, nil
+}
+
+func (d *Daemon) handleLabelClient(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		MAC   string `json:"mac"`
+		Label string `json:"label"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	if err := d.store.LabelClient(ctx, params.MAC, params.Label, call.Actor()); err != nil {
+		return nil, asInvalid(err)
+	}
+	return nil, nil
+}
+
+// --- authentication methods -------------------------------------------------
+
+// handleAuthVerify checks a password and, on success, issues a session.
+//
+// The console never sees the stored verifier: it forwards what the user typed
+// and receives only a verdict and, if that verdict is favourable, a session
+// token. A flaw in the process that terminates TLS therefore cannot leak the
+// material an attacker would need offline.
+func (d *Daemon) handleAuthVerify(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Password  string `json:"password"`
+		TOTP      string `json:"totp"`
+		Source    string `json:"source"`
+		UserAgent string `json:"user_agent"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+
+	source := store.Clean(params.Source, 64)
+	if source == "" {
+		source = "unknown"
+	}
+
+	// Delay rather than refuse. Refusing after N failures would let anyone
+	// reaching the relay lock the operator out of their own router, since
+	// every remote request shares one source address.
+	if delay := d.limiter.Delay(source); delay > 0 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+
+	config, err := auth.Load(d.authPath())
+	if err != nil {
+		if errors.Is(err, auth.ErrNotInitialized) {
+			return nil, ipc.Errorf(ipc.CodeUnavailable,
+				"no administrator password has been configured")
+		}
+		return nil, err
+	}
+
+	if !config.Verify(params.Password) {
+		d.limiter.RecordFailure(source)
+		d.store.AddEvent(ctx, store.LevelWarning, "auth",
+			"Failed sign-in attempt from "+source, 0, call.Actor())
+		return nil, ipc.Errorf(ipc.CodeDenied, "incorrect password")
+	}
+
+	if config.TOTPSecret != "" {
+		if !auth.VerifyTOTP(config.TOTPSecret, params.TOTP, time.Now()) {
+			d.limiter.RecordFailure(source)
+			d.store.AddEvent(ctx, store.LevelWarning, "auth",
+				"Failed second factor from "+source, 0, call.Actor())
+			return nil, ipc.Errorf(ipc.CodeDenied, "incorrect authentication code")
+		}
+	}
+
+	d.limiter.RecordSuccess(source)
+
+	// Upgrade a verifier written with older, cheaper parameters now that we
+	// have the plaintext in hand.
+	if config.NeedsRehash() {
+		if upgraded, err := auth.Hash(params.Password); err == nil {
+			upgraded.TOTPSecret = config.TOTPSecret
+			if err := upgraded.Save(d.authPath(), 0); err == nil {
+				d.log.Info("upgraded the stored password verifier")
+			}
+		}
+	}
+
+	token, session, err := d.store.CreateSession(ctx,
+		d.cfg.Web.SessionTTL.Or(8*time.Hour), source, params.UserAgent)
+	if err != nil {
+		return nil, err
+	}
+	d.store.AddEvent(ctx, store.LevelInfo, "auth",
+		"Signed in from "+source, 0, call.Actor())
+
+	return map[string]any{
+		"token":      token,
+		"csrf":       session.CSRFToken,
+		"expires_at": session.ExpiresAt,
+	}, nil
+}
+
+func (d *Daemon) handleSessionNew(ctx context.Context, call *ipc.Call) (any, error) {
+	return d.handleAuthVerify(ctx, call)
+}
+
+func (d *Daemon) handleSessionCheck(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Token string `json:"token"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	session, err := d.store.LookupSession(ctx, params.Token,
+		d.cfg.Web.IdleTimeout.Or(time.Hour))
+	if err != nil {
+		return nil, ipc.Errorf(ipc.CodeDenied, "the session is not valid")
+	}
+	return map[string]any{
+		"csrf":       session.CSRFToken,
+		"expires_at": session.ExpiresAt,
+		"created_at": session.CreatedAt,
+	}, nil
+}
+
+func (d *Daemon) handleSessionEnd(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Token string `json:"token"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	return nil, d.store.RevokeSessionToken(ctx, params.Token)
+}
+
+func (d *Daemon) handleSessionEndAll(ctx context.Context, call *ipc.Call) (any, error) {
+	count, err := d.store.RevokeAllSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d.store.AddEvent(ctx, store.LevelWarning, "auth",
+		"Signed out every session", 0, call.Actor())
+	return map[string]int64{"revoked": count}, nil
+}
+
+// handleSetPassword changes the administrator password.
+func (d *Daemon) handleSetPassword(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Current string `json:"current"`
+		New     string `json:"new"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+
+	existing, err := auth.Load(d.authPath())
+	switch {
+	case err == nil:
+		// Requiring the current password means a hijacked session cannot
+		// lock the real operator out by changing the password.
+		if !existing.Verify(params.Current) {
+			d.store.AddEvent(ctx, store.LevelWarning, "auth",
+				"Password change rejected: the current password was wrong", 0, call.Actor())
+			return nil, ipc.Errorf(ipc.CodeDenied, "the current password is incorrect")
+		}
+	case errors.Is(err, auth.ErrNotInitialized):
+		// First-time setup: nothing to verify against.
+	default:
+		return nil, err
+	}
+
+	updated, err := auth.Hash(params.New)
+	if err != nil {
+		return nil, ipc.Errorf(ipc.CodeInvalid, "%s", err.Error())
+	}
+	if existing != nil {
+		updated.TOTPSecret = existing.TOTPSecret
+	}
+	if err := updated.Save(d.authPath(), 0); err != nil {
+		return nil, err
+	}
+
+	// Every existing session was issued against the old password. A stolen
+	// session must not outlive the credential rotation meant to stop it.
+	revoked, _ := d.store.RevokeAllSessions(ctx)
+	d.store.AddEvent(ctx, store.LevelWarning, "auth",
+		"Changed the administrator password", 0, call.Actor())
+
+	return map[string]int64{"sessions_revoked": revoked}, nil
+}
+
+// --- privileged methods -----------------------------------------------------
+
+func (d *Daemon) handleBackup(ctx context.Context, call *ipc.Call) (any, error) {
+	path, err := d.Backup(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d.store.AddEvent(ctx, store.LevelInfo, "admin",
+		"Backed up the database", 0, call.Actor())
+	return map[string]string{"path": path}, nil
+}
+
+// backupQuietly takes a backup without failing the caller if it cannot.
+//
+// A backup failure must not block an operator from fixing a credential: the
+// change is the urgent thing, the backup is insurance.
+func (d *Daemon) backupQuietly(ctx context.Context) {
+	if _, err := d.Backup(ctx); err != nil {
+		d.log.Warn("could not back up the database before a change", "error", err)
+	}
+}
+
+// asInvalid maps store errors onto protocol codes so the console can respond
+// with a meaningful status rather than a blanket failure.
+func asInvalid(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return ipc.Errorf(ipc.CodeNotFound, "%s", err.Error())
+	}
+	var coded *ipc.Error
+	if errors.As(err, &coded) {
+		return err
+	}
+	// Everything the store rejects is a violated invariant with a message
+	// written for a human — "at least one credential must remain enabled" —
+	// so surfacing it verbatim is both safe and useful.
+	return ipc.Errorf(ipc.CodeInvalid, "%s", err.Error())
+}
