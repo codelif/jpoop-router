@@ -206,6 +206,26 @@ confirm_window = "5m"
 # divert_suffix = ".distro-package"
 
 # ---------------------------------------------------------------------------
+# Clock.
+#
+# A Raspberry Pi has no battery-backed clock: every boot starts from whatever
+# systemd last recorded, and stays wrong until something corrects it. A wrong
+# clock misfiles traffic accounting, timestamps the event log wrongly, expires
+# console sessions at the wrong moment, and eventually breaks TLS.
+#
+# "tunnelled" carries NTP through the egress tunnel, for the common case of a
+# captive network that drops outbound UDP/123 — the tunnel's exit can reach
+# NTP even when this network cannot. "direct" is for a network that permits
+# NTP. "none" leaves the clock to the distribution.
+# ---------------------------------------------------------------------------
+[time]
+mode        = "tunnelled"
+servers     = ["time.cloudflare.com", "time.google.com"]
+# Each server is offered on its own loopback port, starting here: a
+# fixed-destination tunnel inbound forwards to exactly one address.
+listen_base = 11123
+
+# ---------------------------------------------------------------------------
 # Paths. Defaults suit a package install; override only for testing.
 # ---------------------------------------------------------------------------
 [paths]

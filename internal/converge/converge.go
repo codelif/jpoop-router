@@ -138,6 +138,10 @@ func (c *Converger) Run(ctx context.Context) (*Plan, error) {
 	if err := c.convergeRelay(ctx, plan); err != nil {
 		return plan, err
 	}
+	// After the tunnel, which carries NTP when the network blocks it.
+	if err := c.convergeTime(ctx, plan); err != nil {
+		return plan, err
+	}
 	// The uplink comes last, and deliberately so: it is the only step that can
 	// disconnect the machine running the deploy.
 	if err := c.convergeUplink(ctx, plan); err != nil {

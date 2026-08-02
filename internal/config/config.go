@@ -36,6 +36,7 @@ type Config struct {
 	Remote     RemoteConfig     `toml:"remote"`
 	Web        WebConfig        `toml:"web"`
 	Firmware   FirmwareConfig   `toml:"firmware"`
+	Time       TimeConfig       `toml:"time"`
 	Paths      PathConfig       `toml:"paths"`
 }
 
@@ -201,6 +202,46 @@ type XrayConfig struct {
 
 	// Bypass lists destination prefixes that must never be tunnelled.
 	Bypass []string `toml:"bypass"`
+}
+
+// TimeMode selects how the clock is disciplined.
+type TimeMode string
+
+// Supported time-synchronisation modes.
+const (
+	// TimeNone leaves the clock to whatever the distribution configured.
+	TimeNone TimeMode = "none"
+	// TimeDirect points the time client straight at the servers, for a
+	// network that allows outbound NTP.
+	TimeDirect TimeMode = "direct"
+	// TimeTunnelled carries NTP through the egress tunnel, for a network that
+	// blocks UDP/123 — which captive campus networks routinely do.
+	TimeTunnelled TimeMode = "tunnelled"
+)
+
+// TimeConfig describes how the router keeps its clock.
+//
+// This matters more here than on an ordinary machine. A Raspberry Pi has no
+// battery-backed clock, so every boot starts from whatever systemd last
+// recorded and the time is wrong until something corrects it — and on this
+// site nothing could, because the campus blocks NTP outright. A wrong clock
+// silently misfiles traffic accounting, expires console sessions early or
+// late, timestamps the event log wrongly, and eventually breaks TLS.
+type TimeConfig struct {
+	Mode TimeMode `toml:"mode"`
+
+	// Servers are the upstream NTP servers. More than one is worth having:
+	// NTP is designed to compare sources, and a single one cannot be checked
+	// against anything.
+	Servers []string `toml:"servers"`
+
+	// ListenBase is the first loopback port offered to the time client in
+	// tunnelled mode. Each server gets the next port up.
+	ListenBase int `toml:"listen_base"`
+
+	// Drop-in written for systemd-timesyncd.
+	DropIn string `toml:"drop_in"`
+	Unit   string `toml:"unit"`
 }
 
 // RemoteMode selects how the console is reached from outside the LAN.
@@ -446,6 +487,15 @@ func (c *Config) applyDefaults() {
 	setDefaultInt(&rl.PerSourceBurst, 5)
 	setDefaultInt(&rl.GlobalBurst, 60)
 
+	setDefault((*string)(&c.Time.Mode), string(TimeNone))
+	setDefaultInt(&c.Time.ListenBase, 11123)
+	setDefault(&c.Time.Unit, "systemd-timesyncd.service")
+	setDefault(&c.Time.DropIn,
+		"/etc/systemd/timesyncd.conf.d/10-pi-router.conf")
+	if len(c.Time.Servers) == 0 && c.Time.Mode != TimeNone {
+		c.Time.Servers = []string{"time.cloudflare.com", "time.google.com"}
+	}
+
 	setDefault(&c.Paths.StateDir, "/var/lib/pi-router")
 	setDefault(&c.Paths.BackupDir, "/var/backups/pi-router")
 	setDefault(&c.Paths.RuntimeDir, "/run/pi-router")
@@ -677,6 +727,29 @@ func (c *Config) Validate() error {
 		}
 	default:
 		add("remote.mode %q is not supported", c.Remote.Mode)
+	}
+
+	switch c.Time.Mode {
+	case TimeNone:
+	case TimeDirect, TimeTunnelled:
+		if len(c.Time.Servers) == 0 {
+			add("time.servers is required for mode %q", c.Time.Mode)
+		}
+		if c.Time.Mode == TimeTunnelled {
+			if c.Egress.Mode != EgressXray {
+				// The inbounds that carry NTP live in the tunnel's own
+				// configuration, so there is nowhere to put them otherwise.
+				add("time.mode %q requires egress.mode = %q",
+					c.Time.Mode, EgressXray)
+			}
+			last := c.Time.ListenBase + len(c.Time.Servers) - 1
+			if c.Time.ListenBase < 1 || last > 65535 {
+				add("time.listen_base %d does not leave room for %d servers",
+					c.Time.ListenBase, len(c.Time.Servers))
+			}
+		}
+	default:
+		add("time.mode %q is not supported", c.Time.Mode)
 	}
 
 	if c.Web.Listen == "" {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -228,11 +229,37 @@ func (c *Converger) renderXray() ([]byte, error) {
 		},
 	}
 
+	// NTP, when the network blocks it and the tunnel is the way out.
+	//
+	// A dokodemo-door with a fixed destination rather than the transparent
+	// inbound: the time client is on this machine, so its packets never reach
+	// the prerouting hook where interception happens. Each server gets its own
+	// loopback port because a fixed-destination inbound forwards to exactly
+	// one address, and NTP is meaningfully better with more than one source.
+	if c.cfg.Time.Mode == config.TimeTunnelled {
+		for i, server := range c.cfg.Time.Servers {
+			document.Inbounds = append(document.Inbounds, xrayInbound{
+				Tag:      fmt.Sprintf("ntp-in-%d", i),
+				Listen:   "127.0.0.1",
+				Port:     c.cfg.Time.ListenBase + i,
+				Protocol: "dokodemo-door",
+				Settings: xrayDokodemoSettings{
+					Network: "udp",
+					Address: server,
+					Port:    123,
+				},
+			})
+			document.Routing.Rules[0].InboundTag = append(
+				document.Routing.Rules[0].InboundTag,
+				fmt.Sprintf("ntp-in-%d", i))
+		}
+	}
+
 	return json.MarshalIndent(document, "", "  ")
 }
 
 // convergeXray writes the tunnel configuration when it differs.
-func (c *Converger) convergeXray(_ context.Context, plan *Plan) error {
+func (c *Converger) convergeXray(ctx context.Context, plan *Plan) error {
 	if c.cfg.Egress.Mode != config.EgressXray {
 		plan.add(Change{Resource: "xray/config", Action: ActionNoop})
 		return nil
@@ -274,6 +301,18 @@ func (c *Converger) convergeXray(_ context.Context, plan *Plan) error {
 	if err := writeFileAtomic(path, rendered, 0o640); err != nil {
 		change.Err = err
 		return nil
+	}
+
+	// A rendered configuration the tunnel has not read is not a converged
+	// system, it is a system that will change behaviour at the next
+	// unrelated restart. Restarting here costs a few seconds of client
+	// connections; the health supervisor reinstalls interception on its next
+	// cycle.
+	if unit := c.cfg.Egress.Xray.Unit; unit != "" {
+		if _, err := c.runner.Run(ctx, "systemctl", "", "restart", unit); err != nil {
+			change.Err = err
+			return nil
+		}
 	}
 	change.Applied = true
 	return nil
@@ -355,4 +394,14 @@ func orDefault(value, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+// readFileIfExists returns nil content and no error when the file is absent,
+// so callers can tell "not there yet" from "could not be read".
+func readFileIfExists(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return data, err
 }

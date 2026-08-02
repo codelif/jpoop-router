@@ -1,0 +1,119 @@
+package converge
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/codelif/pi-router/internal/config"
+)
+
+// The shared fixture routes natively; tunnelled time needs a tunnel to ride.
+var tunnelSite = strings.Replace(site, `mode = "native"`, `mode = "xray"
+expected_ip = "203.0.113.10"
+
+[egress.xray]
+server = "tunnel.example.net"
+secret_ref = "xray.uuid"`, 1)
+
+const timeSection = `
+[time]
+mode = "tunnelled"
+servers = ["time.cloudflare.com", "time.google.com"]
+listen_base = 11123
+`
+
+// The whole point of tunnelled mode: the time client must be pointed at the
+// loopback ports the tunnel forwards, not at the servers directly, because
+// this network drops outbound UDP/123.
+func TestTunnelledTimePointsAtLoopbackPorts(t *testing.T) {
+	cfg := load(t, tunnelSite+timeSection)
+
+	rendered := renderTimesyncd(cfg)
+	if !strings.Contains(rendered, "NTP=127.0.0.1:11123 127.0.0.1:11124") {
+		t.Errorf("expected loopback NTP servers:\n%s", rendered)
+	}
+	// A fallback pool that cannot be reached only spends timeouts before the
+	// servers that can.
+	if !strings.Contains(rendered, "FallbackNTP=\n") {
+		t.Errorf("the fallback pool should be cleared:\n%s", rendered)
+	}
+	// Which port reaches which server is exactly what an operator needs when
+	// this does not work.
+	for _, want := range []string{
+		"127.0.0.1:11123 -> time.cloudflare.com:123",
+		"127.0.0.1:11124 -> time.google.com:123",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("missing mapping comment %q:\n%s", want, rendered)
+		}
+	}
+}
+
+// Direct mode is for a network that permits NTP, and must not invent ports.
+func TestDirectTimeUsesTheServersThemselves(t *testing.T) {
+	cfg := load(t, tunnelSite+strings.Replace(timeSection, `mode = "tunnelled"`, `mode = "direct"`, 1))
+
+	rendered := renderTimesyncd(cfg)
+	if !strings.Contains(rendered, "NTP=time.cloudflare.com time.google.com") {
+		t.Errorf("direct mode should name the servers:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "127.0.0.1") {
+		t.Errorf("direct mode should not use loopback ports:\n%s", rendered)
+	}
+}
+
+// Every server needs its own inbound: a fixed-destination dokodemo-door
+// forwards to exactly one address, so one port cannot serve two servers.
+func TestTunnelledTimeRendersOneInboundPerServer(t *testing.T) {
+	cfg := load(t, tunnelSite+timeSection)
+
+	secrets := config.NewSecrets(map[string]string{
+		"xray.uuid":        "00000000-0000-4000-8000-000000000000",
+		"uplink.ap-5g.key": "unused",
+	})
+	converger := New(cfg, secrets, nil)
+	document, err := converger.renderXray()
+	if err != nil {
+		t.Fatalf("renderXray: %v", err)
+	}
+	rendered := string(document)
+
+	for _, want := range []string{
+		`"tag": "ntp-in-0"`,
+		`"tag": "ntp-in-1"`,
+		`"port": 11123`,
+		`"port": 11124`,
+		`"address": "time.cloudflare.com"`,
+		`"address": "time.google.com"`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered tunnel config is missing %q", want)
+		}
+	}
+	// An inbound that is not routed to the tunnel outbound reaches nothing.
+	if !strings.Contains(rendered, `"ntp-in-0"`) ||
+		!strings.Contains(rendered, `"ntp-in-1"`) {
+		t.Error("the NTP inbounds must be routed to the tunnel outbound")
+	}
+	// Loopback only. These forward to a fixed destination with no
+	// authentication, so exposing them on the LAN would be an open relay.
+	if strings.Count(rendered, `"listen": "127.0.0.1"`) < 3 {
+		t.Error("the NTP inbounds must listen on loopback only")
+	}
+}
+
+// With time management off, convergence must leave the host's own
+// configuration alone rather than asserting an opinion about it.
+func TestTimeIsANoopWhenUnmanaged(t *testing.T) {
+	cfg := load(t, site)
+
+	converger := New(cfg, nil, refusingRunner{t})
+	plan := &Plan{}
+	if err := converger.convergeTime(context.Background(), plan); err != nil {
+		t.Fatalf("convergeTime: %v", err)
+	}
+	if len(plan.Pending()) != 0 {
+		t.Errorf("planned %d changes with time management off", len(plan.Pending()))
+	}
+}
