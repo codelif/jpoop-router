@@ -16,8 +16,13 @@ purge)
 	rm -rf /etc/pi-router
 	rm -rf /usr/share/pi-router
 
-	if getent passwd pi-router-web >/dev/null 2>&1; then
-		deluser --system pi-router-web >/dev/null 2>&1 || true
+	for account in pi-router-web pi-router-relay; do
+		if getent passwd "$account" >/dev/null 2>&1; then
+			deluser --system "$account" >/dev/null 2>&1 || true
+		fi
+	done
+	if getent group pi-router >/dev/null 2>&1; then
+		delgroup --system pi-router >/dev/null 2>&1 || true
 	fi
 	;;
 esac

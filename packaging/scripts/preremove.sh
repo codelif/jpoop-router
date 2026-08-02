@@ -2,6 +2,21 @@
 # Pre-remove: stop the services before the binaries disappear.
 set -e
 
+# dpkg runs this script for an upgrade as well as a removal, with the reason
+# as $1. That distinction is the whole file: on an upgrade the package is not
+# going away, and disabling the services here left every deployment with a
+# router whose daemons were stopped and would not come back at boot — because
+# postinst only enables on a first install, deliberately, so that it cannot
+# re-enable something an operator turned off.
+#
+# The symptom was a deploy that installed cleanly and left the router dead.
+case "$1" in
+upgrade | deconfigure | failed-upgrade)
+	# postinst restarts them a moment later.
+	exit 0
+	;;
+esac
+
 if [ -d /run/systemd/system ]; then
 	# The console first: stopping the daemon underneath a running console
 	# would leave it serving errors for the few seconds in between.
