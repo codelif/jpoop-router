@@ -78,6 +78,16 @@ ssh "${SSH_OPTS[@]}" "$HOST" "sudo DEBIAN_FRONTEND=noninteractive apt-get instal
 say "Verifying"
 healthy=false
 
+# Ask the configuration where the console listens rather than guessing. It
+# binds one address — the router's downstream address — so neither loopback
+# nor "the first address hostname -I prints" reaches it, and a check that
+# probes those can only ever fail, rolling back a deployment that was fine.
+listen=$(ssh "${SSH_OPTS[@]}" "$HOST" \
+	"sudo sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p' \
+	 /etc/pi-router/router.toml | head -1")
+[[ -n "$listen" ]] || die "could not read web.listen from /etc/pi-router/router.toml"
+say "Console should answer on https://$listen"
+
 for attempt in $(seq 1 20); do
 	sleep 3
 
@@ -90,8 +100,7 @@ for attempt in $(seq 1 20); do
 	# The console answering means the whole chain works: TLS is up, the socket
 	# is bound, and the daemon is responding on it.
 	if ssh "${SSH_OPTS[@]}" "$HOST" \
-		"curl -fsS --max-time 5 --insecure https://127.0.0.1/api/health >/dev/null 2>&1 || \
-		 curl -fsS --max-time 5 --insecure https://\$(hostname -I | awk '{print \$1}')/api/health >/dev/null 2>&1"; then
+		"curl -fsS --max-time 5 --insecure https://$listen/api/health >/dev/null 2>&1"; then
 		healthy=true
 		break
 	fi
