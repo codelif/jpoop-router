@@ -160,9 +160,20 @@
     line-height: 23px;
   }
 
+  /*
+   * Grid, not flex. A fixed stage width plus a capped link left the runs
+   * sitting wherever the leftover space happened to fall; equal 1fr tracks
+   * make every gap the same and centre each run inside its own.
+   */
   @media (min-width: 1024px) {
+    .chain {
+      display: grid;
+      grid-template-columns: auto 1fr auto 1fr auto 1fr auto;
+      align-items: start;
+    }
+
     .stage {
-      width: 8.5rem;
+      width: auto;
     }
 
     .link {
@@ -170,7 +181,7 @@
          row it spans, the run cut straight through the stage names. */
       margin-top: 18px;
       height: 23px;
-      max-width: 11rem;
+      max-width: none;
     }
   }
 
