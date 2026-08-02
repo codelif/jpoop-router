@@ -7,9 +7,16 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := build
 
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.0.0-dev)
-COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
-DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+COMMIT ?= $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
+DATE   ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+
+# A Debian version must begin with a digit, so `git describe --always` on an
+# untagged repository — which returns a bare commit hash — is not usable as
+# one. Untagged builds therefore get 0.0.0+git<sha>, which sorts below every
+# real release and still names the commit it came from.
+DESCRIBE := $(shell git describe --tags --abbrev=7 2>/dev/null)
+DIRTY    := $(shell test -n "$$(git status --porcelain 2>/dev/null)" && echo +dirty)
+VERSION  ?= $(patsubst v%,%,$(if $(DESCRIBE),$(DESCRIBE),0.0.0+git$(COMMIT)))$(DIRTY)
 
 GOARCH ?= arm64
 GOOS   ?= linux
@@ -100,6 +107,9 @@ check: lint test ## Everything CI runs
 
 .PHONY: deb
 deb: build ## Build the arm64 .deb
+	@case '$(VERSION)' in [0-9]*) ;; *) \
+		echo "VERSION '$(VERSION)' does not start with a digit; dpkg will refuse it"; \
+		exit 1 ;; esac
 	@mkdir -p $(DIST_DIR)
 	@command -v nfpm >/dev/null || go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
 	VERSION=$(VERSION) nfpm package \
