@@ -1,0 +1,608 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func newTestStore(t *testing.T) (*Store, context.Context) {
+	t.Helper()
+	key := make([]byte, KeySize)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(Options{
+		Path: filepath.Join(t.TempDir(), "router.db"),
+		Key:  key,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	return store, t.Context()
+}
+
+func addCredential(t *testing.T, s *Store, ctx context.Context, username, password string) int64 {
+	t.Helper()
+	id, err := s.SaveCredential(ctx, SaveCredentialRequest{
+		Username: username, Password: password, Enabled: true,
+	}, "test")
+	if err != nil {
+		t.Fatalf("SaveCredential(%s): %v", username, err)
+	}
+	return id
+}
+
+func TestMigrationsAreIdempotent(t *testing.T) {
+	key := make([]byte, KeySize)
+	rand.Read(key)
+	path := filepath.Join(t.TempDir(), "router.db")
+
+	for range 3 {
+		store, err := Open(Options{Path: path, Key: key})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		version, err := store.SchemaVersion(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if version != len(migrations) {
+			t.Errorf("schema version = %d, want %d", version, len(migrations))
+		}
+		store.Close()
+	}
+}
+
+func TestPasswordsAreEncryptedAtRest(t *testing.T) {
+	store, ctx := newTestStore(t)
+	const password = "unmistakable-portal-password"
+	addCredential(t, store, ctx, "2401030232", password)
+
+	// The nightly backups under /var/backups are copied around far more
+	// casually than the live database. Ciphertext in the column is what makes
+	// that acceptable.
+	var sealed []byte
+	err := store.DB().QueryRowContext(ctx,
+		`SELECT secret FROM credentials WHERE username = ?`, "2401030232").Scan(&sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(sealed), password) {
+		t.Fatal("password is stored in plaintext")
+	}
+
+	order, err := store.LoginOrder(ctx)
+	if err != nil {
+		t.Fatalf("LoginOrder: %v", err)
+	}
+	if len(order) != 1 || order[0].Password != password {
+		t.Fatalf("round trip failed: %+v", order)
+	}
+}
+
+func TestSealedValueIsBoundToItsRow(t *testing.T) {
+	store, ctx := newTestStore(t)
+	addCredential(t, store, ctx, "alice", "alice-password")
+	addCredential(t, store, ctx, "bob", "bob-password")
+
+	// Swapping two sealed passwords must fail loudly rather than silently
+	// authenticating as the wrong account.
+	var aliceSecret []byte
+	if err := store.DB().QueryRowContext(ctx,
+		`SELECT secret FROM credentials WHERE username = 'alice'`).Scan(&aliceSecret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx,
+		`UPDATE credentials SET secret = ? WHERE username = 'bob'`, aliceSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.LoginOrder(ctx); err == nil {
+		t.Fatal("expected a decryption failure for a relocated ciphertext")
+	}
+}
+
+func TestUsernamesAreImmutable(t *testing.T) {
+	store, ctx := newTestStore(t)
+	id := addCredential(t, store, ctx, "original", "password-value")
+
+	_, err := store.SaveCredential(ctx, SaveCredentialRequest{
+		ID: id, Username: "renamed", Enabled: true,
+	}, "test")
+	if err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("error = %v, want a complaint about immutability", err)
+	}
+}
+
+func TestLastEnabledCredentialCannotBeDisabled(t *testing.T) {
+	store, ctx := newTestStore(t)
+	id := addCredential(t, store, ctx, "only", "password-value")
+
+	// Disabling the last one would strand the router with no way to
+	// re-authenticate once the portal session lapses.
+	err := store.SetCredentialEnabled(ctx, id, false, "test")
+	if err == nil || !strings.Contains(err.Error(), "at least one") {
+		t.Fatalf("error = %v, want a last-credential complaint", err)
+	}
+
+	second := addCredential(t, store, ctx, "second", "password-value")
+	if err := store.SetCredentialEnabled(ctx, id, false, "test"); err != nil {
+		t.Fatalf("disabling with a spare available: %v", err)
+	}
+	if err := store.SetCredentialEnabled(ctx, second, false, "test"); err == nil {
+		t.Fatal("expected the now-last credential to be protected")
+	}
+}
+
+func TestActiveCredentialCannotBeArchived(t *testing.T) {
+	store, ctx := newTestStore(t)
+	id := addCredential(t, store, ctx, "active", "password-value")
+	addCredential(t, store, ctx, "spare", "password-value")
+
+	if _, err := store.RecordSuccess(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	err := store.ArchiveCredential(ctx, id, "test")
+	if err == nil || !strings.Contains(err.Error(), "current portal session") {
+		t.Fatalf("error = %v, want an active-session complaint", err)
+	}
+}
+
+func TestLoginOrderStartsAtPreferred(t *testing.T) {
+	store, ctx := newTestStore(t)
+	first := addCredential(t, store, ctx, "first", "password-value")
+	second := addCredential(t, store, ctx, "second", "password-value")
+	third := addCredential(t, store, ctx, "third", "password-value")
+
+	order, err := store.LoginOrder(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if order[0].ID != first {
+		t.Errorf("without a preference the order should start at the top, got %d", order[0].ID)
+	}
+
+	// Portals commonly bind a session to one account; restarting the sweep
+	// from the top every time would keep re-authenticating as someone else.
+	if err := store.PreferCredential(ctx, second, "test"); err != nil {
+		t.Fatal(err)
+	}
+	order, err = store.LoginOrder(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []int64{second, third, first}
+	for i, id := range want {
+		if order[i].ID != id {
+			t.Errorf("order[%d] = %d, want %d", i, order[i].ID, id)
+		}
+	}
+}
+
+func TestRecordSuccessReportsSwitching(t *testing.T) {
+	store, ctx := newTestStore(t)
+	first := addCredential(t, store, ctx, "first", "password-value")
+	second := addCredential(t, store, ctx, "second", "password-value")
+
+	switched, err := store.RecordSuccess(ctx, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !switched {
+		t.Error("the first success should count as a switch")
+	}
+	if switched, _ = store.RecordSuccess(ctx, first); switched {
+		t.Error("re-authenticating as the same account is not a switch")
+	}
+	if switched, _ = store.RecordSuccess(ctx, second); !switched {
+		t.Error("moving to another account is a switch")
+	}
+}
+
+func TestChangingPasswordClearsCooldown(t *testing.T) {
+	store, ctx := newTestStore(t)
+	id := addCredential(t, store, ctx, "user", "old-password")
+
+	if err := store.RecordFailure(ctx, id, StatusRejected, "invalid credentials"); err != nil {
+		t.Fatal(err)
+	}
+	// The portal's verdict was about the old password; holding the account in
+	// a five-minute penalty after it is corrected would be nonsense.
+	if _, err := store.SaveCredential(ctx, SaveCredentialRequest{
+		ID: id, Username: "user", Password: "new-password", Enabled: true,
+	}, "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	cred, err := store.Credential(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cred.LastStatus != StatusUnknown {
+		t.Errorf("status = %q, want %q", cred.LastStatus, StatusUnknown)
+	}
+	if remaining := Cooldown(cred, time.Now(), 5*time.Minute, time.Minute); remaining != 0 {
+		t.Errorf("cooldown = %v, want 0", remaining)
+	}
+}
+
+func TestCooldownDependsOnFailureKind(t *testing.T) {
+	now := time.Now()
+	recent := now.Add(-30 * time.Second).Unix()
+
+	tests := []struct {
+		status string
+		want   bool // whether a cooldown should still be pending
+	}{
+		{StatusRejected, true},
+		{StatusQuotaExceeded, true},
+		{StatusNetworkError, true},
+		{StatusWorking, false},
+		{StatusUnknown, false},
+	}
+	for _, tt := range tests {
+		cred := Credential{LastStatus: tt.status, LastFailureAt: recent}
+		got := Cooldown(cred, now, 5*time.Minute, time.Minute) > 0
+		if got != tt.want {
+			t.Errorf("%s: pending = %v, want %v", tt.status, got, tt.want)
+		}
+	}
+
+	// A transient error clears much sooner than a definitive rejection.
+	stale := Credential{LastStatus: StatusNetworkError, LastFailureAt: now.Add(-90 * time.Second).Unix()}
+	if remaining := Cooldown(stale, now, 5*time.Minute, time.Minute); remaining != 0 {
+		t.Errorf("a 90s-old network error should have cleared a 60s cooldown, got %v", remaining)
+	}
+}
+
+func TestSampleWANAttributesTrafficToActiveCredential(t *testing.T) {
+	store, ctx := newTestStore(t)
+	id := addCredential(t, store, ctx, "user", "password-value")
+	if _, err := store.RecordSuccess(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	// The first sample only establishes a baseline; there is nothing to
+	// attribute yet.
+	first, err := store.SampleWAN(ctx, Counters{Rx: 1000, Tx: 500, BootID: "boot-a", At: start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Rx != 0 || first.Tx != 0 {
+		t.Errorf("baseline sample = %+v, want zero deltas", first)
+	}
+
+	second, err := store.SampleWAN(ctx, Counters{
+		Rx: 9000, Tx: 4500, BootID: "boot-a", At: start.Add(10 * time.Second),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Rx != 8000 || second.Tx != 4000 {
+		t.Errorf("delta = %+v, want rx 8000 tx 4000", second)
+	}
+	if second.RxBps != 8000*8/10 {
+		t.Errorf("rx bps = %d, want %d", second.RxBps, 8000*8/10)
+	}
+
+	creds, err := store.Credentials(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if creds[0].TodayRx != 8000 || creds[0].TodayTx != 4000 {
+		t.Errorf("attributed usage = %d/%d, want 8000/4000", creds[0].TodayRx, creds[0].TodayTx)
+	}
+}
+
+func TestSampleWANIgnoresCounterResets(t *testing.T) {
+	store, ctx := newTestStore(t)
+	id := addCredential(t, store, ctx, "user", "password-value")
+	store.RecordSuccess(ctx, id)
+
+	start := time.Now()
+	store.SampleWAN(ctx, Counters{Rx: 5_000_000, Tx: 2_000_000, BootID: "boot-a", At: start})
+
+	// After a reboot the kernel's counters restart at zero. Subtracting the
+	// pre-reboot reading would produce a huge negative, and treating the new
+	// reading as a delta would invent gigabytes of traffic.
+	afterReboot, err := store.SampleWAN(ctx, Counters{
+		Rx: 1000, Tx: 500, BootID: "boot-b", At: start.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterReboot.Rx != 0 || afterReboot.Tx != 0 {
+		t.Errorf("delta across a reboot = %+v, want zero", afterReboot)
+	}
+	if !afterReboot.Rebooted {
+		t.Error("the sample should be flagged as spanning a reboot")
+	}
+
+	// A counter that moves backwards within one boot is equally untrustworthy.
+	backwards, err := store.SampleWAN(ctx, Counters{
+		Rx: 10, Tx: 5, BootID: "boot-b", At: start.Add(2 * time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backwards.Rx != 0 || backwards.Tx != 0 {
+		t.Errorf("delta for a backwards counter = %+v, want zero", backwards)
+	}
+}
+
+func TestTransitionOnlyLogsEdges(t *testing.T) {
+	store, ctx := newTestStore(t)
+
+	// The health loop evaluates the same conditions every few seconds. If
+	// every evaluation logged, the moments that matter would be buried.
+	if changed, _ := store.Transition(ctx, "tunnel", "healthy", LevelInfo, "vpn", "up"); changed {
+		t.Error("the first observation is not a transition")
+	}
+	for range 5 {
+		if changed, _ := store.Transition(ctx, "tunnel", "healthy", LevelInfo, "vpn", "up"); changed {
+			t.Error("an unchanged value is not a transition")
+		}
+	}
+	changed, err := store.Transition(ctx, "tunnel", "failed", LevelError, "vpn", "down")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Error("a changed value is a transition")
+	}
+
+	events, err := store.Events(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vpnEvents int
+	for _, event := range events {
+		if event.Component == "vpn" {
+			vpnEvents++
+		}
+	}
+	if vpnEvents != 1 {
+		t.Errorf("logged %d vpn events, want exactly 1", vpnEvents)
+	}
+}
+
+func TestCleanCollapsesAndTruncates(t *testing.T) {
+	if got := Clean("  a\n\tb   c  ", 100); got != "a b c" {
+		t.Errorf("Clean = %q, want %q", got, "a b c")
+	}
+	if got := Clean(strings.Repeat("x", 500), 10); len(got) != 10 {
+		t.Errorf("Clean length = %d, want 10", len(got))
+	}
+	// Truncation must not split a multi-byte rune and emit invalid UTF-8 into
+	// the log or the JSON API.
+	if got := Clean(strings.Repeat("é", 50), 11); !isValidUTF8(got) {
+		t.Errorf("Clean produced invalid UTF-8: %q", got)
+	}
+}
+
+func isValidUTF8(value string) bool {
+	for _, r := range value {
+		if r == '�' {
+			return false
+		}
+	}
+	return true
+}
+
+func TestSessionLifecycle(t *testing.T) {
+	store, ctx := newTestStore(t)
+
+	token, session, err := store.CreateSession(ctx, time.Hour, "192.168.50.32", "curl/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The database holds only a hash, so a stolen backup cannot be replayed
+	// as a live session.
+	if strings.Contains(session.ID, token) {
+		t.Fatal("the raw token is recoverable from the stored session")
+	}
+
+	found, err := store.LookupSession(ctx, token, time.Hour)
+	if err != nil {
+		t.Fatalf("LookupSession: %v", err)
+	}
+	if !found.CheckCSRF(session.CSRFToken) {
+		t.Error("the session's own CSRF token should validate")
+	}
+	if found.CheckCSRF("wrong-token") {
+		t.Error("a foreign CSRF token must not validate")
+	}
+
+	if err := store.RevokeSessionToken(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LookupSession(ctx, token, time.Hour); err != ErrSessionInvalid {
+		t.Errorf("error after revocation = %v, want ErrSessionInvalid", err)
+	}
+}
+
+func TestSessionExpiryAndIdleTimeout(t *testing.T) {
+	clock := time.Now()
+	key := make([]byte, KeySize)
+	rand.Read(key)
+	store, err := Open(Options{
+		Path: filepath.Join(t.TempDir(), "router.db"),
+		Key:  key,
+		Now:  func() time.Time { return clock },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+
+	token, _, err := store.CreateSession(ctx, time.Hour, "src", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// An abandoned tab on a shared machine should stop being a way in well
+	// before the absolute lifetime runs out.
+	clock = clock.Add(20 * time.Minute)
+	if _, err := store.LookupSession(ctx, token, 10*time.Minute); err != ErrSessionInvalid {
+		t.Errorf("idle session error = %v, want ErrSessionInvalid", err)
+	}
+
+	token, _, _ = store.CreateSession(ctx, time.Hour, "src", "agent")
+	clock = clock.Add(2 * time.Hour)
+	if _, err := store.LookupSession(ctx, token, time.Hour); err != ErrSessionInvalid {
+		t.Errorf("expired session error = %v, want ErrSessionInvalid", err)
+	}
+}
+
+func TestRevokeAllSessions(t *testing.T) {
+	store, ctx := newTestStore(t)
+	tokens := make([]string, 3)
+	for i := range tokens {
+		token, _, err := store.CreateSession(ctx, time.Hour, "src", "agent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens[i] = token
+	}
+
+	// Changing the password must invalidate everything already signed in,
+	// otherwise a stolen session outlives the credential rotation meant to
+	// stop it.
+	count, err := store.RevokeAllSessions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 3 {
+		t.Errorf("revoked %d sessions, want 3", count)
+	}
+	for _, token := range tokens {
+		if _, err := store.LookupSession(ctx, token, time.Hour); err != ErrSessionInvalid {
+			t.Errorf("session survived a global revoke")
+		}
+	}
+}
+
+func TestClientAccounting(t *testing.T) {
+	store, ctx := newTestStore(t)
+
+	err := store.ObserveLeases(ctx, []Lease{
+		{MAC: "B8:F7:75:34:33:0C", IP: "192.168.50.179", Hostname: "codelif"},
+		{MAC: "3a:60:21:a9:7e:f2", IP: "192.168.50.69", Hostname: "Pixel-7a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = store.AddClientUsage(ctx, []ClientDelta{
+		{MAC: "b8:f7:75:34:33:0c", Rx: 5000, Tx: 1000},
+		// A device can pass traffic before its lease entry is flushed; that
+		// must not lose the accounting.
+		{MAC: "ee:30:ae:a8:4c:45", Rx: 700, Tx: 200},
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clients, err := store.Clients(ctx, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clients) != 3 {
+		t.Fatalf("got %d clients, want 3", len(clients))
+	}
+	// Busiest first.
+	if clients[0].MAC != "b8:f7:75:34:33:0c" || clients[0].TodayRx != 5000 {
+		t.Errorf("top client = %+v", clients[0])
+	}
+	if clients[0].Hostname != "codelif" {
+		t.Errorf("hostname = %q, want codelif", clients[0].Hostname)
+	}
+}
+
+func TestNormalizeMACRejectsGarbage(t *testing.T) {
+	// The same device must not appear twice under different spellings.
+	if got := NormalizeMAC("B8:F7:75:34:33:0C"); got != "b8:f7:75:34:33:0c" {
+		t.Errorf("NormalizeMAC = %q", got)
+	}
+	if got := NormalizeMAC("not-a-mac"); got != "" {
+		t.Errorf("NormalizeMAC(garbage) = %q, want empty", got)
+	}
+}
+
+func TestPruning(t *testing.T) {
+	clock := time.Now()
+	key := make([]byte, KeySize)
+	rand.Read(key)
+	store, err := Open(Options{
+		Path: filepath.Join(t.TempDir(), "router.db"),
+		Key:  key,
+		Now:  func() time.Time { return clock },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+
+	for range 5 {
+		if err := store.AddEvent(ctx, LevelInfo, "test", "old event", 0, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock = clock.Add(100 * 24 * time.Hour)
+	if err := store.AddEvent(ctx, LevelInfo, "test", "new event", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := store.PruneEvents(ctx, 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 5 {
+		t.Errorf("pruned %d events, want 5", removed)
+	}
+	events, _ := store.Events(ctx, 10)
+	if len(events) != 1 || events[0].Message != "new event" {
+		t.Errorf("remaining events = %+v", events)
+	}
+}
+
+func TestMoveCredential(t *testing.T) {
+	store, ctx := newTestStore(t)
+	first := addCredential(t, store, ctx, "first", "password-value")
+	second := addCredential(t, store, ctx, "second", "password-value")
+
+	if err := store.MoveCredential(ctx, second, true); err != nil {
+		t.Fatal(err)
+	}
+	creds, _ := store.Credentials(ctx)
+	if creds[0].ID != second || creds[1].ID != first {
+		t.Errorf("order after move up = %d, %d", creds[0].ID, creds[1].ID)
+	}
+
+	// Moving past the end is a no-op, not an error: the console sends the
+	// same request regardless of position.
+	if err := store.MoveCredential(ctx, second, true); err != nil {
+		t.Errorf("moving past the top should be a no-op, got %v", err)
+	}
+}
+
+func TestDuplicateUsernameRejected(t *testing.T) {
+	store, ctx := newTestStore(t)
+	addCredential(t, store, ctx, "user", "password-value")
+
+	_, err := store.SaveCredential(ctx, SaveCredentialRequest{
+		Username: "user", Password: "other-password", Enabled: true,
+	}, "test")
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("error = %v, want a duplicate complaint", err)
+	}
+}

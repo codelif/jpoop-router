@@ -1,0 +1,154 @@
+# pi-router — build, package, and deploy.
+#
+# The router is arm64 Debian; builds happen on the workstation and ship as a
+# .deb. Nothing in this Makefile requires a toolchain on the router itself.
+
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+.DEFAULT_GOAL := build
+
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.0.0-dev)
+COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+
+GOARCH ?= arm64
+GOOS   ?= linux
+
+BUILD_DIR := build
+DIST_DIR  := dist
+UI_DIR    := web/ui
+UI_DIST   := $(UI_DIR)/dist
+
+# CGO stays off so the arm64 cross-build needs no toolchain: the SQLite driver
+# is pure Go for exactly this reason.
+export CGO_ENABLED := 0
+
+LDFLAGS := -s -w \
+	-X main.version=$(VERSION) \
+	-X main.commit=$(COMMIT) \
+	-X main.buildDate=$(DATE)
+
+BINARIES := routerd routerweb routerctl
+
+# Deployment target. Override on the command line: make deploy PI=router.local
+PI      ?= pi
+PI_SUDO ?= sudo
+
+.PHONY: help
+help: ## Show this help
+	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
+		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
+
+# --- build ------------------------------------------------------------------
+
+.PHONY: ui
+ui: $(UI_DIST) ## Build the dashboard
+
+$(UI_DIST): $(UI_DIR)/package.json $(shell find $(UI_DIR)/src -type f 2>/dev/null)
+	cd $(UI_DIR) && npm ci --no-audit --no-fund && npm run build
+	@touch $(UI_DIST)
+
+.PHONY: build
+build: ui ## Cross-compile every binary for the router
+	@mkdir -p $(BUILD_DIR)
+	@for binary in $(BINARIES); do \
+		echo "  GO  $$binary ($(GOOS)/$(GOARCH))"; \
+		GOOS=$(GOOS) GOARCH=$(GOARCH) go build -trimpath -ldflags '$(LDFLAGS)' \
+			-o $(BUILD_DIR)/$$binary ./cmd/$$binary; \
+	done
+	@ls -lh $(BUILD_DIR)
+
+.PHONY: build-host
+build-host: ui ## Build for the local machine, for development
+	@mkdir -p $(BUILD_DIR)
+	@for binary in $(BINARIES); do \
+		go build -ldflags '$(LDFLAGS)' -o $(BUILD_DIR)/$$binary ./cmd/$$binary; \
+	done
+
+# --- quality ----------------------------------------------------------------
+
+.PHONY: test
+test: ## Run the Go test suite
+	go test ./...
+
+.PHONY: test-race
+test-race: ## Run tests with the race detector
+	CGO_ENABLED=1 go test -race ./...
+
+.PHONY: cover
+cover: ## Report test coverage
+	go test -coverprofile=$(BUILD_DIR)/coverage.out ./...
+	go tool cover -func=$(BUILD_DIR)/coverage.out | tail -1
+
+.PHONY: lint
+lint: ## Vet, staticcheck, and check formatting
+	go vet ./...
+	@command -v staticcheck >/dev/null || go install honnef.co/go/tools/cmd/staticcheck@latest
+	staticcheck ./...
+	@unformatted=$$(gofmt -l cmd internal web); \
+	if [ -n "$$unformatted" ]; then echo "gofmt needed:"; echo "$$unformatted"; exit 1; fi
+
+.PHONY: vuln
+vuln: ## Check dependencies for known vulnerabilities
+	@command -v govulncheck >/dev/null || go install golang.org/x/vuln/cmd/govulncheck@latest
+	govulncheck ./...
+
+.PHONY: check
+check: lint test ## Everything CI runs
+
+# --- packaging --------------------------------------------------------------
+
+.PHONY: deb
+deb: build ## Build the arm64 .deb
+	@mkdir -p $(DIST_DIR)
+	@command -v nfpm >/dev/null || go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+	VERSION=$(VERSION) nfpm package \
+		--config packaging/nfpm.yaml --packager deb --target $(DIST_DIR)/
+	@ls -lh $(DIST_DIR)/*.deb
+
+# --- deployment -------------------------------------------------------------
+
+.PHONY: deploy
+deploy: deb ## Install the .deb on the router and verify it came back healthy
+	@scripts/deploy.sh "$(PI)" "$(DIST_DIR)" "$(VERSION)"
+
+.PHONY: converge
+converge: ## Apply site.toml to the router without reinstalling
+	@test -f site.toml || { echo "site.toml is missing; copy deploy/site.example.toml"; exit 1; }
+	scp -q site.toml secrets.toml $(PI):/tmp/
+	ssh -t $(PI) '$(PI_SUDO) install -m 0640 -o root -g pi-router /tmp/site.toml /etc/pi-router/router.toml && \
+		$(PI_SUDO) install -m 0600 -o root -g root /tmp/secrets.toml /etc/pi-router/secrets.toml && \
+		rm -f /tmp/site.toml /tmp/secrets.toml && \
+		$(PI_SUDO) routerctl converge'
+
+.PHONY: converge-check
+converge-check: ## Show what converge would change, without changing anything
+	scp -q site.toml $(PI):/tmp/site.toml
+	ssh -t $(PI) '$(PI_SUDO) routerctl converge --dry-run --config /tmp/site.toml; rm -f /tmp/site.toml'
+
+.PHONY: status
+status: ## Print the router's current status
+	ssh $(PI) '$(PI_SUDO) routerctl status'
+
+.PHONY: logs
+logs: ## Follow the daemon logs on the router
+	ssh $(PI) '$(PI_SUDO) journalctl -u routerd -u routerweb -f -n 100'
+
+.PHONY: rollback
+rollback: ## Reinstall the previously installed .deb on the router
+	@scripts/rollback.sh "$(PI)"
+
+# --- development ------------------------------------------------------------
+
+.PHONY: dev
+dev: ## Run the console locally against a scratch database
+	@scripts/dev.sh
+
+.PHONY: clean
+clean: ## Remove build output
+	rm -rf $(BUILD_DIR) $(DIST_DIR) $(UI_DIST)
+
+.PHONY: tidy
+tidy: ## Tidy and verify module dependencies
+	go mod tidy
+	go mod verify

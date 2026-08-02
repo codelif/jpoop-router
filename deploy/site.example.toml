@@ -1,0 +1,202 @@
+# pi-router site configuration — example.
+#
+# Copy to site.toml at the repo root, edit, and run `make converge`. site.toml
+# is gitignored. Secrets are NOT stored here: each `secret_ref` names an entry
+# in secrets.toml (also gitignored, installed to /etc/pi-router/secrets.toml
+# with mode 0600).
+#
+# The values below mirror a campus deployment: a WEP-secured access point
+# published on two bands, a Sophos captive portal, and transparent egress
+# through an Xray tunnel with native fail-open.
+
+version = 1
+
+[router]
+hostname = "pi-router"
+site     = "campus"
+
+# ---------------------------------------------------------------------------
+# Downstream: the LAN this router serves.
+# ---------------------------------------------------------------------------
+[downstream]
+interface = "eth0"
+# The router's own address, not the network address.
+cidr    = "192.168.50.1/24"
+profile = "downstream"
+
+# ---------------------------------------------------------------------------
+# Uplink: candidate access points, most preferred first.
+#
+# Pin the BSSID when one SSID is published from many radios and only some are
+# worth associating with — for example when the 5 GHz radio is dramatically
+# faster than the 2.4 GHz one on the same name.
+# ---------------------------------------------------------------------------
+[uplink]
+interface     = "wlan0"
+scan_interval = "30s"
+
+[[uplink.profile]]
+name       = "ap-5g"
+ssid       = "AP1207"
+bssid      = "00:08:2F:F8:F8:C0"
+band       = "a"
+priority   = 100
+security   = "wep"
+secret_ref = "uplink.ap-5g.key"
+
+[[uplink.profile]]
+name       = "ap-2g"
+ssid       = "AP1207"
+bssid      = "00:08:2F:FA:F8:30"
+band       = "bg"
+priority   = 0
+security   = "wep"
+secret_ref = "uplink.ap-2g.key"
+
+# ---------------------------------------------------------------------------
+# Captive portal.
+#
+# driver = "none" disables portal handling entirely for uplinks that do not
+# require it. "sophos" speaks the Sophos/Cyberoam login.xml dialect.
+# ---------------------------------------------------------------------------
+[captive]
+driver         = "sophos"
+endpoint       = "http://172.16.68.6:8090"
+probe_url      = "http://connectivitycheck.gstatic.com/generate_204"
+probe_interval = "30s"
+probe_timeout  = "10s"
+login_timeout  = "15s"
+# A credential rejected for quota or a bad password waits this long.
+retry_cooldown = "5m"
+# A transient network failure deserves a much shorter penalty.
+error_cooldown = "1m"
+# Caps backoff when every credential is failing, so a portal outage does not
+# turn into a probe flood.
+max_backoff = "10m"
+
+# ---------------------------------------------------------------------------
+# Egress.
+# ---------------------------------------------------------------------------
+[egress]
+mode = "xray"
+# The public address a healthy tunnel must present. Without this the health
+# check cannot distinguish a working tunnel from one that silently fell back
+# to direct routing.
+expected_ip = "203.0.113.10"
+
+[egress.xray]
+unit         = "xray.service"
+routing_unit = "xray-routing.service"
+config_path  = "/etc/xray/config.json"
+nft_path     = "/etc/xray/nftables.conf"
+
+socks_addr  = "127.0.0.1:10808"
+tproxy_port = 12345
+dns_port    = 1053
+fwmark      = 1
+route_table = 100
+
+server      = "tunnel.example.net"
+server_port = 443
+path        = "/"
+secret_ref  = "xray.uuid"
+
+# Resolved through the tunnel, so client DNS cannot leak to the campus resolver.
+upstream_dns = "1.1.1.1"
+
+# Reject UDP/443 so browsers fall back to TCP, which the transparent proxy can
+# actually carry. Without this, QUIC silently bypasses the tunnel.
+block_quic = true
+
+failure_threshold = 2
+check_interval    = "30s"
+check_timeout     = "15s"
+check_url         = "https://api.ipify.org"
+
+# ---------------------------------------------------------------------------
+# Remote access.
+#
+# "ssh-relay" suits networks that block the tunnel daemon's own port: the
+# router maintains a restricted reverse forward to a relay host which runs the
+# connector on its behalf. "cloudflared" runs the connector locally. "none"
+# keeps the console on the LAN.
+# ---------------------------------------------------------------------------
+[remote]
+mode     = "ssh-relay"
+hostname = "router.example.net"
+
+[remote.relay]
+unit        = "pi-router-relay.service"
+host        = "203.0.113.10"
+user        = "ubuntu"
+port        = 22
+remote_port = 24443
+identity    = "/etc/pi-router/relay_ed25519"
+known_hosts = "/etc/pi-router/known_hosts"
+
+# ---------------------------------------------------------------------------
+# Console.
+# ---------------------------------------------------------------------------
+[web]
+listen      = "192.168.50.1:443"
+cert        = "/etc/pi-router/tls.crt"
+key         = "/etc/pi-router/tls.key"
+session_ttl = "8h"
+idle_timeout = "1h"
+
+# Strongly recommended whenever the console is reachable from the internet.
+totp = false
+
+# Addresses permitted to set forwarding headers. Empty means no forwarding
+# header is honoured at all.
+trusted_proxies = []
+
+[web.rate_limit]
+# Per-source limits alone are unsafe behind a relay, where every remote
+# request shares one source address: a per-IP lockout would hand any attacker
+# a denial of service against the operator. The global budget is therefore
+# generous and degrades by delay rather than refusal.
+per_source_burst  = 5
+per_source_window = "5m"
+global_burst      = 60
+global_window     = "5m"
+max_delay         = "10s"
+
+# ---------------------------------------------------------------------------
+# Wireless firmware.
+#
+# Some vendor firmware ships a regulatory table more restrictive than the
+# regulator actually requires, disabling channels that are legal in the
+# configured country. Replacing it under a dpkg diversion keeps the change
+# reversible and survives package upgrades. See docs/firmware-in-5ghz.md.
+#
+# Applying firmware always arms a rollback watchdog: if the uplink does not
+# return within confirm_window after the reboot, the original is restored
+# automatically.
+# ---------------------------------------------------------------------------
+[firmware]
+manage         = false
+dir            = "/usr/lib/firmware"
+confirm_window = "5m"
+
+# [[firmware.file]]
+# target        = "/usr/lib/firmware/cypress/cyfmac43455-sdio-standard.bin"
+# source        = "cyfmac43455-sdio-standard.bin"
+# sha256        = "eaff8d2b6d2501bb5c477ba343900c7487af915898eac13bc91b33b1285dadce"
+# divert_suffix = ".distro-package"
+
+# [[firmware.file]]
+# target        = "/usr/lib/firmware/cypress/cyfmac43455-sdio.clm_blob"
+# source        = "cyfmac43455-sdio.clm_blob"
+# sha256        = "8fbe9fc2952e2fbab062a142c1ea3e261cd74604761e12f304781b911df4a328"
+# divert_suffix = ".distro-package"
+
+# ---------------------------------------------------------------------------
+# Paths. Defaults suit a package install; override only for testing.
+# ---------------------------------------------------------------------------
+[paths]
+state_dir   = "/var/lib/pi-router"
+backup_dir  = "/var/backups/pi-router"
+runtime_dir = "/run/pi-router"
+secret_key  = "/etc/pi-router/secret.key"
+secrets     = "/etc/pi-router/secrets.toml"

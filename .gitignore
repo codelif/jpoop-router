@@ -1,0 +1,16 @@
+# Build output
+/build/
+/dist/
+web/ui/dist/
+web/ui/node_modules/
+
+# Site-specific configuration and secrets — never commit these.
+/site.toml
+/secrets.toml
+*.key
+*.pem
+*.deb
+
+# Local tooling
+/bin/
+.envrc
