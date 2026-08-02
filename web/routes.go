@@ -62,6 +62,7 @@ func (s *Server) routes(version string) (http.Handler, error) {
 	mux.Handle("POST /api/egress/restart", s.authenticated(s.handleRestartTunnel))
 	mux.Handle("POST /api/health/run", s.authenticated(s.handleRunHealth))
 	mux.Handle("POST /api/captive/login", s.authenticated(s.handleCaptiveLogin))
+	mux.Handle("POST /api/uplink/select", s.authenticated(s.handleSelectUplink))
 	mux.Handle("POST /api/clients/label", s.authenticated(s.handleLabelClient))
 	mux.Handle("POST /api/clients/block", s.authenticated(s.handleBlockClient))
 

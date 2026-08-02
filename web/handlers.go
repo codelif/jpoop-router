@@ -348,6 +348,17 @@ func (s *Server) handleCaptiveLogin(w http.ResponseWriter, r *http.Request, _ se
 }
 
 // handleBlockClient denies or restores a device's access beyond the router.
+// handleSelectUplink brings up a configured uplink profile by name.
+func (s *Server) handleSelectUplink(w http.ResponseWriter, r *http.Request, _ session) {
+	var body struct {
+		Profile string `json:"profile"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.proxyWrite(w, r, ipc.MethodSelectUplink, body)
+}
+
 func (s *Server) handleBlockClient(w http.ResponseWriter, r *http.Request, _ session) {
 	var body struct {
 		MAC     string `json:"mac"`

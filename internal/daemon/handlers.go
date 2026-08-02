@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"errors"
+	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/codelif/pi-router/internal/auth"
@@ -39,6 +41,7 @@ func (d *Daemon) registerHandlers() {
 	s.Handle(ipc.MethodRestartTunnel, d.handleRestartTunnel)
 	s.Handle(ipc.MethodRunHealth, d.handleRunHealth)
 	s.Handle(ipc.MethodCaptiveLogin, d.handleCaptiveLogin)
+	s.Handle(ipc.MethodSelectUplink, d.handleSelectUplink)
 
 	s.Handle(ipc.MethodLabelClient, d.handleLabelClient)
 	s.Handle(ipc.MethodBlockClient, d.handleBlockClient)
@@ -351,6 +354,55 @@ func (d *Daemon) handleLabelClient(ctx context.Context, call *ipc.Call) (any, er
 		return nil, asInvalid(err)
 	}
 	return nil, nil
+}
+
+// handleSelectUplink brings up one of the configured uplink profiles.
+//
+// The method has been in the registry since the beginning with no handler
+// behind it, so the console could scan and see a better access point and then
+// had to tell the operator to go and edit site.toml.
+//
+// Only names from the configuration are accepted. The profile name reaches
+// nmcli as an argument, and taking an arbitrary one would let the console
+// name any connection on the host — including ones this router did not create.
+func (d *Daemon) handleSelectUplink(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Profile string `json:"profile"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+
+	var known bool
+	for _, profile := range d.cfg.Uplink.Profiles {
+		if profile.Name == params.Profile {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return nil, ipc.Errorf(ipc.CodeNotFound,
+			"%q is not a configured uplink profile", params.Profile)
+	}
+
+	// Bounded because nmcli blocks until the association succeeds or times
+	// out, and a failed association on this uplink can take a while.
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	output, err := exec.CommandContext(ctx, "nmcli",
+		"connection", "up", params.Profile).CombinedOutput()
+	if err != nil {
+		d.store.AddEvent(ctx, store.LevelWarning, "uplink",
+			"Could not switch to "+params.Profile+": "+strings.TrimSpace(string(output)),
+			0, call.Actor())
+		return nil, ipc.Errorf(ipc.CodeUnavailable,
+			"could not bring up %s: %s", params.Profile, strings.TrimSpace(string(output)))
+	}
+
+	d.store.AddEvent(ctx, store.LevelInfo, "uplink",
+		"Switched the uplink to "+params.Profile, 0, call.Actor())
+	return map[string]bool{"ok": true}, nil
 }
 
 // handleBlockClient denies or restores a device's access beyond the router.

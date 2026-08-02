@@ -37,6 +37,19 @@
     scan = await act(() => api.scan());
     scanning = false;
   }
+
+  // Only networks with a configured profile can be joined: the profile is what
+  // holds the credentials, and the daemon refuses a name it does not know.
+  const profiles = $derived(snapshot.router?.uplink_profiles ?? []);
+  const profileFor = (ssid) => profiles.find((p) => p.ssid === ssid);
+
+  let connecting = $state(null);
+
+  async function connect(profile) {
+    connecting = profile.name;
+    await act(() => api.selectUplink(profile.name), `Switching to ${profile.name}`);
+    connecting = null;
+  }
 </script>
 
 <PageHeader title="Uplink" description={snapshot.router?.uplink_interface ?? 'wlan0'} />
@@ -153,6 +166,7 @@
                 <Table.Head class="text-right">Channel</Table.Head>
                 <Table.Head class="text-right">Signal</Table.Head>
                 <Table.Head>Security</Table.Head>
+                <Table.Head class="w-24"><span class="sr-only">Actions</span></Table.Head>
               </Table.Row>
             </Table.Header>
             <Table.Body>
@@ -176,6 +190,19 @@
                          networks are indistinguishable here, so the column
                          says what was actually measured. -->
                     {ap.rsn ? 'WPA2/3' : 'none or WEP'}
+                  </Table.Cell>
+                  <Table.Cell class="text-right">
+                    {@const profile = profileFor(ap.ssid)}
+                    {#if profile && !ap.associated}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={connecting !== null}
+                        onclick={() => connect(profile)}
+                      >
+                        {connecting === profile.name ? 'Joining…' : 'Connect'}
+                      </Button>
+                    {/if}
                   </Table.Cell>
                 </Table.Row>
               {/each}

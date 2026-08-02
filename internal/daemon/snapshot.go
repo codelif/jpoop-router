@@ -6,6 +6,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/codelif/pi-router/internal/config"
 	"github.com/codelif/pi-router/internal/health"
 	"github.com/codelif/pi-router/internal/store"
 	"github.com/codelif/pi-router/internal/telemetry"
@@ -50,6 +51,16 @@ type RouterInfo struct {
 	CaptiveDriver string `json:"captive_driver"`
 	RemoteMode    string `json:"remote_mode"`
 	RemoteHost    string `json:"remote_host,omitempty"`
+	// UplinkProfiles names the configured networks, so the console can offer
+	// to switch to one it can see in a scan. Names and SSIDs only — the
+	// secrets these profiles reference stay with the daemon.
+	UplinkProfiles []UplinkProfileInfo `json:"uplink_profiles,omitempty"`
+}
+
+// UplinkProfileInfo is one configured uplink, as the console needs it.
+type UplinkProfileInfo struct {
+	Name string `json:"name"`
+	SSID string `json:"ssid"`
 }
 
 // ServiceState is one systemd unit as the console displays it.
@@ -70,14 +81,15 @@ func (d *Daemon) snapshot(ctx context.Context) (*Snapshot, error) {
 		System:      telemetry.ReadSystem(""),
 		History:     d.supervisor.History(),
 		Router: RouterInfo{
-			Hostname:      d.cfg.Router.Hostname,
-			Site:          d.cfg.Router.Site,
-			Version:       d.version,
-			Downstream:    d.cfg.Downstream.CIDR,
-			UplinkIface:   d.cfg.Uplink.Interface,
-			CaptiveDriver: d.cfg.Captive.Driver,
-			RemoteMode:    string(d.cfg.Remote.Mode),
-			RemoteHost:    d.cfg.Remote.Hostname,
+			Hostname:       d.cfg.Router.Hostname,
+			Site:           d.cfg.Router.Site,
+			Version:        d.version,
+			Downstream:     d.cfg.Downstream.CIDR,
+			UplinkIface:    d.cfg.Uplink.Interface,
+			CaptiveDriver:  d.cfg.Captive.Driver,
+			RemoteMode:     string(d.cfg.Remote.Mode),
+			RemoteHost:     d.cfg.Remote.Hostname,
+			UplinkProfiles: uplinkProfiles(d.cfg),
 		},
 	}
 
@@ -159,4 +171,13 @@ func (d *Daemon) serviceStates(ctx context.Context) map[string]ServiceState {
 		}
 	}
 	return states
+}
+
+// uplinkProfiles lists the configured networks for the console.
+func uplinkProfiles(cfg *config.Config) []UplinkProfileInfo {
+	profiles := make([]UplinkProfileInfo, 0, len(cfg.Uplink.Profiles))
+	for _, profile := range cfg.Uplink.Profiles {
+		profiles = append(profiles, UplinkProfileInfo{Name: profile.Name, SSID: profile.SSID})
+	}
+	return profiles
 }

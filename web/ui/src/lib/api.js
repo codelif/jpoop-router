@@ -100,6 +100,7 @@ export const api = {
   restartTunnel: () => request('POST', '/api/egress/restart'),
   runHealth: () => request('POST', '/api/health/run'),
   captiveLogin: () => request('POST', '/api/captive/login'),
+  selectUplink: (profile) => request('POST', '/api/uplink/select', { profile }),
   labelClient: (mac, label) => request('POST', '/api/clients/label', { mac, label }),
   blockClient: (mac, blocked) => request('POST', '/api/clients/block', { mac, blocked }),
 };
