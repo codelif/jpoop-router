@@ -1,6 +1,8 @@
+import { fileURLToPath } from 'node:url';
 import { writeFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
+import tailwindcss from '@tailwindcss/vite';
 
 // `emptyOutDir` takes the tracked placeholder with it on every build. Put it
 // back, because `//go:embed all:dist` needs the directory to exist for the Go
@@ -14,7 +16,12 @@ const keepOutDir = () => ({
 // 'unsafe-inline' and no external origins. Several Vite defaults would violate
 // it, so they are turned off deliberately rather than by accident.
 export default defineConfig({
-  plugins: [svelte(), keepOutDir()],
+  plugins: [tailwindcss(), svelte(), keepOutDir()],
+  resolve: {
+    alias: {
+      $lib: fileURLToPath(new URL('./src/lib', import.meta.url)),
+    },
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,

@@ -1,159 +1,234 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+
 /*
  * Console styling.
  *
- * Dark-first, because this is an instrument panel that is usually open in a
- * background tab, not a page anyone browses to. Light mode is a selected set of
- * values rather than an inversion.
- *
- * Colour roles come from a validated palette: the two chart series are
- * categorical slots 1 and 2, and every status colour is reserved — a status
- * hue never doubles as a series, and a series hue never signals health.
+ * The neutral surface, ink, border and ring tokens are shadcn's, unmodified.
+ * Layered on top are the colours this console reserves for meaning, and the
+ * rule they follow is the one the previous sheet established: a status hue
+ * never doubles as a chart series, and a series hue never signals health.
+ * Those values are carried over as their validated hex rather than restated in
+ * oklch, so the palette is not quietly shifted by a conversion.
  */
 
+@custom-variant dark (&:is(.dark *));
+
 :root {
-  color-scheme: dark;
+  --radius: 0.625rem;
 
-  /* Surfaces */
-  --surface-0: #0d0d0f; /* page plane */
-  --surface-1: #141416; /* cards, chart surface */
-  --surface-2: #1b1b1e; /* raised: inputs, hover */
-  --surface-3: #232327; /* selected */
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.97 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(0.708 0 0);
 
-  /* Ink */
-  --ink-1: #f4f4f2;
-  --ink-2: #b9b8b2;
-  --ink-3: #8a8983;
+  --sidebar: oklch(0.985 0 0);
+  --sidebar-foreground: oklch(0.145 0 0);
+  --sidebar-primary: oklch(0.205 0 0);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.97 0 0);
+  --sidebar-accent-foreground: oklch(0.205 0 0);
+  --sidebar-border: oklch(0.922 0 0);
+  --sidebar-ring: oklch(0.708 0 0);
 
-  /* Lines */
-  --line: #26262a;
-  --line-strong: #33333a;
+  /* Chart series — categorical slots, never used to signal health. */
+  --chart-1: #2a78d6; /* download */
+  --chart-2: #eb6834; /* upload */
+  --chart-3: #7a5af8;
+  --chart-4: #14868a;
+  --chart-5: #b1811c;
 
-  /* Chart series — categorical slots 1 and 2, validated for this surface */
-  --series-1: #3987e5; /* download */
-  --series-2: #d95926; /* upload */
+  /* Status — reserved, never used as a series. */
+  --good: #0a8a0a;
+  --warning: #b8790a;
+  --serious: #d1622c;
+  --critical: var(--destructive);
+}
 
-  /* Status — reserved, never used for a series */
+.dark {
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.205 0 0);
+  --popover-foreground: oklch(0.985 0 0);
+  --primary: oklch(0.922 0 0);
+  --primary-foreground: oklch(0.205 0 0);
+  --secondary: oklch(0.269 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.269 0 0);
+  --muted-foreground: oklch(0.708 0 0);
+  --accent: oklch(0.269 0 0);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.556 0 0);
+
+  --sidebar: oklch(0.205 0 0);
+  --sidebar-foreground: oklch(0.985 0 0);
+  --sidebar-primary: oklch(0.488 0.243 264.376);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.269 0 0);
+  --sidebar-accent-foreground: oklch(0.985 0 0);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.556 0 0);
+
+  --chart-1: #3987e5;
+  --chart-2: #d95926;
+  --chart-3: #9b8afb;
+  --chart-4: #2dd4bf;
+  --chart-5: #fab219;
+
   --good: #0ca30c;
   --warning: #fab219;
   --serious: #ec835a;
-  --critical: #d03b3b;
+  --critical: var(--destructive);
+}
 
-  --accent: var(--series-1);
-
-  --radius: 6px;
-  --radius-sm: 4px;
-
-  --font: system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
-
+/*
+ * Temporary bridge.
+ *
+ * The views still reference the previous sheet's token names. They are mapped
+ * onto the shadcn tokens so the console keeps rendering while the views are
+ * migrated one at a time, rather than every commit in between shipping an
+ * unstyled page. Delete this block once no `--surface-*`, `--ink-*` or
+ * `--line*` reference remains under src/views and src/components.
+ */
+:root,
+.dark {
+  --surface-0: var(--background);
+  --surface-1: var(--card);
+  --surface-2: var(--muted);
+  --surface-3: var(--accent);
+  --ink-1: var(--foreground);
+  --ink-2: var(--muted-foreground);
+  --ink-3: var(--muted-foreground);
+  --line: var(--border);
+  --line-strong: var(--input);
+  --series-1: var(--chart-1);
+  --series-2: var(--chart-2);
+  --font: var(--default-font-family, ui-sans-serif, system-ui, sans-serif);
+  --mono: var(--font-mono);
+  --radius-legacy: var(--radius);
   --rail: 200px;
 }
 
-:root[data-theme='light'] {
-  color-scheme: light;
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
 
-  --surface-0: #f4f4f2;
-  --surface-1: #ffffff;
-  --surface-2: #f7f7f5;
-  --surface-3: #ececea;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
 
-  --ink-1: #101012;
-  --ink-2: #4e4e52;
-  --ink-3: #77777c;
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
 
-  --line: #e2e2de;
-  --line-strong: #cdcdc8;
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
 
-  --series-1: #2a78d6;
-  --series-2: #eb6834;
+  --color-good: var(--good);
+  --color-warning: var(--warning);
+  --color-serious: var(--serious);
+  --color-critical: var(--critical);
+
+  --font-mono:
+    ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme='dark']) {
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    /* Tell the UA which form controls and scrollbars to render, so a native
+       widget does not arrive light against a dark panel. */
     color-scheme: light;
+  }
 
-    --surface-0: #f4f4f2;
-    --surface-1: #ffffff;
-    --surface-2: #f7f7f5;
-    --surface-3: #ececea;
+  html.dark {
+    color-scheme: dark;
+  }
 
-    --ink-1: #101012;
-    --ink-2: #4e4e52;
-    --ink-3: #77777c;
+  body {
+    @apply bg-background text-foreground;
+  }
 
-    --line: #e2e2de;
-    --line-strong: #cdcdc8;
+  /* Focus is always visible: this is an admin console reached by keyboard as
+     often as by pointer. */
+  :focus-visible {
+    @apply outline-ring outline-2 outline-offset-2;
+  }
 
-    --series-1: #2a78d6;
-    --series-2: #eb6834;
+  /* Scrollbars, restrained. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
   }
 }
 
-* {
-  box-sizing: border-box;
+/* The mobile sidebar's width. The registry sets this on the sheet through a
+   style attribute, which this console's `style-src 'self'` policy blocks, and
+   a style: directive is not valid on a component — so it is set here. Keep in
+   step with SIDEBAR_WIDTH_MOBILE in components/ui/sidebar/constants.js. */
+[data-slot='sidebar'][data-mobile='true'] {
+  --sidebar-width: 18rem;
 }
 
-html,
-body {
-  margin: 0;
-  padding: 0;
-  height: 100%;
+/* Sonner's palette. The registry passes these as a style attribute on the
+   Toaster, which this console's `style-src 'self'` policy blocks, so they are
+   set here instead. */
+.toaster {
+  --normal-bg: var(--color-popover);
+  --normal-text: var(--color-popover-foreground);
+  --normal-border: var(--color-border);
 }
 
-body {
-  background: var(--surface-0);
-  color: var(--ink-1);
-  font-family: var(--font);
-  font-size: 13px;
-  line-height: 1.45;
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
-}
-
-#app {
-  min-height: 100%;
-}
-
-h1,
-h2,
-h3,
-p {
-  margin: 0;
-}
-
-button,
-input,
-select {
-  font: inherit;
-  color: inherit;
-}
-
-a {
-  color: var(--accent);
-}
-
-/* Numbers that stack vertically must align; standalone display numbers use
-   proportional figures, where tabular spacing looks loose. */
-.tnum {
+/* Numbers that stack vertically must align. */
+@utility tnum {
   font-variant-numeric: tabular-nums;
-}
-
-::selection {
-  background: color-mix(in oklab, var(--accent) 35%, transparent);
-}
-
-/* Focus is always visible: this is an admin console reached by keyboard as
-   often as by pointer. */
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-  border-radius: var(--radius-sm);
-}
-
-/* Scrollbars, restrained. */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--line-strong) transparent;
 }
 
 @media (prefers-reduced-motion: reduce) {

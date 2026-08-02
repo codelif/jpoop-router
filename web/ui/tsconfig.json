@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "lib": ["es2022", "dom", "dom.iterable"],
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "allowJs": true,
+    // The application is JavaScript and is not type-checked; this config exists
+    // so svelte-check can resolve the vendored TypeScript components and the
+    // $lib alias.
+    "checkJs": false,
+    "noEmit": true,
+    // No baseUrl: it is deprecated, and paths resolve relative to this file.
+    "paths": {
+      "$lib": ["./src/lib"],
+      "$lib/*": ["./src/lib/*"]
+    }
+  },
+  "include": ["src/**/*.js", "src/**/*.ts", "src/**/*.svelte", "vite.config.js"]
+}
