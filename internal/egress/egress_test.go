@@ -285,3 +285,34 @@ func TestEnsureTunnelRunningIsQuietWithNothingToStart(t *testing.T) {
 		t.Errorf("EnsureTunnelRunning with no unit = %v, %v; want false, nil", started, err)
 	}
 }
+
+// The router's own NTP has to be redirected in the output hook: it is locally
+// generated, so it never passes prerouting where client interception happens.
+func TestNTPRedirectIsRenderedForTunnelledTime(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Time.Mode = config.TimeTunnelled
+	cfg.Time.Servers = []string{"time.cloudflare.com", "time.google.com"}
+	cfg.Time.ListenBase = 11123
+
+	// Both modes: the clock must resume syncing the moment the tunnel is back,
+	// without waiting for an egress mode change to rewrite the ruleset.
+	for _, tunnelling := range []bool{true, false} {
+		ruleset := RenderRuleset(cfg, tunnelling)
+		for _, want := range []string{
+			"type nat hook output priority dstnat",
+			"ip daddr 127.0.0.2 udp dport 123 counter dnat to 127.0.0.1:11123",
+			"ip daddr 127.0.0.3 udp dport 123 counter dnat to 127.0.0.1:11124",
+		} {
+			if !strings.Contains(ruleset, want) {
+				t.Errorf("tunnelling=%v ruleset is missing %q:\n%s",
+					tunnelling, want, ruleset)
+			}
+		}
+	}
+
+	// With the clock unmanaged, no opinion is asserted at all.
+	cfg.Time.Mode = config.TimeNone
+	if strings.Contains(RenderRuleset(cfg, true), "ntp_output") {
+		t.Error("no NTP chain should appear when time management is off")
+	}
+}

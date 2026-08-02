@@ -29,9 +29,14 @@ listen_base = 11123
 func TestTunnelledTimePointsAtLoopbackPorts(t *testing.T) {
 	cfg := load(t, tunnelSite+timeSection)
 
+	// Addresses, not host:port — systemd-timesyncd reads a port suffix as
+	// part of a host name and then syncs with nothing at all, silently.
 	rendered := renderTimesyncd(cfg)
-	if !strings.Contains(rendered, "NTP=127.0.0.1:11123 127.0.0.1:11124") {
-		t.Errorf("expected loopback NTP servers:\n%s", rendered)
+	if !strings.Contains(rendered, "NTP=127.0.0.2 127.0.0.3\n") {
+		t.Errorf("expected loopback alias addresses:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "NTP=127.0.0.1:") {
+		t.Errorf("a port in NTP= is silently ignored by timesyncd:\n%s", rendered)
 	}
 	// A fallback pool that cannot be reached only spends timeouts before the
 	// servers that can.
@@ -41,8 +46,8 @@ func TestTunnelledTimePointsAtLoopbackPorts(t *testing.T) {
 	// Which port reaches which server is exactly what an operator needs when
 	// this does not work.
 	for _, want := range []string{
-		"127.0.0.1:11123 -> time.cloudflare.com:123",
-		"127.0.0.1:11124 -> time.google.com:123",
+		"127.0.0.2:123 -> (nft) 127.0.0.1:11123 -> tunnel -> time.cloudflare.com:123",
+		"127.0.0.3:123 -> (nft) 127.0.0.1:11124 -> tunnel -> time.google.com:123",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("missing mapping comment %q:\n%s", want, rendered)

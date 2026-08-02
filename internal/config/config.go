@@ -244,6 +244,20 @@ type TimeConfig struct {
 	Unit   string `toml:"unit"`
 }
 
+// NTPAddress returns the loopback alias the time client aims at for server i.
+//
+// The indirection exists because systemd-timesyncd takes host names with no
+// port — it treats "127.0.0.1:11123" as a name to resolve, and quietly syncs
+// with nothing at all. Every server therefore gets its own address in 127/8 on
+// the standard port, which a firewall rule redirects to the tunnel inbound
+// that carries it. Binding those inbounds on port 123 directly would need
+// CAP_NET_BIND_SERVICE for the tunnel process, which is a larger grant than a
+// pair of redirect rules.
+func (c *Config) NTPAddress(index int) string {
+	// .1 is the loopback address itself, so aliases start at .2.
+	return fmt.Sprintf("127.0.0.%d", 2+index)
+}
+
 // RemoteMode selects how the console is reached from outside the LAN.
 type RemoteMode string
 
@@ -746,6 +760,11 @@ func (c *Config) Validate() error {
 			if c.Time.ListenBase < 1 || last > 65535 {
 				add("time.listen_base %d does not leave room for %d servers",
 					c.Time.ListenBase, len(c.Time.Servers))
+			}
+			// Each server needs its own address in 127/8, starting at .2.
+			if len(c.Time.Servers) > 253 {
+				add("time.servers has %d entries; at most 253 fit in 127.0.0.0/8",
+					len(c.Time.Servers))
 			}
 		}
 	default:

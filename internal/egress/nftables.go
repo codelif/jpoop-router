@@ -69,6 +69,29 @@ func RenderRuleset(cfg *config.Config, tunnelling bool) string {
 		b.WriteString("  }\n")
 	}
 
+	// The router's own NTP, when the network blocks it.
+	//
+	// The time client cannot be given a port — systemd-timesyncd reads
+	// "127.0.0.1:11123" as a host name and syncs with nothing — so each server
+	// gets an address in 127/8 on the standard port and is redirected here to
+	// the tunnel inbound that carries it. This is the router's own traffic, so
+	// it belongs in the output hook: it never passes prerouting, where client
+	// interception happens.
+	//
+	// Present in both modes. A redirect to a stopped tunnel fails fast with a
+	// port-unreachable, which is a better failure than a timeout, and it means
+	// the clock starts syncing the moment the tunnel returns.
+	if cfg.Time.Mode == config.TimeTunnelled {
+		b.WriteString("  chain ntp_output {\n")
+		b.WriteString("    type nat hook output priority dstnat; policy accept;\n")
+		for i := range cfg.Time.Servers {
+			fmt.Fprintf(&b,
+				"    ip daddr %s udp dport 123 counter dnat to 127.0.0.1:%d\n",
+				cfg.NTPAddress(i), cfg.Time.ListenBase+i)
+		}
+		b.WriteString("  }\n")
+	}
+
 	// Accounting runs in the forward hook, where every routed packet passes
 	// exactly once in each direction. Counting in prerouting would also catch
 	// traffic addressed to the router itself.

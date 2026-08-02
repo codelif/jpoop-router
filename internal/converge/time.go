@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"net"
-	"strconv"
 	"strings"
 
 	"github.com/codelif/pi-router/internal/config"
@@ -73,8 +71,7 @@ func timeServerAddresses(cfg *config.Config) []string {
 	}
 	addresses := make([]string, 0, len(cfg.Time.Servers))
 	for i := range cfg.Time.Servers {
-		addresses = append(addresses, net.JoinHostPort("127.0.0.1",
-			strconv.Itoa(cfg.Time.ListenBase+i)))
+		addresses = append(addresses, cfg.NTPAddress(i))
 	}
 	return addresses
 }
@@ -88,10 +85,10 @@ func renderTimesyncd(cfg *config.Config) string {
 		b.WriteString("#\n")
 		b.WriteString("# These loopback ports are forwarded through the egress\n")
 		b.WriteString("# tunnel to real NTP servers, because this network drops\n")
-		b.WriteString("# outbound UDP/123. Each port reaches one server:\n")
+		b.WriteString("# outbound UDP/123. Each address reaches one server:\n")
 		for i, server := range cfg.Time.Servers {
-			fmt.Fprintf(&b, "#   127.0.0.1:%d -> %s:123\n",
-				cfg.Time.ListenBase+i, server)
+			fmt.Fprintf(&b, "#   %s:123 -> (nft) 127.0.0.1:%d -> tunnel -> %s:123\n",
+				cfg.NTPAddress(i), cfg.Time.ListenBase+i, server)
 		}
 	}
 
