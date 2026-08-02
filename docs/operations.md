@@ -1,1 +1,265 @@
-# placeholder
+# Operations
+
+## First install
+
+On a fresh Raspberry Pi OS with NetworkManager already managing the interfaces:
+
+```bash
+# On the workstation
+cp deploy/site.example.toml site.toml
+$EDITOR site.toml                  # uplink, subnet, portal, tunnel, remote access
+
+cat > secrets.toml <<'EOF'
+[uplink]
+"ap-5g".key = "…"
+"ap-2g".key = "…"
+
+[xray]
+uuid = "…"
+EOF
+chmod 600 secrets.toml
+
+make deb
+make deploy PI=pi                  # installs and verifies
+make converge PI=pi                # applies site.toml to the system
+```
+
+Then sign in. The initial password is generated on first start and written to
+the journal, once:
+
+```bash
+ssh pi 'sudo journalctl -u routerd | grep "initial administrator password"'
+```
+
+Change it immediately — the console's **Control** page, or `sudo routerctl passwd`.
+
+## Everyday commands
+
+```bash
+routerctl status              # one screen: uplink, egress, clients, services
+routerctl events -n 50        # recent health and audit events
+routerctl clients             # devices, live rates, today's traffic
+routerctl scan                # visible access points
+
+sudo routerctl health         # force a health cycle now
+sudo routerctl login          # force a captive portal login
+sudo routerctl egress direct  # stop tunnelling
+sudo routerctl egress tunnelled
+
+sudo routerctl converge --dry-run   # what has drifted from site.toml
+sudo routerctl check                # validate configuration and secrets
+```
+
+From the workstation: `make status`, `make logs`, `make converge-check`.
+
+## Deploying an update
+
+```bash
+make deploy PI=pi
+```
+
+This builds, installs, and then **verifies**: it waits for both services to be
+active and for the console's health endpoint to answer. If verification fails
+it prints the journal and reinstalls the previous package automatically.
+
+Deploy deliberately does not converge or touch firmware. Both can disconnect
+the router, and a deploy should be boring and repeatable. If configuration has
+drifted, deploy says so and leaves it to you.
+
+To go back manually:
+
+```bash
+make rollback PI=pi
+```
+
+Every package ever deployed is cached on the router under
+`/var/cache/pi-router-deploy`, so a rollback works from any machine.
+
+---
+
+## When something is wrong
+
+### The console will not load
+
+```bash
+ssh pi
+systemctl status routerweb routerd
+journalctl -u routerweb -n 50
+```
+
+`routerweb` waits up to 60 seconds for the daemon at startup rather than
+exiting, so a console that is down usually means the daemon is down.
+
+### Clients have no internet
+
+Check what the router thinks first:
+
+```bash
+sudo routerctl status
+```
+
+- `captive: offline` → the portal session lapsed and login is failing. Check
+  `routerctl events` for the portal's own message; usually every credential is
+  out of quota.
+- `egress: xray requested, native effective` → the tunnel failed and the router
+  failed open. Clients should still work; the tunnel is the problem.
+- Both fine but clients still stuck → check interception matches the mode:
+
+```bash
+sudo nft list table ip pi_router
+```
+
+The fastest way out of a bad routing state is to remove interception entirely:
+
+```bash
+sudo routerctl egress direct
+```
+
+Clients route directly and immediately. Then diagnose the tunnel at leisure.
+
+### Every credential is exhausted
+
+```bash
+routerctl status
+routerctl events -n 30
+```
+
+Add a new one in the console under **Credentials**, or re-enable one whose
+quota has reset. At least one credential must stay enabled — the router
+enforces this, because disabling the last one strands it with no way to
+re-authenticate once the session lapses.
+
+The active credential cannot be archived. Switch away from it first.
+
+### The uplink is on the wrong band
+
+```bash
+routerctl scan
+iw dev wlan0 link
+```
+
+Profile preference is `autoconnect-priority` in `site.toml`; higher wins.
+After editing:
+
+```bash
+make converge PI=pi
+ssh pi 'sudo nmcli connection up ap-5g'
+```
+
+If 5 GHz channels are missing entirely, this is the firmware issue — see
+[firmware-in-5ghz.md](firmware-in-5ghz.md).
+
+### Locked out of the console
+
+From a shell on the router:
+
+```bash
+sudo routerctl passwd
+```
+
+This also revokes every existing session. If TOTP is enrolled and the
+authenticator is lost, clear it by setting `totp = false` in `router.toml` and
+restarting `routerd`.
+
+### The daemon will not start
+
+```bash
+sudo routerctl check          # configuration and secrets
+journalctl -u routerd -n 50
+```
+
+The daemon degrades rather than refusing to start where it can: missing
+secrets, an unavailable systemd, or no wireless are all warnings, not fatal
+errors — because refusing to start also removes the console an operator would
+use to fix the problem. A hard failure means the configuration is invalid or
+the database cannot be opened.
+
+---
+
+## Backups
+
+A backup is written automatically before any credential change, and can be
+taken by hand:
+
+```bash
+sudo routerctl backup
+```
+
+Backups go to `/var/backups/pi-router/database/`, keeping the newest fourteen.
+They are produced with `VACUUM INTO`, so they are consistent while the daemon
+keeps writing — unlike copying the file, which under WAL captures a database
+missing its most recent commits.
+
+**Captive passwords in a backup stay encrypted.** The key is in
+`/etc/pi-router/secret.key` and is not part of the backup. That makes a leaked
+backup harmless, and it also means a backup is useless without the key — so if
+you are moving to new hardware, copy the key too.
+
+To restore:
+
+```bash
+sudo systemctl stop routerd routerweb
+sudo cp /var/backups/pi-router/database/router-<stamp>.db /var/lib/pi-router/router.db
+sudo chmod 600 /var/lib/pi-router/router.db
+sudo systemctl start routerd routerweb
+```
+
+---
+
+## Migrating from the Python implementation
+
+See [migration.md](migration.md). Briefly:
+
+```bash
+sudo systemctl stop pi-router-admin pi-router-health.timer
+sudo mv /var/lib/pi-router/router.db /var/lib/pi-router/router-legacy.db
+sudo routerctl migrate --dry-run /var/lib/pi-router/router-legacy.db
+sudo routerctl migrate /var/lib/pi-router/router-legacy.db
+```
+
+Credential IDs are preserved, so usage history stays attributed to the right
+accounts.
+
+---
+
+## Firmware
+
+See [firmware-in-5ghz.md](firmware-in-5ghz.md). The short version:
+
+```bash
+sudo routerctl firmware status
+sudo routerctl firmware apply     # verifies, backs up, diverts, arms rollback
+sudo systemctl reboot
+```
+
+If the uplink does not come back within the confirmation window, the change
+reverts itself and the router reboots into what was working. You do not need to
+be watching.
+
+---
+
+## Where things live
+
+| Path | Contents |
+|---|---|
+| `/etc/pi-router/router.toml` | site configuration (a dpkg conffile) |
+| `/etc/pi-router/secrets.toml` | wireless keys, tunnel identifier — `0600` |
+| `/etc/pi-router/secret.key` | database encryption key — `0600`, back this up |
+| `/etc/pi-router/tls.{crt,key}` | console certificate |
+| `/var/lib/pi-router/router.db` | credentials, usage, events, sessions |
+| `/var/backups/pi-router/database/` | database backups |
+| `/run/pi-router/control.sock` | the control socket |
+| `/usr/lib/pi-router/` | the two daemons |
+| `/usr/bin/routerctl` | the CLI |
+| `/usr/share/pi-router/firmware/` | replacement firmware, if used |
+
+## Logs
+
+```bash
+journalctl -u routerd -f            # health, captive, egress
+journalctl -u routerweb -f          # HTTP and TLS
+routerctl events -n 100             # the router's own audit log
+```
+
+The journal carries operational detail; the event log carries what changed and
+who changed it. The event log is what the console shows and what backups keep.

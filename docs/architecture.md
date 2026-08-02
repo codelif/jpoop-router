@@ -1,1 +1,238 @@
-# placeholder
+# Architecture
+
+## What this router does
+
+A Raspberry Pi sits between a campus wireless network and a small LAN. It
+authenticates against the campus captive portal, rotating through several
+accounts as each runs out of quota; optionally sends client traffic through a
+tunnel; accounts for traffic per credential and per device; and presents all of
+it in a web console.
+
+```
+        ┌──────────────┐
+        │ campus AP    │  WEP, 5 GHz ch 165
+        └──────┬───────┘
+               │ wlan0   (captive portal at 172.16.68.6:8090)
+        ┌──────┴───────────────────────────────┐
+        │  Raspberry Pi 4                      │
+        │                                      │
+        │   routerd (root)                     │
+        │     ├─ captive login + rotation      │
+        │     ├─ health supervision            │
+        │     ├─ nftables / policy routing     │
+        │     ├─ traffic accounting            │
+        │     └─ SQLite state                  │
+        │           ▲                          │
+        │           │ control socket           │
+        │           │ (SO_PEERCRED)            │
+        │   routerweb (unprivileged)           │
+        │     └─ TLS, HTTP, dashboard          │
+        │                                      │
+        └──────┬───────────────────────────────┘
+               │ eth0    192.168.50.1/24
+        ┌──────┴───────┐
+        │ LAN clients  │
+        └──────────────┘
+```
+
+## Three binaries
+
+| Binary | Runs as | Holds |
+|---|---|---|
+| `routerd` | root | netlink, nftables, systemd, the database, the encryption key, the password verifier |
+| `routerweb` | `pi-router-web` | a TLS certificate and a socket path — nothing else |
+| `routerctl` | invoking user | a socket client, plus the privileged operations the console cannot reach |
+
+### Why the split
+
+The previous implementation gave the web process a sudoers rule:
+
+```
+pi-router-admin ALL=(root) NOPASSWD: /usr/local/sbin/pi-routerctl admin
+```
+
+That is a reasonable design, and it was carefully written — the controller
+accepted exactly one fixed subcommand. But the property it gives you is
+"arbitrary code execution in the web process becomes a root command
+invocation." The rewrite replaces it with a Unix socket:
+
+- The console can only place a JSON object on a socket.
+- The daemon reads the caller's uid from the kernel via `SO_PEERCRED` — not
+  from anything the caller sends — and authorises against that.
+- Methods have an access class. Read and mutate methods are available to the
+  console's account; **privileged** methods (firmware, converge, restore) are
+  refused to anything but uid 0, so a fully compromised console still cannot
+  reach them.
+- An unregistered method and a registered-but-unhandled one return
+  byte-identical errors, so probing the socket does not enumerate what exists.
+
+`sudo` is not installed, configured, or required by this software.
+
+## The health supervisor
+
+The old implementation ran a systemd timer every 30 seconds, cold-starting a
+Python interpreter each time — roughly 2,900 process spawns a day to answer
+questions the kernel answers in microseconds. `routerd` is a resident loop with
+several cadences:
+
+| Cadence | Work |
+|---|---|
+| 1 s | read interface counters, per-device counters, update the live series |
+| 30 s (configurable) | probe connectivity, log in if needed, verify the tunnel |
+| 60 s | write a one-minute rollup to the database |
+| 6 h | prune events, samples, clients, expired sessions |
+
+Plus one event-driven path: the uplink's carrier state is watched, and a link
+coming back triggers an immediate health cycle rather than waiting up to
+30 seconds. On a campus network that drops clients regularly, that is the
+difference between a momentary blip and half a minute of dead network.
+
+### Fail-open is the governing rule
+
+Every failure path ends with clients able to reach the internet by the most
+direct route available. A router that protects traffic it can no longer carry
+is worse than one that carries it unprotected.
+
+Concretely:
+
+- No connectivity at all → interception comes down first, then a login is
+  attempted. Leaving clients pointed at a proxy that cannot reach its server
+  means they cannot even see the portal to authenticate against.
+- Tunnel unhealthy for N consecutive checks → interception removed, clients
+  route directly, the console says so prominently.
+- Applying direct mode → rules first, then stop the tunnel process.
+- Applying tunnelled mode → start the process, confirm health, *then* install
+  interception.
+
+The console distinguishes **requested** mode from **effective** mode, which is
+how an operator sees at a glance that something failed open.
+
+### Why the tunnel check tests egress, not liveness
+
+`ProbeTunnel` dials the tunnel's own SOCKS inbound and asks a remote service
+what address it sees. A tunnel process can be running, listening, and accepting
+connections while no longer carrying traffic to its server. Checking that the
+observed public address matches the configured one catches that; checking
+`systemctl is-active` does not.
+
+### Retry policy
+
+The portal's verdict decides what happens next. A definitive rejection — wrong
+password, quota spent — puts that account in a long cooldown, because retrying
+immediately burns attempts and can trip lockout upstream. A transient network
+error gets a short one. When every credential is cooling, that is the policy
+working, not a new fault, so it does not generate an event each cycle.
+
+A portal reporting success is not the same as having internet: some gateways
+answer optimistically and only then bind the session, or fail to. Success is
+confirmed by re-probing before it is believed.
+
+## Telemetry
+
+Everything on the one-second path reads the kernel directly:
+
+| Data | Mechanism |
+|---|---|
+| Interface counters | rtnetlink (`Stats64`, so no 4 GiB wrap) |
+| Wireless signal, rate, BSSID | nl80211 |
+| Per-device traffic | nftables counter maps, read as JSON |
+| DHCP leases | inotify on the lease directory |
+| Unit states | systemd D-Bus |
+| Temperature, load, memory | `/proc`, `/sys`, cached where it changes slowly |
+
+The lease watch is on the *directory*, not the file: dnsmasq rewrites leases by
+writing a temporary file and renaming over the original, which destroys any
+inode-based watch on the first update.
+
+### Per-device accounting
+
+Two nftables maps in the forward hook, one keyed on source address and one on
+destination, give exact per-device byte counts for free — the kernel already
+sees every forwarded packet. Counters are keyed by address; the database is
+keyed by MAC, because addresses churn while devices do not.
+
+A counter that moves backwards means the ruleset was reloaded (which happens on
+every egress mode change), not that traffic was negative, so the sample is
+discarded rather than recorded. The same reasoning applies to interface
+counters across a reboot, which is why every reading records the boot ID it
+came from.
+
+## State
+
+SQLite in WAL mode, one writer, `_txlock=immediate` so contention between the
+health loop and an operator action is a lock wait rather than a deadlock.
+
+Captive passwords are **encrypted at rest** with XChaCha20-Poly1305, keyed from
+`/etc/pi-router/secret.key`. Replaying a password to a portal needs the
+plaintext, so hashing is not an option — but the nightly backups under
+`/var/backups` get copied around far more casually than the live database, and
+this makes those copies useless on their own. The ciphertext is bound to the
+username, so relocating a sealed value between rows fails to decrypt rather
+than silently authenticating as the wrong account.
+
+The live per-second series lives in memory in a ring buffer. Persisting it
+would be 86,400 rows a day for data whose only consumer is a chart covering the
+last few minutes.
+
+Usernames are immutable after creation. Usage history is attributed to them, so
+renaming would silently relabel past traffic; replacing an account means
+archiving the old entry and adding its successor, which keeps both histories.
+
+## The console
+
+`routerweb` serves a compiled Svelte application embedded in the binary, plus a
+JSON API and a server-sent-events stream.
+
+- **One snapshot, not a dozen endpoints.** The dashboard makes one call per
+  refresh and every value it shows comes from the same instant. A page where
+  throughput and the client list disagree about what moment they describe is
+  worse than a slightly staler one.
+- **SSE, not WebSockets.** The traffic is entirely one-way, it reconnects on
+  its own without client code, and it is plain HTTP — so it passes through the
+  reverse relay with no protocol upgrade handling.
+- **One poller, many viewers.** A hub polls the daemon once and fans the result
+  out, so a second open dashboard costs a serialise and a write rather than a
+  whole additional snapshot.
+- **Strict CSP with no exceptions.** `default-src 'none'`, no inline scripts,
+  no inline styles, no external origins. The UI is compiled and embedded
+  precisely so that no CDN is needed — a CDN would require loosening the policy
+  that makes an XSS here unexploitable.
+
+## Configuration
+
+One TOML file describes the site; secrets live in a separate root-only file and
+are referenced by name. Nothing site-specific is compiled in: a different
+campus is a configuration change.
+
+`routerctl converge` is diff-driven and idempotent — it reads what the system
+currently does, compares, and applies only the difference. Running it twice
+changes nothing the second time, which is what makes it safe on every deploy.
+It checks every referenced secret up front, because a deploy that fails halfway
+through rewriting the network leaves a state that is neither the old
+configuration nor the new one.
+
+Convergence order is deliberate: tunnel config, then LAN, then uplink. The
+uplink is last because it is the only step that can disconnect the machine
+running the deploy.
+
+## Where forked processes remain
+
+Telemetry never forks. Control operations do, deliberately:
+
+- `nft -f -` for the whole ruleset, piped on stdin so the change is atomic
+- `ip rule` / `ip route` for policy routing
+- `nmcli` for NetworkManager profiles
+- `dpkg-divert` for firmware
+
+These run on mode changes and deploys, not on a loop. The benefit is that the
+resulting system is one an operator can inspect and repair with exactly the
+commands the code used.
+
+## Reading order
+
+- `internal/config` — what a site is
+- `internal/health` — what keeps it working
+- `internal/ipc` — the privilege boundary
+- `internal/store` — what is remembered
+- `docs/security.md` — the threat model and the known weaknesses
+- `docs/firmware-in-5ghz.md` — the firmware change and its evidence

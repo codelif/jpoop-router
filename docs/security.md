@@ -1,1 +1,193 @@
-# placeholder
+# Security
+
+This document states what this router defends against, what it does not, and
+which weaknesses are accepted deliberately. The unflattering parts are the
+useful ones.
+
+## Threat model
+
+**Assumed hostile.** The campus network. It is a shared segment with WEP, which
+provides no meaningful confidentiality against anyone on it. Assume every byte
+crossing `wlan0` is readable and modifiable by other users of that network.
+
+**Assumed hostile.** The public internet, whenever remote access is enabled.
+The console is reachable at a public hostname with no identity provider in
+front of it; the administrator password is the only barrier.
+
+**Trusted.** The LAN behind `eth0`, and physical access to the Pi. Anyone with
+either can read the SD card and everything on it.
+
+**Out of scope.** A malicious tunnel server, a compromised distribution
+package, and anyone who can already run code as root on the router.
+
+## The privilege boundary
+
+The console process is the most exposed component: it terminates TLS, parses
+HTTP, and is reachable from the internet. It therefore holds nothing worth
+stealing.
+
+| | `routerd` | `routerweb` |
+|---|---|---|
+| Runs as | root | `pi-router-web` |
+| Database handle | yes | **no** |
+| Encryption key | yes | **no** |
+| Password verifier | yes | **no** |
+| Captive passwords | yes | **no** |
+| Can invoke commands | yes | **no** |
+
+The console forwards a submitted password over the control socket and receives
+only a verdict. A flaw in the HTTP or TLS stack therefore cannot leak the
+material an attacker would need for an offline attack.
+
+Authorisation uses `SO_PEERCRED`: the kernel's record of the connecting
+process's uid, which nothing the client sends can influence. Methods are
+classified, and `AccessPrivileged` methods — firmware, converge, restore — are
+refused to any uid but 0. A completely compromised console cannot reach them.
+
+## Issues found in the previous implementation
+
+These were identified by reading the deployed code and are fixed here.
+
+### Audit-log forgery through a trusted header
+
+`web.py:80` accepted an authentication header as the actor whenever
+`remote_addr` was `127.0.0.1` or `192.168.50.1`:
+
+```python
+email = request.headers.get("Cf-Access-Authenticated-User-Email", "").strip()
+if request.remote_addr in {"127.0.0.1", "192.168.50.1"} and email:
+    return email[:100]
+```
+
+The reverse relay forwards to `192.168.50.1:443`, so **every** request arriving
+from the internet appeared to come from exactly that address. Any internet
+client could set the header and write an arbitrary identity into the audit log.
+
+Impact is limited to log integrity — the header granted no access — but a log
+an attacker can write is not a log. Fixed by deriving the actor from the
+authenticated session and always qualifying it with the socket peer's verified
+identity, so a claimed name can never stand alone.
+
+### Login throttling that locked out the operator
+
+Throttling counted failures per source address and refused further attempts
+past five in five minutes. Behind the relay every remote request shares one
+source address, so five wrong guesses from anyone on the internet locked the
+operator out of their own router — a brute-force defence that hands over a
+denial of service.
+
+Fixed by **delaying rather than refusing**, with separate per-source and global
+budgets. A mistyped password costs nothing; a thousandth guess costs seconds.
+The password itself is protected by argon2id, so the delay is defence in depth
+rather than the only barrier.
+
+### Plaintext credentials in circulated backups
+
+Captive passwords were stored in plaintext. The live database is root-only, so
+that is defensible on its own — but the nightly backups inherit it, and backups
+get copied to workstations far more casually than live databases do.
+
+Fixed by encrypting the password column with XChaCha20-Poly1305. The key lives
+in `/etc/pi-router/secret.key` and is deliberately **not** part of a backup, so
+a leaked backup is not a credential disclosure.
+
+### `sudo` as the privilege mechanism
+
+Replaced by the control socket, as described above.
+
+### Weaker password hashing
+
+scrypt with `n=16384, r=8, p=1` (≈16 MiB) → argon2id with 64 MiB and three
+passes, which is roughly a fifth of a second on a Cortex-A72. Verification uses
+the parameters each hash was created with, so tuning them later cannot lock the
+operator out.
+
+## Accepted weaknesses
+
+### The captive portal login is plaintext HTTP
+
+The gateway only serves a usable login endpoint over HTTP, so captive
+credentials cross the campus segment unprotected. **Nothing this router does
+can fix that.**
+
+The response is to treat these credentials as low-value: they are rotated,
+each is expected to be exhausted or revoked eventually, and the console never
+displays them. They authorise campus internet access and nothing else. Do not
+reuse them anywhere.
+
+### The campus uplink is WEP
+
+WEP is broken. Traffic on that segment is readable by anyone nearby. This is
+the reason the tunnel exists, and the reason DNS is redirected through it when
+tunnelling is on — otherwise every name a client looks up leaks to the campus
+resolver regardless of where its traffic goes.
+
+### The console is exposed without an identity provider
+
+Remote access is deliberately configured without an identity layer in front.
+The mitigations are argon2id, delay-based throttling, server-side revocable
+sessions, and optional TOTP.
+
+**If this console is reachable from the internet, enable TOTP.** One password
+is thin protection for a device that routes other people's traffic.
+
+```toml
+[web]
+totp = true
+```
+
+### QUIC is rejected, not tunnelled
+
+The transparent proxy cannot carry QUIC, so UDP/443 is rejected with an ICMP
+port-unreachable. Browsers fall back to TCP immediately rather than stalling.
+Without this rule QUIC would silently bypass the tunnel entirely — which is
+worse than a small latency cost on the first connection.
+
+### Fail-open is a deliberate confidentiality trade
+
+When the tunnel fails, client traffic falls back to the campus network in
+clear. That is a real reduction in confidentiality, chosen because the
+alternative — clients with no connectivity and no way to reach the console that
+would fix it — is worse for this deployment. The console states the effective
+mode prominently so the trade is never invisible.
+
+If a deployment needs fail-*closed*, that is a genuine change to
+`internal/health`, not a configuration flag, and it should be made deliberately.
+
+### TLS uses a private certificate
+
+The console serves a self-signed certificate by default. Install the CA on
+admin devices and verify the fingerprint out of band on first use. Do not click
+through a certificate warning to type an administrator password.
+
+## Hardening in place
+
+**Web layer.** `default-src 'none'` CSP with no `unsafe-inline` anywhere;
+`SameSite=Strict` session cookies, `HttpOnly` and `Secure`; CSRF tokens plus
+`Origin`/`Referer` validation on every mutating request; a 64 KiB body limit;
+`nosniff`, `DENY` framing, `no-referrer`; no cache on anything derived from
+router state.
+
+**Sessions.** Server-side and revocable. The cookie carries a token; the
+database stores only its SHA-256, so a leaked backup cannot be replayed as a
+live session. Changing the password revokes every session, including the one
+that changed it. Idle timeout applies independently of absolute lifetime.
+
+**systemd.** Both units run under `ProtectSystem=strict` with explicit
+`ReadWritePaths`, a bounded `CapabilityBoundingSet`, `SystemCallFilter`,
+`MemoryDenyWriteExecute`, `RestrictNamespaces`, and `ProtectProc=invisible`.
+The console additionally gets `NoNewPrivileges`, `PrivateDevices`, read-only
+access to its own TLS material, and memory and task limits, because it is the
+most likely thing here to be attacked.
+
+**Data at rest.** Database, backups, and secrets are `0700`/`0600`, root-owned.
+The console's account can traverse `/etc/pi-router` only far enough to read the
+TLS key.
+
+**Exports.** CSV export escapes leading `=`, `+`, `-`, `@` so an
+operator-supplied username cannot become a formula executed by a spreadsheet.
+
+## Reporting
+
+Found something? Open an issue, or mail harsh@codelif.in. If it is exploitable
+from outside the LAN, please say so privately first.
