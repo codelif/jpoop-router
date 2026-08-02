@@ -69,6 +69,13 @@ type Supervisor struct {
 	state        State
 	captiveFails int
 
+	// appliedRuleset is the digest of the ruleset last installed. The
+	// configuration can change the rules without changing the mode — a new
+	// bypass prefix, the NTP redirects — and a mode that never flips would
+	// otherwise leave those changes rendered but never applied. Empty after a
+	// restart, so the first cycle re-applies once and settles.
+	appliedRuleset string
+
 	leaseMu sync.RWMutex
 	leases  []telemetry.Lease
 
@@ -479,7 +486,8 @@ func (s *Supervisor) ensureTunnel(ctx context.Context) {
 		s.store.Transition(ctx, RuntimeTunnelHealthy, "1",
 			store.LevelInfo, "egress", "Tunnel is healthy")
 
-		if !s.egress.InterceptActive(ctx) {
+		desired := egress.RulesetDigest(s.cfg, true)
+		if !s.egress.InterceptActive(ctx) || s.appliedRuleset != desired {
 			if err := s.egress.Apply(ctx, egress.ModeTunnelled); err != nil {
 				s.log.Error("enabling tunnelled egress", "error", err)
 				s.store.AddEvent(ctx, store.LevelError, "egress",
@@ -491,6 +499,7 @@ func (s *Supervisor) ensureTunnel(ctx context.Context) {
 				"Transparent routing enabled", 0, "")
 			// The ruleset was replaced, which zeroes the per-device counters.
 			s.meter.Reset()
+			s.appliedRuleset = desired
 		}
 		s.setEffectiveMode(ctx, string(egress.ModeTunnelled), true)
 		return
@@ -545,6 +554,7 @@ func (s *Supervisor) failOpen(ctx context.Context, why string) {
 		return
 	}
 	s.meter.Reset()
+	s.appliedRuleset = egress.RulesetDigest(s.cfg, false)
 
 	changed, _ := s.store.Transition(ctx, RuntimeTunnelHealthy, "0",
 		store.LevelWarning, "egress", "Failing open to direct routing: "+why)
@@ -556,7 +566,18 @@ func (s *Supervisor) failOpen(ctx context.Context, why string) {
 }
 
 // applyNative puts the router into operator-selected native mode.
+//
+// Applied only when something differs. This runs on every cycle while native
+// mode is selected, and re-applying the ruleset replaces the table — which
+// zeroes the per-device counters, so an unconditional apply quietly discarded
+// a sample of every device's accounting every thirty seconds.
 func (s *Supervisor) applyNative(ctx context.Context, why string) {
+	desired := egress.RulesetDigest(s.cfg, false)
+	if s.appliedRuleset == desired && !s.egress.InterceptActive(ctx) {
+		s.setEffectiveMode(ctx, string(egress.ModeNative), false)
+		return
+	}
+
 	if err := s.egress.Apply(ctx, egress.ModeNative); err != nil {
 		s.log.Error("applying native mode", "error", err)
 		s.store.AddEvent(ctx, store.LevelError, "egress",
@@ -564,6 +585,7 @@ func (s *Supervisor) applyNative(ctx context.Context, why string) {
 		return
 	}
 	s.meter.Reset()
+	s.appliedRuleset = egress.RulesetDigest(s.cfg, false)
 	s.setEffectiveMode(ctx, string(egress.ModeNative), false)
 	s.store.Transition(ctx, RuntimeEffectiveMode, string(egress.ModeNative),
 		store.LevelInfo, "egress", "Native routing active: "+why)

@@ -1,6 +1,8 @@
 package egress
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -149,4 +151,16 @@ func RenderRuleset(cfg *config.Config, tunnelling bool) string {
 
 	b.WriteString("}\n")
 	return b.String()
+}
+
+// RulesetDigest identifies the ruleset a configuration renders to.
+//
+// The supervisor re-applies whenever this changes. Without it, a ruleset that
+// the configuration has changed — a new bypass prefix, a different tproxy
+// port, the NTP redirects — is only installed the next time the egress mode
+// happens to flip, so `routerctl converge` can report success while the kernel
+// keeps running the old rules indefinitely.
+func RulesetDigest(cfg *config.Config, tunnelling bool) string {
+	sum := sha256.Sum256([]byte(RenderRuleset(cfg, tunnelling)))
+	return hex.EncodeToString(sum[:12])
 }
