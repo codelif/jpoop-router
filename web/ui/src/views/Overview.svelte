@@ -1,10 +1,14 @@
 <script>
-  import StatTile from '../components/StatTile.svelte';
-  import ThroughputChart from '../components/ThroughputChart.svelte';
-  import Card from '../components/Card.svelte';
-  import Status from '../components/Status.svelte';
-  import Button from '../components/Button.svelte';
-  import { api } from '../lib/api.js';
+  import * as Card from '$lib/components/ui/card/index.js';
+  import * as Table from '$lib/components/ui/table/index.js';
+  import { Button } from '$lib/components/ui/button/index.js';
+  import StatTile from '$lib/components/stat-tile.svelte';
+  import ThroughputChart from '$lib/components/throughput-chart.svelte';
+  import Status from '$lib/components/status.svelte';
+  import PageHeader from '$lib/components/page-header.svelte';
+  import EmptyState from '$lib/components/empty-state.svelte';
+  import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
+  import { api } from '$lib/api.js';
   import {
     bytes,
     bitrateParts,
@@ -15,7 +19,7 @@
     signalQuality,
     percent,
     bitrateShort,
-  } from '../lib/format.js';
+  } from '$lib/format.js';
 
   let { snapshot, act, onNavigate } = $props();
 
@@ -23,6 +27,8 @@
   const uplink = $derived(snapshot.uplink ?? {});
   const system = $derived(snapshot.system ?? {});
   const history = $derived(snapshot.history ?? []);
+  const clients = $derived(snapshot.clients ?? []);
+  const events = $derived(snapshot.events ?? []);
 
   const rxTrend = $derived(history.slice(-40).map((p) => p.rx_bps ?? 0));
   const txTrend = $derived(history.slice(-40).map((p) => p.tx_bps ?? 0));
@@ -30,11 +36,7 @@
   const down = $derived(bitrateParts(health.rx_bps ?? 0));
   const up = $derived(bitrateParts(health.tx_bps ?? 0));
 
-  const online = $derived(clients().filter((c) => c.online).length);
-  function clients() {
-    return snapshot.clients ?? [];
-  }
-
+  const online = $derived(clients.filter((c) => c.online).length);
   const signal = $derived(signalQuality(uplink.signal_dbm));
 
   // The distinction the operator actually needs: what they asked for versus
@@ -47,44 +49,50 @@
   const memPercent = $derived(percent(system.memory_used, system.memory_total));
 </script>
 
-<header class="page-head">
-  <h1>Overview</h1>
-  <div class="head-actions">
-    <Button size="small" onclick={() => act(() => api.runHealth(), 'Health check queued')}>
-      {#snippet children()}Run health check{/snippet}
+<PageHeader title="Overview">
+  {#snippet actions()}
+    <Button
+      variant="outline"
+      size="sm"
+      onclick={() => act(() => api.runHealth(), 'Health check queued')}
+    >
+      Run health check
     </Button>
-  </div>
-</header>
+  {/snippet}
+</PageHeader>
 
 {#if failedOpen}
-  <div class="alert" role="status">
-    <Status status="warning" label="" />
-    <div>
-      <strong>Traffic is bypassing the tunnel.</strong>
+  <div
+    class="border-warning/40 bg-warning/10 mb-6 flex items-start gap-3 rounded-lg border p-4"
+    role="status"
+  >
+    <TriangleAlertIcon class="text-warning mt-0.5 size-4 flex-none" />
+    <div class="min-w-0 flex-1 text-sm">
+      <strong class="font-medium">Traffic is bypassing the tunnel.</strong>
       The tunnel is unhealthy, so clients were failed open to direct routing and
       still have connectivity.
-      {#if health.last_error}<span class="reason">{health.last_error}</span>{/if}
+      {#if health.last_error}
+        <span class="text-muted-foreground mt-1 block text-xs">{health.last_error}</span>
+      {/if}
     </div>
-    <Button size="small" onclick={() => onNavigate('control')}>
-      {#snippet children()}Control{/snippet}
-    </Button>
+    <Button variant="outline" size="sm" onclick={() => onNavigate('control')}>Control</Button>
   </div>
 {/if}
 
-<div class="tiles">
+<div class="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
   <StatTile
     label="Download"
     value={down.value}
     unit={down.unit}
     trend={rxTrend}
-    trendColor="var(--series-1)"
+    trendColor="var(--chart-1)"
   />
   <StatTile
     label="Upload"
     value={up.value}
     unit={up.unit}
     trend={txTrend}
-    trendColor="var(--series-2)"
+    trendColor="var(--chart-2)"
   />
   <StatTile
     label="Campus session"
@@ -105,11 +113,7 @@
     status={signal.status === 'muted' ? '' : signal.status}
     detail={uplink.ssid ? `${uplink.ssid} · ch ${uplink.channel ?? '?'}` : 'not associated'}
   />
-  <StatTile
-    label="Clients"
-    value={String(online)}
-    detail={`${clients().length} seen in 24h`}
-  />
+  <StatTile label="Clients" value={String(online)} detail={`${clients.length} seen in 24h`} />
   <StatTile
     label="Temperature"
     value={temperature(system.temperature_mc)}
@@ -127,231 +131,96 @@
   />
 </div>
 
-<div class="grid">
-  <Card title="WAN throughput" hint="Last fifteen minutes, one second per sample">
-    {#snippet children()}
+<div class="grid items-start gap-4 xl:grid-cols-5">
+  <Card.Root class="xl:col-span-3">
+    <Card.Header>
+      <Card.Title>WAN throughput</Card.Title>
+      <Card.Description>Last fifteen minutes, one second per sample</Card.Description>
+    </Card.Header>
+    <Card.Content>
       <ThroughputChart points={history} />
-    {/snippet}
-  </Card>
+    </Card.Content>
+  </Card.Root>
 
-  <Card title="Top clients" hint="Live rate, busiest first" dense>
-    {#snippet actions()}
-      <Button size="small" variant="ghost" onclick={() => onNavigate('clients')}>
-        {#snippet children()}All{/snippet}
-      </Button>
-    {/snippet}
-    {#snippet children()}
-      {#if clients().length === 0}
-        <p class="empty">No devices have appeared yet.</p>
-      {:else}
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Device</th>
-              <th scope="col" class="num">Down</th>
-              <th scope="col" class="num">Up</th>
-              <th scope="col" class="num">Today</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each clients().slice(0, 6) as client (client.mac)}
-              <tr>
-                <td class="name">
-                  <Status status={client.online ? 'good' : 'muted'} label="" />
-                  <span class="label" title={client.mac}>
-                    {client.label || client.hostname || client.mac}
-                  </span>
-                </td>
-                <td class="num tnum">{bitrateShort(client.rx_bps)}</td>
-                <td class="num tnum">{bitrateShort(client.tx_bps)}</td>
-                <td class="num tnum">{bytes((client.today_rx ?? 0) + (client.today_tx ?? 0))}</td>
-              </tr>
+  <div class="grid gap-4 xl:col-span-2">
+    <Card.Root>
+      <Card.Header>
+        <Card.Title>Top clients</Card.Title>
+        <Card.Description>Live rate, busiest first</Card.Description>
+        <Card.Action>
+          <Button variant="ghost" size="sm" onclick={() => onNavigate('clients')}>All</Button>
+        </Card.Action>
+      </Card.Header>
+      <Card.Content class="px-0">
+        {#if clients.length === 0}
+          <EmptyState>No devices have appeared yet.</EmptyState>
+        {:else}
+          <Table.Root>
+            <Table.Header>
+              <Table.Row>
+                <Table.Head>Device</Table.Head>
+                <Table.Head class="text-right">Down</Table.Head>
+                <Table.Head class="text-right">Up</Table.Head>
+                <Table.Head class="text-right">Today</Table.Head>
+              </Table.Row>
+            </Table.Header>
+            <Table.Body>
+              {#each clients.slice(0, 6) as client (client.mac)}
+                <Table.Row>
+                  <Table.Cell class="max-w-0">
+                    <div class="flex items-center gap-2">
+                      <Status status={client.online ? 'good' : 'muted'} />
+                      <span class="truncate" title={client.mac}>
+                        {client.label || client.hostname || client.mac}
+                      </span>
+                    </div>
+                  </Table.Cell>
+                  <Table.Cell class="tnum text-right">{bitrateShort(client.rx_bps)}</Table.Cell>
+                  <Table.Cell class="tnum text-right">{bitrateShort(client.tx_bps)}</Table.Cell>
+                  <Table.Cell class="tnum text-right">
+                    {bytes((client.today_rx ?? 0) + (client.today_tx ?? 0))}
+                  </Table.Cell>
+                </Table.Row>
+              {/each}
+            </Table.Body>
+          </Table.Root>
+        {/if}
+      </Card.Content>
+    </Card.Root>
+
+    <Card.Root>
+      <Card.Header>
+        <Card.Title>Recent events</Card.Title>
+        <Card.Action>
+          <Button variant="ghost" size="sm" onclick={() => onNavigate('events')}>All</Button>
+        </Card.Action>
+      </Card.Header>
+      <Card.Content class="px-0">
+        {#if events.length === 0}
+          <EmptyState>Nothing logged yet.</EmptyState>
+        {:else}
+          <ul class="divide-y">
+            {#each events.slice(0, 8) as event (event.id)}
+              <li class="flex items-center gap-3 px-6 py-2 text-sm">
+                <Status
+                  status={event.level === 'error'
+                    ? 'critical'
+                    : event.level === 'warning'
+                      ? 'warning'
+                      : 'muted'}
+                />
+                <span class="min-w-0 flex-1 truncate" title={event.message}>{event.message}</span>
+                <time
+                  class="text-muted-foreground tnum flex-none text-xs"
+                  datetime={new Date(event.created_at * 1000).toISOString()}
+                >
+                  {dateTime(event.created_at)}
+                </time>
+              </li>
             {/each}
-          </tbody>
-        </table>
-      {/if}
-    {/snippet}
-  </Card>
-
-  <Card title="Recent events" dense>
-    {#snippet actions()}
-      <Button size="small" variant="ghost" onclick={() => onNavigate('events')}>
-        {#snippet children()}All{/snippet}
-      </Button>
-    {/snippet}
-    {#snippet children()}
-      {#if (snapshot.events ?? []).length === 0}
-        <p class="empty">Nothing logged yet.</p>
-      {:else}
-        <ul class="events">
-          {#each (snapshot.events ?? []).slice(0, 8) as event (event.id)}
-            <li>
-              <Status
-                status={event.level === 'error'
-                  ? 'critical'
-                  : event.level === 'warning'
-                    ? 'warning'
-                    : 'muted'}
-                label=""
-              />
-              <span class="msg">{event.message}</span>
-              <time class="tnum" datetime={new Date(event.created_at * 1000).toISOString()}>
-                {dateTime(event.created_at)}
-              </time>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    {/snippet}
-  </Card>
+          </ul>
+        {/if}
+      </Card.Content>
+    </Card.Root>
+  </div>
 </div>
-
-<style>
-  .page-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 14px;
-  }
-
-  h1 {
-    font-size: 17px;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-  }
-
-  .alert {
-    display: flex;
-    align-items: center;
-    gap: 11px;
-    padding: 10px 13px;
-    margin-bottom: 14px;
-    border-radius: var(--radius);
-    border: 1px solid color-mix(in oklab, var(--warning) 40%, var(--line));
-    background: color-mix(in oklab, var(--warning) 8%, var(--surface-1));
-    font-size: 12px;
-  }
-
-  .alert div {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .alert .reason {
-    display: block;
-    color: var(--ink-3);
-    font-size: 11px;
-    margin-top: 2px;
-  }
-
-  .tiles {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(158px, 1fr));
-    gap: 10px;
-    margin-bottom: 14px;
-  }
-
-  .grid {
-    display: grid;
-    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-    gap: 12px;
-    align-items: start;
-  }
-
-  .grid > :global(:first-child) {
-    grid-row: span 2;
-  }
-
-  @media (max-width: 1020px) {
-    .grid {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .grid > :global(:first-child) {
-      grid-row: auto;
-    }
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-  }
-
-  th {
-    text-align: left;
-    color: var(--ink-3);
-    font-size: 10px;
-    font-weight: 500;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    padding: 7px 14px;
-    border-bottom: 1px solid var(--line);
-  }
-
-  td {
-    padding: 7px 14px;
-    border-bottom: 1px solid var(--line);
-  }
-
-  tbody tr:last-child td {
-    border-bottom: 0;
-  }
-
-  .num {
-    text-align: right;
-  }
-
-  .name {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    min-width: 0;
-  }
-
-  .name .label {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .events {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-
-  .events li {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 14px;
-    border-bottom: 1px solid var(--line);
-    font-size: 12px;
-  }
-
-  .events li:last-child {
-    border-bottom: 0;
-  }
-
-  .msg {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  time {
-    color: var(--ink-3);
-    font-size: 10.5px;
-    flex: none;
-  }
-
-  .empty {
-    color: var(--ink-3);
-    font-size: 12px;
-    padding: 16px 14px;
-  }
-</style>

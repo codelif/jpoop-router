@@ -1,6 +1,10 @@
 <script>
-  import { api, ApiError } from '../lib/api.js';
-  import Button from '../components/Button.svelte';
+  import { api, ApiError, setCsrf } from '$lib/api.js';
+  import * as Card from '$lib/components/ui/card/index.js';
+  import { Button } from '$lib/components/ui/button/index.js';
+  import { Input } from '$lib/components/ui/input/index.js';
+  import { Label } from '$lib/components/ui/label/index.js';
+  import RouterIcon from '@lucide/svelte/icons/router';
 
   let { onSignedIn } = $props();
 
@@ -20,7 +24,8 @@
       const result = await api.login(password, totp);
       password = '';
       totp = '';
-      onSignedIn(result.csrf);
+      setCsrf(result.csrf);
+      onSignedIn();
     } catch (err) {
       if (err instanceof ApiError && /authentication code/i.test(err.message)) {
         // Only reveal that a second factor is required once the password
@@ -35,113 +40,61 @@
   }
 </script>
 
-<div class="page">
-  <form onsubmit={submit}>
-    <div class="head">
-      <span class="mark" aria-hidden="true"></span>
-      <h1>Router</h1>
-    </div>
+<div class="grid min-h-svh place-items-center p-4">
+  <Card.Root class="w-full max-w-sm">
+    <Card.Header class="items-center text-center">
+      <div
+        class="bg-primary text-primary-foreground mx-auto mb-2 flex size-10 items-center justify-center rounded-lg"
+      >
+        <RouterIcon class="size-5" />
+      </div>
+      <Card.Title class="text-xl">Router</Card.Title>
+      <Card.Description>Sign in to the console</Card.Description>
+    </Card.Header>
 
-    <label>
-      <span>Administrator password</span>
-      <!-- svelte-ignore a11y_autofocus -->
-      <input
-        type="password"
-        bind:value={password}
-        autocomplete="current-password"
-        required
-        autofocus
-        disabled={busy}
-      />
-    </label>
+    <form onsubmit={submit}>
+      <Card.Content class="space-y-4">
+        <div class="space-y-2">
+          <Label for="password">Administrator password</Label>
+          <!-- svelte-ignore a11y_autofocus -->
+          <Input
+            id="password"
+            type="password"
+            bind:value={password}
+            autocomplete="current-password"
+            required
+            autofocus
+            disabled={busy}
+          />
+        </div>
 
-    {#if needsTotp}
-      <label>
-        <span>Authentication code</span>
-        <input
-          type="text"
-          bind:value={totp}
-          inputmode="numeric"
-          pattern="[0-9]*"
-          maxlength="6"
-          autocomplete="one-time-code"
-          class="tnum"
-          disabled={busy}
-        />
-      </label>
-    {/if}
+        {#if needsTotp}
+          <div class="space-y-2">
+            <Label for="totp">Authentication code</Label>
+            <Input
+              id="totp"
+              type="text"
+              bind:value={totp}
+              inputmode="numeric"
+              pattern="[0-9]*"
+              maxlength={6}
+              autocomplete="one-time-code"
+              class="tnum"
+              disabled={busy}
+            />
+          </div>
+        {/if}
 
-    {#if error}
-      <p class="error" role="alert">{error}</p>
-    {/if}
+        {#if error}
+          <p class="text-destructive text-sm" role="alert">{error}</p>
+        {/if}
+      </Card.Content>
 
-    <Button type="submit" variant="primary" busy={busy}>
-      {#snippet children()}{busy ? 'Checking…' : 'Sign in'}{/snippet}
-    </Button>
-  </form>
+      <Card.Footer class="mt-6">
+        <Button type="submit" class="w-full" disabled={busy}>
+          {busy ? 'Signing in…' : 'Sign in'}
+        </Button>
+      </Card.Footer>
+    </form>
+  </Card.Root>
 </div>
-
-<style>
-  .page {
-    min-height: 100vh;
-    display: grid;
-    place-items: center;
-    padding: 20px;
-  }
-
-  form {
-    width: min(320px, 100%);
-    display: grid;
-    gap: 14px;
-    background: var(--surface-1);
-    border: 1px solid var(--line);
-    border-radius: var(--radius);
-    padding: 22px;
-  }
-
-  .head {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-  }
-
-  .mark {
-    width: 9px;
-    height: 9px;
-    border-radius: 2px;
-    background: var(--accent);
-  }
-
-  h1 {
-    font-size: 15px;
-    font-weight: 600;
-  }
-
-  label {
-    display: grid;
-    gap: 5px;
-  }
-
-  label span {
-    color: var(--ink-2);
-    font-size: 11.5px;
-  }
-
-  input {
-    background: var(--surface-2);
-    border: 1px solid var(--line-strong);
-    border-radius: var(--radius-sm);
-    padding: 8px 10px;
-    font-size: 13px;
-    width: 100%;
-  }
-
-  input:focus {
-    border-color: var(--accent);
-  }
-
-  .error {
-    color: var(--critical);
-    font-size: 11.5px;
-  }
-</style>

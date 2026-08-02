@@ -100,34 +100,6 @@
   --critical: var(--destructive);
 }
 
-/*
- * Temporary bridge.
- *
- * The views still reference the previous sheet's token names. They are mapped
- * onto the shadcn tokens so the console keeps rendering while the views are
- * migrated one at a time, rather than every commit in between shipping an
- * unstyled page. Delete this block once no `--surface-*`, `--ink-*` or
- * `--line*` reference remains under src/views and src/components.
- */
-:root,
-.dark {
-  --surface-0: var(--background);
-  --surface-1: var(--card);
-  --surface-2: var(--muted);
-  --surface-3: var(--accent);
-  --ink-1: var(--foreground);
-  --ink-2: var(--muted-foreground);
-  --ink-3: var(--muted-foreground);
-  --line: var(--border);
-  --line-strong: var(--input);
-  --series-1: var(--chart-1);
-  --series-2: var(--chart-2);
-  --font: var(--default-font-family, ui-sans-serif, system-ui, sans-serif);
-  --mono: var(--font-mono);
-  --radius-legacy: var(--radius);
-  --rail: 200px;
-}
-
 @theme inline {
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);

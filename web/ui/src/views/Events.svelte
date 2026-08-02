@@ -1,11 +1,17 @@
 <script>
-  import Card from '../components/Card.svelte';
-  import Status from '../components/Status.svelte';
-  import Button from '../components/Button.svelte';
-  import { api } from '../lib/api.js';
-  import { dateTime } from '../lib/format.js';
+  import * as Card from '$lib/components/ui/card/index.js';
+  import * as Table from '$lib/components/ui/table/index.js';
+  import * as Select from '$lib/components/ui/select/index.js';
+  import { Button } from '$lib/components/ui/button/index.js';
+  import { Skeleton } from '$lib/components/ui/skeleton/index.js';
+  import Status from '$lib/components/status.svelte';
+  import PageHeader from '$lib/components/page-header.svelte';
+  import EmptyState from '$lib/components/empty-state.svelte';
+  import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
+  import { api } from '$lib/api.js';
+  import { dateTime } from '$lib/format.js';
 
-  let { snapshot, act } = $props();
+  let { act } = $props();
 
   let rows = $state(null);
   let loading = $state(true);
@@ -32,6 +38,8 @@
     ),
   );
 
+  const LEVELS = { all: 'All levels', info: 'Info', warning: 'Warning', error: 'Error' };
+
   function statusFor(eventLevel) {
     if (eventLevel === 'error') return 'critical';
     if (eventLevel === 'warning') return 'warning';
@@ -39,189 +47,93 @@
   }
 </script>
 
-<header class="page-head">
-  <div>
-    <h1>Events</h1>
-    <p class="sub">Health transitions and administrative actions, newest first.</p>
-  </div>
-  <Button size="small" onclick={load} busy={loading}>
-    {#snippet children()}Refresh{/snippet}
-  </Button>
-</header>
+<PageHeader title="Events" description="Health transitions and administrative actions, newest first.">
+  {#snippet actions()}
+    <Button variant="outline" size="sm" onclick={load} disabled={loading}>
+      <RefreshCwIcon class="size-3.5" />
+      Refresh
+    </Button>
+  {/snippet}
+</PageHeader>
 
 <!-- Filters sit in one row above the table, not inside it. -->
-<div class="filters">
-  <label>
-    <span>Level</span>
-    <select bind:value={level}>
-      <option value="all">All</option>
-      <option value="info">Info</option>
-      <option value="warning">Warning</option>
-      <option value="error">Error</option>
-    </select>
-  </label>
-  <label>
-    <span>Component</span>
-    <select bind:value={component}>
-      <option value="all">All</option>
-      {#each components as name}
-        <option value={name}>{name}</option>
+<div class="mb-4 flex flex-wrap items-center gap-2">
+  <Select.Root type="single" bind:value={level}>
+    <Select.Trigger class="w-40">{LEVELS[level]}</Select.Trigger>
+    <Select.Content>
+      {#each Object.entries(LEVELS) as [value, label] (value)}
+        <Select.Item {value}>{label}</Select.Item>
       {/each}
-    </select>
-  </label>
-  <span class="count tnum">{filtered.length} shown</span>
+    </Select.Content>
+  </Select.Root>
+
+  <Select.Root type="single" bind:value={component}>
+    <Select.Trigger class="w-48">
+      {component === 'all' ? 'All components' : component}
+    </Select.Trigger>
+    <Select.Content>
+      <Select.Item value="all">All components</Select.Item>
+      {#each components as name (name)}
+        <Select.Item value={name}>{name}</Select.Item>
+      {/each}
+    </Select.Content>
+  </Select.Root>
+
+  <span class="text-muted-foreground text-sm" aria-live="polite">
+    {filtered.length} shown
+  </span>
 </div>
 
-<Card dense>
-  {#snippet children()}
+<Card.Root>
+  <Card.Content class="px-0">
     {#if loading}
-      <p class="empty">Loading…</p>
-    {:else if filtered.length === 0}
-      <p class="empty">No events match these filters.</p>
-    {:else}
-      <ul>
-        {#each filtered as event (event.id)}
-          <li>
-            <Status status={statusFor(event.level)} label="" title={event.level} />
-            <time class="tnum" datetime={new Date(event.created_at * 1000).toISOString()}>
-              {dateTime(event.created_at)}
-            </time>
-            <span class="component">{event.component}</span>
-            <span class="message">
-              {event.message}
-              {#if event.username}<span class="who">{event.username}</span>{/if}
-              {#if event.actor}<span class="who">by {event.actor}</span>{/if}
-            </span>
-          </li>
+      <div class="space-y-3 px-6 py-4">
+        {#each Array(8) as _, i (i)}
+          <Skeleton class="h-7" />
         {/each}
-      </ul>
+      </div>
+    {:else if filtered.length === 0}
+      <EmptyState>
+        {(rows ?? []).length === 0 ? 'Nothing logged yet.' : 'No event matches those filters.'}
+      </EmptyState>
+    {:else}
+      <div class="overflow-x-auto">
+        <Table.Root>
+          <Table.Header>
+            <Table.Row>
+              <Table.Head class="w-8"><span class="sr-only">Level</span></Table.Head>
+              <Table.Head class="w-36">When</Table.Head>
+              <Table.Head class="w-32">Component</Table.Head>
+              <Table.Head>Message</Table.Head>
+            </Table.Row>
+          </Table.Header>
+          <Table.Body>
+            {#each filtered as event (event.id)}
+              <Table.Row>
+                <Table.Cell>
+                  <Status status={statusFor(event.level)} title={event.level} />
+                </Table.Cell>
+                <Table.Cell class="text-muted-foreground tnum whitespace-nowrap">
+                  <time datetime={new Date(event.created_at * 1000).toISOString()}>
+                    {dateTime(event.created_at)}
+                  </time>
+                </Table.Cell>
+                <Table.Cell class="text-muted-foreground font-mono text-xs">
+                  {event.component}
+                </Table.Cell>
+                <Table.Cell>
+                  {event.message}
+                  {#if event.username || event.actor}
+                    <span class="text-muted-foreground ml-1 text-xs">
+                      ({event.username || event.actor})
+                    </span>
+                  {/if}
+                </Table.Cell>
+              </Table.Row>
+            {/each}
+          </Table.Body>
+        </Table.Root>
+      </div>
     {/if}
-  {/snippet}
-</Card>
-
-<style>
-  .page-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 14px;
-    margin-bottom: 12px;
-  }
-
-  h1 {
-    font-size: 17px;
-    font-weight: 600;
-  }
-
-  .sub {
-    color: var(--ink-3);
-    font-size: 12px;
-    margin-top: 2px;
-  }
-
-  .filters {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    margin-bottom: 10px;
-    flex-wrap: wrap;
-  }
-
-  .filters label {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .filters span {
-    color: var(--ink-3);
-    font-size: 11px;
-  }
-
-  select {
-    background: var(--surface-2);
-    border: 1px solid var(--line-strong);
-    border-radius: var(--radius-sm);
-    padding: 4px 7px;
-    font-size: 12px;
-  }
-
-  .count {
-    color: var(--ink-3);
-    font-size: 11px;
-    margin-left: auto;
-  }
-
-  ul {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-
-  li {
-    display: grid;
-    grid-template-columns: 14px 108px 84px minmax(0, 1fr);
-    align-items: baseline;
-    gap: 10px;
-    padding: 7px 14px;
-    border-bottom: 1px solid var(--line);
-    font-size: 12px;
-  }
-
-  li:last-child {
-    border-bottom: 0;
-  }
-
-  li:hover {
-    background: var(--surface-2);
-  }
-
-  time {
-    color: var(--ink-3);
-    font-size: 11px;
-    white-space: nowrap;
-  }
-
-  .component {
-    color: var(--ink-3);
-    font-size: 10px;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .message {
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .who {
-    color: var(--ink-3);
-    margin-left: 7px;
-    font-size: 11px;
-  }
-
-  .empty {
-    color: var(--ink-3);
-    font-size: 12px;
-    padding: 20px 14px;
-  }
-
-  @media (max-width: 700px) {
-    li {
-      grid-template-columns: 14px minmax(0, 1fr);
-      row-gap: 2px;
-    }
-
-    time,
-    .component {
-      grid-column: 2;
-    }
-
-    .message {
-      grid-column: 2;
-    }
-  }
-</style>
+  </Card.Content>
+</Card.Root>

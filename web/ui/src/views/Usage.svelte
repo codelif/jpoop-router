@@ -1,10 +1,16 @@
 <script>
-  import Card from '../components/Card.svelte';
-  import Button from '../components/Button.svelte';
-  import { api } from '../lib/api.js';
-  import { bytes } from '../lib/format.js';
+  import * as Card from '$lib/components/ui/card/index.js';
+  import * as Table from '$lib/components/ui/table/index.js';
+  import { Button } from '$lib/components/ui/button/index.js';
+  import { Progress } from '$lib/components/ui/progress/index.js';
+  import { Skeleton } from '$lib/components/ui/skeleton/index.js';
+  import PageHeader from '$lib/components/page-header.svelte';
+  import EmptyState from '$lib/components/empty-state.svelte';
+  import DownloadIcon from '@lucide/svelte/icons/download';
+  import { api } from '$lib/api.js';
+  import { bytes } from '$lib/format.js';
 
-  let { snapshot, act } = $props();
+  let { act } = $props();
 
   let rows = $state(null);
   let loading = $state(true);
@@ -37,155 +43,69 @@
   const peakDay = $derived(Math.max(1, ...days.map((d) => d.total)));
 </script>
 
-<header class="page-head">
-  <div>
-    <h1>Usage</h1>
-    <p class="sub">
-      Counted on the uplink interface, so the totals include tunnel overhead and
-      the router's own probes as well as client traffic.
-    </p>
-  </div>
-  <Button size="small" onclick={() => (location.href = '/api/usage.csv')}>
-    {#snippet children()}Export CSV{/snippet}
-  </Button>
-</header>
+<PageHeader
+  title="Usage"
+  description="Counted on the uplink interface, so the totals include tunnel overhead and the router's own probes as well as client traffic."
+>
+  {#snippet actions()}
+    <Button variant="outline" size="sm" onclick={() => (location.href = '/api/usage.csv')}>
+      <DownloadIcon class="size-3.5" />
+      Export CSV
+    </Button>
+  {/snippet}
+</PageHeader>
 
-<Card dense>
-  {#snippet children()}
+<Card.Root>
+  <Card.Content class="px-0">
     {#if loading}
-      <p class="empty">Loading…</p>
+      <div class="space-y-3 px-6 py-4">
+        {#each Array(6) as _, i (i)}
+          <Skeleton class="h-8" />
+        {/each}
+      </div>
     {:else if days.length === 0}
-      <p class="empty">No usage has been recorded yet.</p>
+      <EmptyState>No usage has been recorded yet.</EmptyState>
     {:else}
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Day</th>
-              <th scope="col">Credential</th>
-              <th scope="col" class="num">Download</th>
-              <th scope="col" class="num">Upload</th>
-              <th scope="col">Total</th>
-            </tr>
-          </thead>
-          <tbody>
+      <div class="overflow-x-auto">
+        <Table.Root>
+          <Table.Header>
+            <Table.Row>
+              <Table.Head>Day</Table.Head>
+              <Table.Head>Credential</Table.Head>
+              <Table.Head class="text-right">Download</Table.Head>
+              <Table.Head class="text-right">Upload</Table.Head>
+              <Table.Head class="w-48">Total</Table.Head>
+            </Table.Row>
+          </Table.Header>
+          <Table.Body>
             {#each days as day (day.day)}
               {#each day.entries as entry, index (entry.day + entry.username)}
-                <tr class:day-start={index === 0}>
-                  <td class="day tnum">{index === 0 ? day.day : ''}</td>
-                  <td>{entry.username}</td>
-                  <td class="num tnum">{bytes(entry.rx_bytes)}</td>
-                  <td class="num tnum">{bytes(entry.tx_bytes)}</td>
-                  <td class="total">
+                <Table.Row class={index === 0 ? 'border-t-2' : ''}>
+                  <Table.Cell class="text-muted-foreground tnum whitespace-nowrap">
+                    {index === 0 ? day.day : ''}
+                  </Table.Cell>
+                  <Table.Cell>{entry.username}</Table.Cell>
+                  <Table.Cell class="tnum text-right whitespace-nowrap">
+                    {bytes(entry.rx_bytes)}
+                  </Table.Cell>
+                  <Table.Cell class="tnum text-right whitespace-nowrap">
+                    {bytes(entry.tx_bytes)}
+                  </Table.Cell>
+                  <Table.Cell>
                     <!-- One measure, one colour: a magnitude ramp here would
                          re-encode the bar length as hue. -->
-                    <span class="bar" aria-hidden="true">
-                      <span
-                        style:width={`${((entry.rx_bytes + entry.tx_bytes) / peakDay) * 100}%`}
-                      ></span>
-                    </span>
-                    <span class="tnum">{bytes(entry.rx_bytes + entry.tx_bytes)}</span>
-                  </td>
-                </tr>
+                    <Progress
+                      value={((entry.rx_bytes + entry.tx_bytes) / peakDay) * 100}
+                      class="mb-1"
+                    />
+                    <span class="tnum text-xs">{bytes(entry.rx_bytes + entry.tx_bytes)}</span>
+                  </Table.Cell>
+                </Table.Row>
               {/each}
             {/each}
-          </tbody>
-        </table>
+          </Table.Body>
+        </Table.Root>
       </div>
     {/if}
-  {/snippet}
-</Card>
-
-<style>
-  .page-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 14px;
-    margin-bottom: 14px;
-  }
-
-  h1 {
-    font-size: 17px;
-    font-weight: 600;
-  }
-
-  .sub {
-    color: var(--ink-3);
-    font-size: 12px;
-    margin-top: 2px;
-    max-width: 66ch;
-    line-height: 1.5;
-  }
-
-  .scroll {
-    overflow-x: auto;
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-    min-width: 620px;
-  }
-
-  th {
-    text-align: left;
-    color: var(--ink-3);
-    font-size: 10px;
-    font-weight: 500;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    padding: 8px 14px;
-    border-bottom: 1px solid var(--line);
-  }
-
-  td {
-    padding: 6px 14px;
-  }
-
-  tr.day-start td {
-    border-top: 1px solid var(--line);
-  }
-
-  tbody tr:first-child td {
-    border-top: 0;
-  }
-
-  .day {
-    color: var(--ink-3);
-    white-space: nowrap;
-  }
-
-  .num {
-    text-align: right;
-    white-space: nowrap;
-  }
-
-  .total {
-    min-width: 160px;
-  }
-
-  .bar {
-    display: block;
-    height: 3px;
-    background: var(--surface-3);
-    border-radius: 2px;
-    margin-bottom: 4px;
-    overflow: hidden;
-  }
-
-  .bar span {
-    display: block;
-    height: 100%;
-    background: var(--series-1);
-    border-radius: 2px;
-    min-width: 2px;
-  }
-
-  .empty {
-    color: var(--ink-3);
-    font-size: 12px;
-    padding: 20px 14px;
-  }
-</style>
+  </Card.Content>
+</Card.Root>

@@ -1,5 +1,5 @@
 <script>
-  import { bitrate, clockTime } from '../lib/format.js';
+  import { bitrate, clockTime } from '$lib/format.js';
 
   /**
    * Live WAN throughput: download and upload against one shared axis.
@@ -113,12 +113,12 @@
         </text>
       {/each}
 
-      <path d={plot.rxArea} fill="var(--series-1)" opacity="0.1" />
-      <path d={plot.txArea} fill="var(--series-2)" opacity="0.1" />
+      <path d={plot.rxArea} fill="var(--chart-1)" opacity="0.1" />
+      <path d={plot.txArea} fill="var(--chart-2)" opacity="0.1" />
       <path
         d={plot.rxLine}
         fill="none"
-        stroke="var(--series-1)"
+        stroke="var(--chart-1)"
         stroke-width="2"
         stroke-linejoin="round"
         vector-effect="non-scaling-stroke"
@@ -126,7 +126,7 @@
       <path
         d={plot.txLine}
         fill="none"
-        stroke="var(--series-2)"
+        stroke="var(--chart-2)"
         stroke-width="2"
         stroke-linejoin="round"
         vector-effect="non-scaling-stroke"
@@ -147,16 +147,16 @@
           cx={plot.x(hover)}
           cy={plot.y(points[hover].rx_bps || 0)}
           r="4"
-          fill="var(--series-1)"
-          stroke="var(--surface-1)"
+          fill="var(--chart-1)"
+          stroke="var(--card)"
           stroke-width="2"
         />
         <circle
           cx={plot.x(hover)}
           cy={plot.y(points[hover].tx_bps || 0)}
           r="4"
-          fill="var(--series-2)"
-          stroke="var(--surface-1)"
+          fill="var(--chart-2)"
+          stroke="var(--card)"
           stroke-width="2"
         />
       {/if}
@@ -194,20 +194,20 @@
   }
 
   .grid {
-    stroke: var(--line);
+    stroke: var(--border);
     stroke-width: 1;
   }
 
   .crosshair {
-    stroke: var(--line-strong);
+    stroke: var(--border);
     stroke-width: 1;
   }
 
   .tick,
   .empty {
-    fill: var(--ink-3);
+    fill: var(--muted-foreground);
     font-size: 9px;
-    font-family: var(--font);
+    font-family: inherit;
     font-variant-numeric: tabular-nums;
   }
 
@@ -226,7 +226,7 @@
     align-items: center;
     gap: 6px;
     /* Legend text wears an ink token; the swatch beside it carries identity. */
-    color: var(--ink-2);
+    color: var(--muted-foreground);
     font-size: 11px;
   }
 
@@ -243,20 +243,20 @@
   }
 
   .swatch-rx {
-    background: var(--series-1);
+    background: var(--chart-1);
   }
 
   .swatch-tx {
-    background: var(--series-2);
+    background: var(--chart-2);
   }
 
   .tip {
     position: absolute;
     top: 8px;
     transform: translateX(-50%);
-    background: var(--surface-2);
-    border: 1px solid var(--line-strong);
-    border-radius: var(--radius-sm);
+    background: var(--popover);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
     padding: 6px 8px;
     display: grid;
     gap: 3px;
@@ -267,7 +267,7 @@
   }
 
   .tip-time {
-    color: var(--ink-3);
+    color: var(--muted-foreground);
     font-size: 10px;
   }
 
@@ -275,6 +275,6 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    color: var(--ink-1);
+    color: var(--popover-foreground);
   }
 </style>

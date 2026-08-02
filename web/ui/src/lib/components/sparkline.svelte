@@ -9,7 +9,7 @@
    */
   let {
     points = [],
-    color = 'var(--series-1)',
+    color = 'var(--chart-1)',
     height = 28,
     /** Fills under the line at 10% — a wash, never a saturated block. */
     fill = true,

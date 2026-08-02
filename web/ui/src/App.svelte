@@ -1,6 +1,16 @@
 <script>
-  import { api, subscribe, setCsrf, ApiError } from './lib/api.js';
-  import Rail from './components/Rail.svelte';
+  import { ModeWatcher } from 'mode-watcher';
+  import { toast } from 'svelte-sonner';
+
+  import { api, subscribe, setCsrf, ApiError } from '$lib/api.js';
+  import * as Sidebar from '$lib/components/ui/sidebar/index.js';
+  import { Toaster } from '$lib/components/ui/sonner/index.js';
+  import { Separator } from '$lib/components/ui/separator/index.js';
+  import { Skeleton } from '$lib/components/ui/skeleton/index.js';
+  import AppSidebar from '$lib/components/app-sidebar.svelte';
+  import ThemeToggle from '$lib/components/theme-toggle.svelte';
+  import CommandPalette from '$lib/components/command-palette.svelte';
+
   import Login from './views/Login.svelte';
   import Overview from './views/Overview.svelte';
   import Clients from './views/Clients.svelte';
@@ -9,24 +19,37 @@
   import Usage from './views/Usage.svelte';
   import Events from './views/Events.svelte';
   import Control from './views/Control.svelte';
+  import Account from './views/Account.svelte';
+
+  const VIEWS = {
+    overview: 'Overview',
+    clients: 'Clients',
+    uplink: 'Uplink',
+    credentials: 'Credentials',
+    usage: 'Usage',
+    events: 'Events',
+    control: 'Control',
+    account: 'Account',
+  };
 
   let authenticated = $state(false);
   let ready = $state(false);
   let snapshot = $state(null);
   let connection = $state('connecting');
-  let view = $state(initialView());
-  let toast = $state(null);
-
+  let view = $state(readHash());
   let unsubscribe = null;
 
-  function initialView() {
+  function readHash() {
     const hash = location.hash.replace('#', '');
-    return hash || 'overview';
+    return hash in VIEWS ? hash : 'overview';
   }
 
+  // pushState, not replaceState, and a popstate listener: the previous version
+  // did neither, so browser back and forward did nothing at all.
   function navigate(next) {
+    if (next === view) return;
     view = next;
-    history.replaceState(null, '', `#${next}`);
+    history.pushState(null, '', `#${next}`);
   }
 
   /**
@@ -40,12 +63,10 @@
       authenticated = true;
       startStream();
     } catch (error) {
-      if (!(error instanceof ApiError) || !error.unauthenticated) {
-        // A daemon that is down is not the same as being signed out; say so
-        // rather than showing a login form that will not help.
-        if (error instanceof ApiError && error.status !== 401) {
-          toast = { kind: 'error', text: error.message };
-        }
+      // A daemon that is down is not the same as being signed out; say so
+      // rather than showing a login form that will not help.
+      if (error instanceof ApiError && !error.unauthenticated) {
+        toast.error(error.message);
       }
       authenticated = false;
     } finally {
@@ -56,17 +77,12 @@
   function startStream() {
     unsubscribe?.();
     unsubscribe = subscribe({
-      onSnapshot: (next) => {
-        snapshot = next;
-      },
-      onStatus: (status) => {
-        connection = status;
-      },
+      onSnapshot: (next) => (snapshot = next),
+      onStatus: (status) => (connection = status),
     });
   }
 
-  async function onSignedIn(csrf) {
-    setCsrf(csrf);
+  async function onSignedIn() {
     authenticated = true;
     try {
       snapshot = await api.snapshot();
@@ -92,7 +108,7 @@
   async function act(fn, successText) {
     try {
       const result = await fn();
-      if (successText) toast = { kind: 'ok', text: successText };
+      if (successText) toast.success(successText);
       return result;
     } catch (error) {
       if (error instanceof ApiError && error.unauthenticated) {
@@ -100,118 +116,90 @@
         snapshot = null;
         return null;
       }
-      toast = { kind: 'error', text: error.message ?? 'Something went wrong' };
+      toast.error(error.message ?? 'Something went wrong');
       return null;
     }
   }
 
   $effect(() => {
-    if (!toast) return;
-    const timer = setTimeout(() => (toast = null), toast.kind === 'error' ? 7000 : 3000);
-    return () => clearTimeout(timer);
-  });
-
-  $effect(() => {
     restore();
     return () => unsubscribe?.();
   });
-
-  // The CSRF token lives only in memory. A page reload therefore has no token
-  // until the first authenticated response supplies one, which the snapshot
-  // response does via its own header-free path: re-check the session.
-  $effect(() => {
-    if (authenticated && !snapshot) return;
-  });
-
-  const router = $derived(snapshot?.router ?? {});
 </script>
 
+<svelte:window onpopstate={() => (view = readHash())} />
+
+<ModeWatcher />
+<Toaster richColors closeButton position="bottom-right" />
+
 {#if !ready}
-  <div class="boot" role="status">Loading…</div>
+  <div class="grid min-h-svh place-items-center" role="status">
+    <Skeleton class="h-4 w-40" />
+  </div>
 {:else if !authenticated}
   <Login onSignedIn={onSignedIn} />
 {:else}
-  <div class="shell">
-    <Rail {view} onNavigate={navigate} {router} {connection} />
+  <CommandPalette
+    onNavigate={navigate}
+    {act}
+    onSignOut={signOut}
+    requestedMode={snapshot?.health?.requested_mode ?? 'xray'}
+  />
 
-    <main>
-      {#if !snapshot}
-        <div class="boot" role="status">Waiting for the router…</div>
-      {:else if view === 'overview'}
-        <Overview {snapshot} {act} onNavigate={navigate} />
-      {:else if view === 'clients'}
-        <Clients {snapshot} {act} />
-      {:else if view === 'uplink'}
-        <Uplink {snapshot} {act} />
-      {:else if view === 'credentials'}
-        <Credentials {snapshot} {act} />
-      {:else if view === 'usage'}
-        <Usage {snapshot} {act} />
-      {:else if view === 'events'}
-        <Events {snapshot} {act} />
-      {:else if view === 'control'}
-        <Control {snapshot} {act} onSignOut={signOut} />
-      {/if}
-    </main>
-  </div>
+  <Sidebar.Provider>
+    <AppSidebar
+      {view}
+      onNavigate={navigate}
+      router={snapshot?.router ?? {}}
+      {connection}
+    />
+
+    <Sidebar.Inset>
+      <header
+        class="bg-background/95 supports-[backdrop-filter]:bg-background/60 sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 border-b px-4 backdrop-blur"
+      >
+        <Sidebar.Trigger class="-ml-1" />
+        <Separator orientation="vertical" class="mr-2 h-4" />
+        <span class="text-sm font-medium">{VIEWS[view]}</span>
+        <div class="ml-auto flex items-center gap-1">
+          <kbd
+            class="bg-muted text-muted-foreground pointer-events-none hidden h-5 items-center gap-1 rounded border px-1.5 font-mono text-[10px] font-medium select-none sm:flex"
+          >
+            ⌘K
+          </kbd>
+          <ThemeToggle />
+        </div>
+      </header>
+
+      <main class="flex-1 p-4 pb-16 md:p-6">
+        {#if !snapshot}
+          <div class="space-y-4" role="status" aria-label="Waiting for the router">
+            <Skeleton class="h-8 w-48" />
+            <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {#each Array(8) as _, i (i)}
+                <Skeleton class="h-32" />
+              {/each}
+            </div>
+            <Skeleton class="h-64" />
+          </div>
+        {:else if view === 'overview'}
+          <Overview {snapshot} {act} onNavigate={navigate} />
+        {:else if view === 'clients'}
+          <Clients {snapshot} {act} />
+        {:else if view === 'uplink'}
+          <Uplink {snapshot} {act} />
+        {:else if view === 'credentials'}
+          <Credentials {snapshot} {act} />
+        {:else if view === 'usage'}
+          <Usage {snapshot} {act} />
+        {:else if view === 'events'}
+          <Events {snapshot} {act} />
+        {:else if view === 'control'}
+          <Control {snapshot} {act} />
+        {:else if view === 'account'}
+          <Account {snapshot} {act} onSignOut={signOut} />
+        {/if}
+      </main>
+    </Sidebar.Inset>
+  </Sidebar.Provider>
 {/if}
-
-{#if toast}
-  <div class="toast" data-kind={toast.kind} role="status" aria-live="polite">
-    {toast.text}
-  </div>
-{/if}
-
-<style>
-  .shell {
-    display: flex;
-    min-height: 100vh;
-    align-items: stretch;
-  }
-
-  main {
-    flex: 1;
-    min-width: 0;
-    padding: 18px 20px 40px;
-  }
-
-  .boot {
-    display: grid;
-    place-items: center;
-    min-height: 60vh;
-    color: var(--ink-3);
-  }
-
-  .toast {
-    position: fixed;
-    bottom: 16px;
-    right: 16px;
-    max-width: min(420px, calc(100vw - 32px));
-    padding: 9px 13px;
-    border-radius: var(--radius);
-    background: var(--surface-2);
-    border: 1px solid var(--line-strong);
-    color: var(--ink-1);
-    font-size: 12px;
-    box-shadow: 0 8px 24px rgb(0 0 0 / 0.28);
-    z-index: 50;
-  }
-
-  .toast[data-kind='error'] {
-    border-color: color-mix(in oklab, var(--critical) 55%, var(--line-strong));
-  }
-
-  .toast[data-kind='ok'] {
-    border-color: color-mix(in oklab, var(--good) 45%, var(--line-strong));
-  }
-
-  @media (max-width: 760px) {
-    .shell {
-      flex-direction: column;
-    }
-
-    main {
-      padding: 14px 12px 32px;
-    }
-  }
-</style>

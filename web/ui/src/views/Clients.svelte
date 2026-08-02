@@ -1,263 +1,214 @@
 <script>
-  import Card from '../components/Card.svelte';
-  import Status from '../components/Status.svelte';
-  import Button from '../components/Button.svelte';
-  import { api } from '../lib/api.js';
-  import { bytes, bitrateShort, dateTime, since } from '../lib/format.js';
+  import * as Card from '$lib/components/ui/card/index.js';
+  import * as Table from '$lib/components/ui/table/index.js';
+  import * as Sheet from '$lib/components/ui/sheet/index.js';
+  import { Button } from '$lib/components/ui/button/index.js';
+  import { Input } from '$lib/components/ui/input/index.js';
+  import { Label } from '$lib/components/ui/label/index.js';
+  import { Progress } from '$lib/components/ui/progress/index.js';
+  import Status from '$lib/components/status.svelte';
+  import PageHeader from '$lib/components/page-header.svelte';
+  import EmptyState from '$lib/components/empty-state.svelte';
+  import ArrowUpDownIcon from '@lucide/svelte/icons/arrow-up-down';
+  import { api } from '$lib/api.js';
+  import { bytes, bitrateShort, dateTime, since } from '$lib/format.js';
 
   let { snapshot, act } = $props();
 
-  let editing = $state(null);
+  let filter = $state('');
+  let sortKey = $state('today');
+  let selected = $state(null);
   let draft = $state('');
 
   const clients = $derived(snapshot.clients ?? []);
-  const busiest = $derived(
-    Math.max(1, ...clients.map((c) => (c.today_rx ?? 0) + (c.today_tx ?? 0))),
-  );
 
-  function startEdit(client) {
-    editing = client.mac;
+  const total = (c) => (c.today_rx ?? 0) + (c.today_tx ?? 0);
+  const busiest = $derived(Math.max(1, ...clients.map(total)));
+
+  const SORTS = {
+    today: { label: 'Today', next: 'rate', compare: (a, b) => total(b) - total(a) },
+    rate: {
+      label: 'Live rate',
+      next: 'name',
+      compare: (a, b) => (b.rx_bps ?? 0) + (b.tx_bps ?? 0) - ((a.rx_bps ?? 0) + (a.tx_bps ?? 0)),
+    },
+    name: {
+      label: 'Name',
+      next: 'seen',
+      compare: (a, b) =>
+        (a.label || a.hostname || a.mac).localeCompare(b.label || b.hostname || b.mac),
+    },
+    seen: {
+      label: 'Last seen',
+      next: 'today',
+      compare: (a, b) => (b.last_seen_at ?? 0) - (a.last_seen_at ?? 0),
+    },
+  };
+
+  const shown = $derived.by(() => {
+    const needle = filter.trim().toLowerCase();
+    const rows = needle
+      ? clients.filter((c) =>
+          [c.label, c.hostname, c.ip, c.mac].some((v) => (v ?? '').toLowerCase().includes(needle)),
+        )
+      : [...clients];
+
+    // Online first whatever the sort: a device that is present is the one an
+    // operator is usually looking for.
+    return rows.sort(
+      (a, b) => Number(b.online) - Number(a.online) || SORTS[sortKey].compare(a, b),
+    );
+  });
+
+  // Re-read the selected device from the snapshot rather than holding a copy,
+  // so the sheet's rates keep updating instead of freezing when it opened.
+  const detail = $derived(selected ? (clients.find((c) => c.mac === selected) ?? null) : null);
+
+  function open(client) {
+    selected = client.mac;
     draft = client.label || '';
   }
 
-  async function saveLabel(mac) {
-    await act(() => api.labelClient(mac, draft), 'Label saved');
-    editing = null;
+  async function saveLabel() {
+    if (!detail) return;
+    await act(() => api.labelClient(detail.mac, draft), 'Label saved');
   }
 </script>
 
-<header class="page-head">
-  <h1>Clients</h1>
-  <p class="sub">{clients.filter((c) => c.online).length} online · {clients.length} seen in 24 hours</p>
-</header>
+<PageHeader
+  title="Clients"
+  description={`${clients.filter((c) => c.online).length} online · ${clients.length} seen in 24 hours`}
+>
+  {#snippet actions()}
+    <Input placeholder="Filter devices…" bind:value={filter} class="w-48" />
+    <Button variant="outline" size="sm" onclick={() => (sortKey = SORTS[sortKey].next)}>
+      <ArrowUpDownIcon class="size-3.5" />
+      {SORTS[sortKey].label}
+    </Button>
+  {/snippet}
+</PageHeader>
 
-<Card dense>
-  {#snippet children()}
-    {#if clients.length === 0}
-      <p class="empty">No devices have appeared yet.</p>
+<Card.Root>
+  <Card.Content class="px-0">
+    {#if shown.length === 0}
+      <EmptyState>
+        {clients.length === 0 ? 'No devices have appeared yet.' : 'No device matches that filter.'}
+      </EmptyState>
     {:else}
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Device</th>
-              <th scope="col">Address</th>
-              <th scope="col" class="num">Down</th>
-              <th scope="col" class="num">Up</th>
-              <th scope="col">Today</th>
-              <th scope="col">Last seen</th>
-              <th scope="col"><span class="sr">Actions</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each clients as client (client.mac)}
-              <tr>
-                <td>
-                  {#if editing === client.mac}
-                    <form
-                      class="edit"
-                      onsubmit={(e) => {
-                        e.preventDefault();
-                        saveLabel(client.mac);
-                      }}
-                    >
-                      <!-- svelte-ignore a11y_autofocus -->
-                      <input
-                        bind:value={draft}
-                        maxlength="64"
-                        autofocus
-                        aria-label="Device label"
-                        placeholder={client.hostname || client.mac}
-                      />
-                      <Button size="small" type="submit" variant="primary">
-                        {#snippet children()}Save{/snippet}
-                      </Button>
-                      <Button size="small" variant="ghost" onclick={() => (editing = null)}>
-                        {#snippet children()}Cancel{/snippet}
-                      </Button>
-                    </form>
-                  {:else}
-                    <div class="name">
-                      <Status
-                        status={client.online ? 'good' : 'muted'}
-                        label={client.online ? 'online' : 'offline'}
-                      />
-                      <span class="label">{client.label || client.hostname || 'unknown'}</span>
-                    </div>
-                  {/if}
-                </td>
-                <td class="mono">
-                  <span class="ip tnum">{client.ip || '—'}</span>
-                  <span class="mac">{client.mac}</span>
-                </td>
-                <td class="num tnum">{bitrateShort(client.rx_bps)}</td>
-                <td class="num tnum">{bitrateShort(client.tx_bps)}</td>
-                <td class="usage">
+      <div class="overflow-x-auto">
+        <Table.Root>
+          <Table.Header>
+            <Table.Row>
+              <Table.Head>Device</Table.Head>
+              <Table.Head>Address</Table.Head>
+              <Table.Head class="text-right">Down</Table.Head>
+              <Table.Head class="text-right">Up</Table.Head>
+              <Table.Head class="w-40">Today</Table.Head>
+              <Table.Head>Last seen</Table.Head>
+            </Table.Row>
+          </Table.Header>
+          <Table.Body>
+            {#each shown as client (client.mac)}
+              <Table.Row class="cursor-pointer" onclick={() => open(client)}>
+                <Table.Cell>
+                  <div class="flex items-center gap-2">
+                    <Status status={client.online ? 'good' : 'muted'} />
+                    <span class="font-medium">{client.label || client.hostname || 'unknown'}</span>
+                  </div>
+                </Table.Cell>
+                <Table.Cell class="font-mono text-xs leading-tight">
+                  <span class="tnum block">{client.ip || '—'}</span>
+                  <span class="text-muted-foreground block text-[10px]">{client.mac}</span>
+                </Table.Cell>
+                <Table.Cell class="tnum text-right whitespace-nowrap">
+                  {bitrateShort(client.rx_bps)}
+                </Table.Cell>
+                <Table.Cell class="tnum text-right whitespace-nowrap">
+                  {bitrateShort(client.tx_bps)}
+                </Table.Cell>
+                <Table.Cell>
                   <!-- One series, one colour. A ramp keyed to size would
                        double-encode the bar length as hue. -->
-                  <span class="bar" aria-hidden="true">
-                    <span
-                      style:width={`${(((client.today_rx ?? 0) + (client.today_tx ?? 0)) / busiest) * 100}%`}
-                    ></span>
-                  </span>
-                  <span class="tnum">{bytes((client.today_rx ?? 0) + (client.today_tx ?? 0))}</span>
-                </td>
-                <td class="muted">{client.online ? 'now' : since(client.last_seen_at)}</td>
-                <td class="actions">
-                  {#if editing !== client.mac}
-                    <Button size="small" variant="ghost" onclick={() => startEdit(client)}>
-                      {#snippet children()}Rename{/snippet}
-                    </Button>
-                  {/if}
-                </td>
-              </tr>
+                  <Progress value={(total(client) / busiest) * 100} class="mb-1" />
+                  <span class="tnum text-xs">{bytes(total(client))}</span>
+                </Table.Cell>
+                <Table.Cell class="text-muted-foreground whitespace-nowrap">
+                  {client.online ? 'now' : since(client.last_seen_at)}
+                </Table.Cell>
+              </Table.Row>
             {/each}
-          </tbody>
-        </table>
+          </Table.Body>
+        </Table.Root>
       </div>
     {/if}
-  {/snippet}
-</Card>
+  </Card.Content>
+</Card.Root>
 
-<style>
-  .page-head {
-    margin-bottom: 14px;
-  }
+<Sheet.Root open={detail !== null} onOpenChange={(v) => !v && (selected = null)}>
+  <Sheet.Content side="right" class="w-full sm:max-w-md">
+    {#if detail}
+      <Sheet.Header>
+        <Sheet.Title>{detail.label || detail.hostname || detail.mac}</Sheet.Title>
+        <Sheet.Description>
+          <Status
+            status={detail.online ? 'good' : 'muted'}
+            label={detail.online ? 'Online now' : `Last seen ${since(detail.last_seen_at)}`}
+          />
+        </Sheet.Description>
+      </Sheet.Header>
 
-  h1 {
-    font-size: 17px;
-    font-weight: 600;
-  }
+      <div class="space-y-6 px-4">
+        <div class="space-y-2">
+          <Label for="device-label">Label</Label>
+          <div class="flex gap-2">
+            <Input
+              id="device-label"
+              bind:value={draft}
+              maxlength={64}
+              placeholder={detail.hostname || detail.mac}
+            />
+            <Button onclick={saveLabel}>Save</Button>
+          </div>
+          <p class="text-muted-foreground text-xs">
+            A name of your own, kept across leases and reboots.
+          </p>
+        </div>
 
-  .sub {
-    color: var(--ink-3);
-    font-size: 12px;
-    margin-top: 2px;
-  }
-
-  .scroll {
-    overflow-x: auto;
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-    min-width: 720px;
-  }
-
-  th {
-    text-align: left;
-    color: var(--ink-3);
-    font-size: 10px;
-    font-weight: 500;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    padding: 8px 14px;
-    border-bottom: 1px solid var(--line);
-    white-space: nowrap;
-  }
-
-  td {
-    padding: 8px 14px;
-    border-bottom: 1px solid var(--line);
-    vertical-align: middle;
-  }
-
-  tbody tr:last-child td {
-    border-bottom: 0;
-  }
-
-  tbody tr:hover {
-    background: var(--surface-2);
-  }
-
-  .num {
-    text-align: right;
-    white-space: nowrap;
-  }
-
-  .name {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .label {
-    font-weight: 500;
-  }
-
-  .mono {
-    font-family: var(--mono);
-    font-size: 11px;
-    line-height: 1.35;
-  }
-
-  .ip {
-    display: block;
-  }
-
-  .mac {
-    display: block;
-    color: var(--ink-3);
-    font-size: 10px;
-  }
-
-  .usage {
-    min-width: 150px;
-  }
-
-  .bar {
-    display: block;
-    height: 3px;
-    background: var(--surface-3);
-    border-radius: 2px;
-    margin-bottom: 4px;
-    overflow: hidden;
-  }
-
-  .bar span {
-    display: block;
-    height: 100%;
-    background: var(--series-1);
-    border-radius: 2px;
-    min-width: 2px;
-  }
-
-  .muted {
-    color: var(--ink-3);
-    white-space: nowrap;
-  }
-
-  .actions {
-    text-align: right;
-  }
-
-  .edit {
-    display: flex;
-    gap: 5px;
-    align-items: center;
-  }
-
-  .edit input {
-    background: var(--surface-2);
-    border: 1px solid var(--line-strong);
-    border-radius: var(--radius-sm);
-    padding: 4px 7px;
-    font-size: 12px;
-    width: 150px;
-  }
-
-  .empty {
-    color: var(--ink-3);
-    padding: 20px 14px;
-  }
-
-  .sr {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-</style>
+        <dl class="grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
+          <div>
+            <dt class="text-muted-foreground text-xs">Address</dt>
+            <dd class="tnum font-mono">{detail.ip || '—'}</dd>
+          </div>
+          <div>
+            <dt class="text-muted-foreground text-xs">Hardware</dt>
+            <dd class="font-mono text-xs">{detail.mac}</dd>
+          </div>
+          <div>
+            <dt class="text-muted-foreground text-xs">Download now</dt>
+            <dd class="tnum">{bitrateShort(detail.rx_bps)}</dd>
+          </div>
+          <div>
+            <dt class="text-muted-foreground text-xs">Upload now</dt>
+            <dd class="tnum">{bitrateShort(detail.tx_bps)}</dd>
+          </div>
+          <div>
+            <dt class="text-muted-foreground text-xs">Today down</dt>
+            <dd class="tnum">{bytes(detail.today_rx ?? 0)}</dd>
+          </div>
+          <div>
+            <dt class="text-muted-foreground text-xs">Today up</dt>
+            <dd class="tnum">{bytes(detail.today_tx ?? 0)}</dd>
+          </div>
+          <div>
+            <dt class="text-muted-foreground text-xs">First seen</dt>
+            <dd class="tnum">{dateTime(detail.first_seen_at)}</dd>
+          </div>
+          <div>
+            <dt class="text-muted-foreground text-xs">Last seen</dt>
+            <dd class="tnum">{dateTime(detail.last_seen_at)}</dd>
+          </div>
+        </dl>
+      </div>
+    {/if}
+  </Sheet.Content>
+</Sheet.Root>
