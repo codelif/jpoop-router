@@ -236,3 +236,4 @@ commands the code used.
 - `internal/store` — what is remembered
 - `docs/security.md` — the threat model and the known weaknesses
 - `docs/firmware-in-5ghz.md` — the firmware change and its evidence
+- `docs/remote-access.md` — how the console is reached from outside

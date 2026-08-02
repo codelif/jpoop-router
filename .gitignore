@@ -17,3 +17,7 @@ web/ui/node_modules/
 # Local tooling
 /bin/
 .envrc
+
+# The relay host's settings: paths to a tunnel token and a key on someone's
+# workstation. Not secret, but not this repository's business either.
+/deploy/vps/relay.env

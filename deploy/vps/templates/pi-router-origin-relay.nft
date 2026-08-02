@@ -1,0 +1,20 @@
+# Installed by deploy/vps/install.sh. Local edits are overwritten.
+#
+# The connector is configured to reach the console at @ORIGIN_ADDR@, which is
+# the router's LAN address and does not exist on this host. This sends the
+# connector's own packets for it into the reverse forward on loopback.
+#
+# Two things keep the rule narrow. It is scoped to one uid, so no other
+# process here — and this host runs several — can be redirected by it. And it
+# lives in its own table, so removing it removes exactly this and nothing that
+# any other firewall on the host installed.
+
+table ip pi_router_relay {
+	chain output {
+		type nat hook output priority dstnat; policy accept;
+
+		meta skuid @CONNECTOR_USER@ \
+			ip daddr @ORIGIN_ADDR@ tcp dport @ORIGIN_PORT@ \
+			dnat to 127.0.0.1:@RELAY_PORT@
+	}
+}

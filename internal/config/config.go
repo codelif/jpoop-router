@@ -63,6 +63,29 @@ func (d DownstreamConfig) Prefix() netip.Prefix { return d.prefix }
 // Address is the router's own downstream address.
 func (d DownstreamConfig) Address() netip.Addr { return d.prefix.Addr() }
 
+// RelayTarget is the address the reverse forward delivers to.
+//
+// It is derived rather than configured because the relay host's connector
+// verifies the console's certificate, and that certificate is issued for the
+// router's LAN address. Deriving both from one place is what stops the
+// certificate and the forward from disagreeing — a mismatch that surfaces as
+// a TLS error on the relay host with nothing wrong on the router at all.
+//
+// Valid only after Load.
+func (c *Config) RelayTarget() string {
+	if c.Remote.Relay.Target != "" {
+		return c.Remote.Relay.Target
+	}
+	_, port, err := net.SplitHostPort(c.Web.Listen)
+	if err != nil {
+		return ""
+	}
+	if !c.Downstream.prefix.IsValid() {
+		return ""
+	}
+	return net.JoinHostPort(c.Downstream.Address().String(), port)
+}
+
 // UplinkConfig describes the WAN side: a wireless interface and an ordered
 // set of candidate access points.
 type UplinkConfig struct {
@@ -212,6 +235,17 @@ type RelayConfig struct {
 	RemotePort int    `toml:"remote_port"`
 	Identity   string `toml:"identity"`
 	KnownHosts string `toml:"known_hosts"`
+
+	// Target is the address the relay forwards to, as host:port. It defaults
+	// to the console's own listener on the LAN address, which is what the
+	// relay host's connector expects to reach — and, more to the point, the
+	// address the console's certificate is issued for. Overriding it is for
+	// deployments that terminate TLS somewhere else.
+	Target string `toml:"target"`
+
+	// RunAs is the account the forward runs under. It holds the private key
+	// and nothing else.
+	RunAs string `toml:"run_as"`
 }
 
 // WebConfig configures the console listener.
@@ -405,6 +439,10 @@ func (c *Config) applyDefaults() {
 	setDefault((*string)(&c.Remote.Mode), string(RemoteNone))
 	setDefault(&c.Remote.Relay.Unit, "pi-router-relay.service")
 	setDefaultInt(&c.Remote.Relay.Port, 22)
+	setDefaultInt(&c.Remote.Relay.RemotePort, 24443)
+	setDefault(&c.Remote.Relay.RunAs, "pi-router-relay")
+	setDefault(&c.Remote.Relay.Identity, "/etc/pi-router/relay_ed25519")
+	setDefault(&c.Remote.Relay.KnownHosts, "/etc/pi-router/relay_known_hosts")
 
 	setDefault(&c.Web.Cert, "/etc/pi-router/tls.crt")
 	setDefault(&c.Web.Key, "/etc/pi-router/tls.key")
@@ -623,6 +661,23 @@ func (c *Config) Validate() error {
 		}
 		if relay.RemotePort < 1 || relay.RemotePort > 65535 {
 			add("remote.relay.remote_port %d is out of range", relay.RemotePort)
+		}
+		if relay.RunAs == "" {
+			add("remote.relay.run_as is required for mode %q", c.Remote.Mode)
+		}
+		if relay.Identity == "" {
+			add("remote.relay.identity is required for mode %q", c.Remote.Mode)
+		}
+		if relay.KnownHosts == "" {
+			// Without a known-hosts file the forward either trusts whatever
+			// answers on that address or refuses to connect at all. Both are
+			// worse than saying so here.
+			add("remote.relay.known_hosts is required for mode %q", c.Remote.Mode)
+		}
+		if relay.Target != "" {
+			if _, _, err := net.SplitHostPort(relay.Target); err != nil {
+				add("remote.relay.target %q is not host:port", relay.Target)
+			}
 		}
 	default:
 		add("remote.mode %q is not supported", c.Remote.Mode)

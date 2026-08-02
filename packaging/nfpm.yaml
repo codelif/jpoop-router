@@ -61,6 +61,8 @@ contents:
     dst: /usr/share/doc/pi-router/firmware-in-5ghz.md
   - src: docs/operations.md
     dst: /usr/share/doc/pi-router/operations.md
+  - src: docs/remote-access.md
+    dst: /usr/share/doc/pi-router/remote-access.md
   - src: docs/security.md
     dst: /usr/share/doc/pi-router/security.md
 

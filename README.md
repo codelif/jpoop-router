@@ -28,6 +28,9 @@ routerctl   operator     the CLI, and the operations the console cannot reach
   history, credential quotas, and an audit log.
 - **Firmware management** with a confirmed-commit watchdog, for the case where
   a vendor's regulatory blob is more restrictive than the regulator.
+- **Remote access without an inbound port**: a restricted reverse forward to a
+  relay host, whose half of the setup is one idempotent installer in
+  [`deploy/vps`](deploy/vps).
 
 ## Quick start
 
@@ -116,6 +119,7 @@ any backup, which makes a leaked backup harmless.
 | [architecture.md](docs/architecture.md) | how it fits together and why |
 | [security.md](docs/security.md) | threat model, fixes, and accepted weaknesses |
 | [operations.md](docs/operations.md) | day-to-day commands and recovery |
+| [remote-access.md](docs/remote-access.md) | reaching the console from outside the LAN |
 | [firmware-in-5ghz.md](docs/firmware-in-5ghz.md) | the BCM43455 firmware change and its evidence |
 | [migration.md](docs/migration.md) | moving from the Python implementation |
 

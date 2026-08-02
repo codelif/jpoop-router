@@ -17,6 +17,12 @@ front of it; the administrator password is the only barrier.
 **Trusted.** The LAN behind `eth0`, and physical access to the Pi. Anyone with
 either can read the SD card and everything on it.
 
+**Partly trusted.** The relay host, when remote access is enabled. It can deny
+access and it can present its own certificate to a browser that clicks through
+the warning — but the TLS session terminates on the router, so it cannot read
+one, and the key it authorises can publish one loopback port and nothing else.
+See [remote-access.md](remote-access.md).
+
 **Out of scope.** A malicious tunnel server, a compromised distribution
 package, and anyone who can already run code as root on the router.
 
@@ -90,6 +96,23 @@ get copied to workstations far more casually than live databases do.
 Fixed by encrypting the password column with XChaCha20-Poly1305. The key lives
 in `/etc/pi-router/secret.key` and is deliberately **not** part of a backup, so
 a leaked backup is not a credential disclosure.
+
+### A reverse forward that could not recover on its own
+
+Not a vulnerability against an attacker — a self-inflicted denial of service,
+which is the kind that actually happens. The relay host's `sshd` ran with the
+default `ClientAliveInterval 0`, so a forward whose client vanished without
+closing its socket kept holding the published port for as long as the kernel's
+TCP keepalive took to notice: two hours, and longer behind a NAT. For that
+whole window the router's reconnections were refused and the console was
+unreachable from outside, with the only symptom a restart loop on the router
+and nothing wrong there at all.
+
+Found on the live deployment mid-failure, at restart 539. Fixed by the scoped
+`ClientAliveInterval` policy the relay installer writes, which reaps the dead
+session in about forty-five seconds. Recorded here rather than in operations
+because availability of the management plane is a security property: it is the
+route by which everything else gets fixed.
 
 ### `sudo` as the privilege mechanism
 

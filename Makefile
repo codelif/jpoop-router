@@ -116,7 +116,7 @@ deploy: deb ## Install the .deb on the router and verify it came back healthy
 converge: ## Apply site.toml to the router without reinstalling
 	@test -f site.toml || { echo "site.toml is missing; copy deploy/site.example.toml"; exit 1; }
 	scp -q site.toml secrets.toml $(PI):/tmp/
-	ssh -t $(PI) '$(PI_SUDO) install -m 0640 -o root -g pi-router /tmp/site.toml /etc/pi-router/router.toml && \
+	ssh -t $(PI) '$(PI_SUDO) install -m 0640 -o root -g root /tmp/site.toml /etc/pi-router/router.toml && \
 		$(PI_SUDO) install -m 0600 -o root -g root /tmp/secrets.toml /etc/pi-router/secrets.toml && \
 		rm -f /tmp/site.toml /tmp/secrets.toml && \
 		$(PI_SUDO) routerctl converge'
@@ -137,6 +137,35 @@ logs: ## Follow the daemon logs on the router
 .PHONY: rollback
 rollback: ## Reinstall the previously installed .deb on the router
 	@scripts/rollback.sh "$(PI)"
+
+# --- the relay host ---------------------------------------------------------
+#
+# The other half of remote access, on a machine that is not the router.
+# Override the target: make vps-install VPS=relay.example.net
+
+VPS      ?= vps
+VPS_SUDO ?= sudo
+VPS_DIR  := /tmp/pi-router-vps
+
+.PHONY: vps-install
+vps-install: ## Install the relay host's half of remote access
+	@test -f deploy/vps/relay.env || \
+		{ echo "deploy/vps/relay.env is missing; copy relay.example.env"; exit 1; }
+	@$(MAKE) --no-print-directory vps-stage
+	ssh -t $(VPS) 'cd $(VPS_DIR) && $(VPS_SUDO) ./install.sh relay.env; \
+		rm -rf $(VPS_DIR)'
+
+.PHONY: vps-status
+vps-status: ## Check the relay host end to end
+	@$(MAKE) --no-print-directory vps-stage
+	ssh -t $(VPS) 'cd $(VPS_DIR) && $(VPS_SUDO) ./status.sh; rm -rf $(VPS_DIR)'
+
+# relay.env carries a tunnel token path and a public key, not secrets — but it
+# still goes to a directory only its owner can read, and is removed after.
+.PHONY: vps-stage
+vps-stage:
+	ssh $(VPS) 'rm -rf $(VPS_DIR) && mkdir -m 0700 -p $(VPS_DIR)'
+	scp -q -r deploy/vps/. docs/remote-access.md $(VPS):$(VPS_DIR)/
 
 # --- development ------------------------------------------------------------
 

@@ -149,6 +149,24 @@ ssh pi 'sudo nmcli connection up ap-5g'
 If 5 GHz channels are missing entirely, this is the firmware issue — see
 [firmware-in-5ghz.md](firmware-in-5ghz.md).
 
+### The console is unreachable from outside, but fine on the LAN
+
+```bash
+systemctl status pi-router-relay
+journalctl -u pi-router-relay -n 20
+```
+
+`remote port forwarding failed for listen port` restarting in a loop means the
+relay host is still holding the port with a session that lost its client. On
+the relay host:
+
+```bash
+sudo deploy/vps/status.sh
+```
+
+This is the failure [remote-access.md](remote-access.md) covers at length; the
+permanent fix is the ssh keepalive policy the relay installer writes.
+
 ### Locked out of the console
 
 From a shell on the router:
@@ -246,6 +264,8 @@ be watching.
 | `/etc/pi-router/secrets.toml` | wireless keys, tunnel identifier — `0600` |
 | `/etc/pi-router/secret.key` | database encryption key — `0600`, back this up |
 | `/etc/pi-router/tls.{crt,key}` | console certificate |
+| `/etc/pi-router/relay_ed25519` | reverse relay key — `0640 root:pi-router-relay` |
+| `/etc/pi-router/relay_known_hosts` | the relay host's pinned key |
 | `/var/lib/pi-router/router.db` | credentials, usage, events, sessions |
 | `/var/backups/pi-router/database/` | database backups |
 | `/run/pi-router/control.sock` | the control socket |

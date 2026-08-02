@@ -1,0 +1,22 @@
+# Installed by deploy/vps/install.sh. Local edits are overwritten.
+
+[Unit]
+Description=Redirect connector traffic for the router origin into the reverse forward
+Documentation=file:///usr/share/doc/pi-router/remote-access.md
+After=network.target nftables.service
+
+# Before, not Requires: the connector without this rule reaches nothing, so
+# starting it first only produces a minute of confusing origin errors.
+Before=cloudflared.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=true
+ExecStart=/usr/sbin/nft -f /etc/pi-router-relay/origin-relay.nft
+
+# Delete the table rather than flushing it: this unit owns the whole table, so
+# removing it cannot touch a rule anything else on this host installed.
+ExecStop=/usr/sbin/nft destroy table ip pi_router_relay
+
+[Install]
+WantedBy=multi-user.target

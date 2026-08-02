@@ -120,6 +120,9 @@ check_url         = "https://api.ipify.org"
 # router maintains a restricted reverse forward to a relay host which runs the
 # connector on its behalf. "cloudflared" runs the connector locally. "none"
 # keeps the console on the LAN.
+#
+# The relay host's half is in deploy/vps — one installer, driven by the same
+# values as this section. See docs/remote-access.md.
 # ---------------------------------------------------------------------------
 [remote]
 mode     = "ssh-relay"
@@ -128,11 +131,24 @@ hostname = "router.example.net"
 [remote.relay]
 unit        = "pi-router-relay.service"
 host        = "203.0.113.10"
-user        = "ubuntu"
+user        = "pi-router-relay"
 port        = 22
+
+# The port published on the relay host's loopback. Nothing else may listen
+# there, and the relay host's connector must be configured to reach it.
 remote_port = 24443
+
+# The account on this router that holds the key. It runs the forward and owns
+# nothing else.
+run_as = "pi-router-relay"
+
 identity    = "/etc/pi-router/relay_ed25519"
-known_hosts = "/etc/pi-router/known_hosts"
+known_hosts = "/etc/pi-router/relay_known_hosts"
+
+# What the forward delivers to. Left unset it follows web.listen on the
+# downstream address, which is also what the console's certificate is issued
+# for — set it only if TLS terminates somewhere else.
+# target = "192.168.50.1:443"
 
 # ---------------------------------------------------------------------------
 # Console.

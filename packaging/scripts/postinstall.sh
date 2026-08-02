@@ -16,12 +16,19 @@ systemd_available() {
 
 if command -v systemd-sysusers >/dev/null 2>&1; then
 	systemd-sysusers /usr/lib/sysusers.d/pi-router.conf || true
-elif ! getent passwd pi-router-web >/dev/null 2>&1; then
-	# A system without systemd-sysusers still needs the account, or the
+else
+	# A system without systemd-sysusers still needs these accounts, or the
 	# control socket has no uid to authorise and the console cannot connect.
-	adduser --system --no-create-home --group \
-		--home /nonexistent --shell /usr/sbin/nologin \
-		pi-router-web >/dev/null 2>&1 || true
+	getent group pi-router >/dev/null 2>&1 || \
+		addgroup --system pi-router >/dev/null 2>&1 || true
+	for account in pi-router-web pi-router-relay; do
+		if ! getent passwd "$account" >/dev/null 2>&1; then
+			adduser --system --no-create-home --group \
+				--home /nonexistent --shell /usr/sbin/nologin \
+				"$account" >/dev/null 2>&1 || true
+		fi
+		adduser "$account" pi-router >/dev/null 2>&1 || true
+	done
 fi
 
 if command -v systemd-tmpfiles >/dev/null 2>&1; then
@@ -44,6 +51,18 @@ fi
 if [ -f /etc/pi-router/secrets.toml ]; then
 	chmod 0600 /etc/pi-router/secrets.toml
 	chown root:root /etc/pi-router/secrets.toml
+fi
+
+# The relay's key, if remote access is configured. Its account must be able to
+# read the key and nothing else in this directory; the traversal permission is
+# granted with the console's below.
+if [ -f /etc/pi-router/relay_ed25519 ] && \
+   getent group pi-router-relay >/dev/null 2>&1; then
+	chown root:pi-router-relay /etc/pi-router/relay_ed25519 || true
+	chmod 0640 /etc/pi-router/relay_ed25519 || true
+fi
+if [ -f /etc/pi-router/relay_known_hosts ]; then
+	chmod 0644 /etc/pi-router/relay_known_hosts || true
 fi
 
 # --- TLS -------------------------------------------------------------------
@@ -79,9 +98,14 @@ fi
 if [ -f /etc/pi-router/tls.key ] && getent group pi-router-web >/dev/null 2>&1; then
 	chown root:pi-router-web /etc/pi-router/tls.key || true
 	chmod 0640 /etc/pi-router/tls.key || true
-	# The directory must be traversable for the console to open the key at all.
-	chmod 0710 /etc/pi-router
-	chown root:pi-router-web /etc/pi-router || true
+fi
+
+# The directory must be traversable for either account to open the one file it
+# has been granted. 0710 rather than 0711: traversal is a group privilege, so
+# an unrelated local account cannot even probe for names in here.
+if getent group pi-router >/dev/null 2>&1; then
+	chown root:pi-router /etc/pi-router || true
+	chmod 0710 /etc/pi-router || true
 fi
 
 # --- services --------------------------------------------------------------

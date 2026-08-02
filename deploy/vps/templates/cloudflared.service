@@ -1,0 +1,55 @@
+# Installed by deploy/vps/install.sh. Local edits are overwritten.
+
+[Unit]
+Description=Cloudflare Tunnel for the pi-router console
+Documentation=file:///usr/share/doc/pi-router/remote-access.md
+Wants=network-online.target
+After=network-online.target pi-router-origin-relay.service
+Requires=pi-router-origin-relay.service
+
+# The connector is the way back in. A restart rate limit would turn a long
+# edge outage into a permanent one. This belongs in [Unit]; systemd accepts
+# it in [Service] and ignores it there.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+User=@CONNECTOR_USER@
+Group=@CONNECTOR_USER@
+
+# --protocol http2 and --edge-ip-version 4: QUIC to the edge is the default
+# and is the better transport where it works, but it is also the first thing
+# a restrictive network drops, and a connector that cannot reach the edge is
+# indistinguishable from a router that is down.
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate \
+	--protocol http2 --edge-ip-version 4 \
+	--metrics @CLOUDFLARED_METRICS@ \
+	run --token-file /etc/cloudflared/tunnel-token
+
+Restart=always
+RestartSec=5s
+TimeoutStartSec=60s
+
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectProc=invisible
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
