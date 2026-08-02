@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/codelif/pi-router/internal/config"
 )
@@ -284,11 +285,29 @@ func sha256Sum(data []byte) []byte {
 }
 
 // writeFileAtomic replaces a file without ever leaving it partially written.
+//
+// Ownership of an existing file is carried over. Writing through a temporary
+// file and renaming creates a new inode, which is owned by whoever wrote it —
+// root — so replacing a file that a non-root service reads silently takes it
+// away from that service. Here that meant the tunnel's own configuration
+// became unreadable to the unprivileged account the tunnel runs as, and the
+// tunnel then failed to start with a permission error on a file the operator
+// can see is perfectly valid.
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	directory := filepath.Dir(path)
 	if err := os.MkdirAll(directory, 0o755); err != nil {
 		return err
 	}
+
+	// Read the current ownership before replacing it. A missing file simply
+	// means there is nothing to preserve.
+	uid, gid := -1, -1
+	if info, err := os.Stat(path); err == nil {
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+			uid, gid = int(stat.Uid), int(stat.Gid)
+		}
+	}
+
 	temp, err := os.CreateTemp(directory, ".converge-*")
 	if err != nil {
 		return err
@@ -309,6 +328,11 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	}
 	if err := os.Chmod(name, mode); err != nil {
 		return err
+	}
+	if uid >= 0 || gid >= 0 {
+		if err := os.Chown(name, uid, gid); err != nil {
+			return fmt.Errorf("converge: preserving ownership of %s: %w", path, err)
+		}
 	}
 	return os.Rename(name, path)
 }
