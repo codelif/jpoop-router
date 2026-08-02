@@ -94,6 +94,26 @@ func RenderRuleset(cfg *config.Config, tunnelling bool) string {
 		b.WriteString("  }\n")
 	}
 
+	// The transparent-proxy port is bound on every interface, because the
+	// kernel will not deliver tproxied UDP to a socket bound to one address.
+	// That includes the uplink, where it would be an open proxy for anyone on
+	// the campus segment — so direct access to it is dropped from everywhere
+	// except the LAN.
+	//
+	// This does not touch intercepted traffic. A tproxied packet keeps its
+	// original destination — that is what makes it transparent — so it never
+	// carries this port and never matches these rules. Only somebody dialling
+	// the port itself does.
+	b.WriteString("  chain input {\n")
+	b.WriteString("    type filter hook input priority filter; policy accept;\n")
+	fmt.Fprintf(&b, "    iifname \"%s\" return\n", downstream)
+	b.WriteString("    iifname \"lo\" return\n")
+	fmt.Fprintf(&b, "    tcp dport %d counter drop\n", xray.TProxyPort)
+	fmt.Fprintf(&b, "    udp dport %d counter drop\n", xray.TProxyPort)
+	fmt.Fprintf(&b, "    tcp dport %d counter drop\n", xray.DNSPort)
+	fmt.Fprintf(&b, "    udp dport %d counter drop\n", xray.DNSPort)
+	b.WriteString("  }\n")
+
 	// Accounting runs in the forward hook, where every routed packet passes
 	// exactly once in each direction. Counting in prerouting would also catch
 	// traffic addressed to the router itself.

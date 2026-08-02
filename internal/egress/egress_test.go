@@ -316,3 +316,37 @@ func TestNTPRedirectIsRenderedForTunnelledTime(t *testing.T) {
 		t.Error("no NTP chain should appear when time management is off")
 	}
 }
+
+// The transparent-proxy port has to be bound on every interface for the kernel
+// to deliver tproxied UDP to it, which means it is also open on the uplink —
+// an open proxy for anyone on a shared campus segment. The ruleset is what
+// closes it.
+func TestProxyPortsAreClosedToEverythingButTheLAN(t *testing.T) {
+	cfg := testConfig(t)
+
+	for _, tunnelling := range []bool{true, false} {
+		ruleset := RenderRuleset(cfg, tunnelling)
+
+		for _, want := range []string{
+			"type filter hook input priority filter",
+			`iifname "eth0" return`,
+			"tcp dport 12345 counter drop",
+			"udp dport 12345 counter drop",
+			"tcp dport 1053 counter drop",
+			"udp dport 1053 counter drop",
+		} {
+			if !strings.Contains(ruleset, want) {
+				t.Errorf("tunnelling=%v ruleset is missing %q:\n%s",
+					tunnelling, want, ruleset)
+			}
+		}
+
+		// The LAN must be let through before anything is dropped, or the
+		// interception the port exists for cannot be reached at all.
+		lan := strings.Index(ruleset, `iifname "eth0" return`)
+		drop := strings.Index(ruleset, "tcp dport 12345 counter drop")
+		if lan < 0 || drop < 0 || lan > drop {
+			t.Error("the LAN return must precede the drops")
+		}
+	}
+}

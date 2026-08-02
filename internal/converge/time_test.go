@@ -2,6 +2,7 @@ package converge
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -120,5 +121,47 @@ func TestTimeIsANoopWhenUnmanaged(t *testing.T) {
 	}
 	if len(plan.Pending()) != 0 {
 		t.Errorf("planned %d changes with time management off", len(plan.Pending()))
+	}
+}
+
+// The kernel refuses to deliver tproxied UDP to a socket bound to a specific
+// address, so this inbound must be a wildcard. Bound to the router's address
+// it receives TCP perfectly and silently drops every UDP packet, which looks
+// like a working tunnel until a client tries anything but TCP.
+func TestTproxyInboundBindsAWildcardAddress(t *testing.T) {
+	cfg := load(t, tunnelSite+timeSection)
+	secrets := config.NewSecrets(map[string]string{
+		"xray.uuid":        "00000000-0000-4000-8000-000000000000",
+		"uplink.ap-5g.key": "unused",
+	})
+
+	document, err := New(cfg, secrets, nil).renderXray()
+	if err != nil {
+		t.Fatalf("renderXray: %v", err)
+	}
+
+	var parsed struct {
+		Inbounds []struct {
+			Tag    string `json:"tag"`
+			Listen string `json:"listen"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(document, &parsed); err != nil {
+		t.Fatal(err)
+	}
+
+	found := false
+	for _, inbound := range parsed.Inbounds {
+		if inbound.Tag != "tproxy-in" {
+			continue
+		}
+		found = true
+		if inbound.Listen != "0.0.0.0" {
+			t.Errorf("tproxy-in listens on %q; UDP tproxy needs a wildcard",
+				inbound.Listen)
+		}
+	}
+	if !found {
+		t.Fatal("no tproxy-in inbound was rendered")
 	}
 }
