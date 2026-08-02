@@ -87,6 +87,8 @@ export const api = {
   clients: () => request('GET', '/api/clients'),
   sessions: () => request('GET', '/api/sessions'),
   scan: () => request('GET', '/api/uplink/scan'),
+  firmware: () => request('GET', '/api/firmware'),
+  backups: () => request('GET', '/api/backups'),
 
   saveCredential: (credential) => request('POST', '/api/credentials', credential),
   toggleCredential: (id, enabled) => request('POST', '/api/credentials/toggle', { id, enabled }),

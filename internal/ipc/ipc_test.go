@@ -233,6 +233,30 @@ func TestPrivilegedMethodsAreRootOnly(t *testing.T) {
 	}
 }
 
+func TestReportingMethodsDoNotWidenPrivilegedOnes(t *testing.T) {
+	// The console can ask what firmware is installed and what backups exist.
+	// It must not gain the ability to apply firmware, converge, or take and
+	// restore a backup by the same route, so the reporting methods are
+	// separate registrations rather than a relaxation of the privileged ones.
+	for _, method := range []string{MethodFirmwareStatus, MethodBackupList} {
+		access, ok := LookupAccess(method)
+		if !ok {
+			t.Errorf("%s is not registered", method)
+			continue
+		}
+		if access != AccessRead {
+			t.Errorf("%s access = %v, want AccessRead", method, access)
+		}
+	}
+
+	// And the privileged ones stay where they were.
+	for _, method := range []string{MethodFirmware, MethodConverge, MethodBackup} {
+		if access, _ := LookupAccess(method); access != AccessPrivileged {
+			t.Errorf("%s access = %v, want AccessPrivileged", method, access)
+		}
+	}
+}
+
 func TestActorIsAlwaysQualifiedByVerifiedPeer(t *testing.T) {
 	_, client := newTestServer(t)
 

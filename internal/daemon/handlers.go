@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/codelif/pi-router/internal/auth"
+	"github.com/codelif/pi-router/internal/firmware"
 	"github.com/codelif/pi-router/internal/ipc"
 	"github.com/codelif/pi-router/internal/store"
 	"github.com/codelif/pi-router/internal/telemetry"
@@ -50,6 +51,53 @@ func (d *Daemon) registerHandlers() {
 	s.Handle(ipc.MethodSessionRevoke, d.handleSessionRevoke)
 
 	s.Handle(ipc.MethodBackup, d.handleBackup)
+
+	s.Handle(ipc.MethodFirmwareStatus, d.handleFirmwareStatus)
+	s.Handle(ipc.MethodBackupList, d.handleBackupList)
+}
+
+// handleFirmwareStatus reports what firmware is installed and whether a change
+// is waiting to be confirmed.
+//
+// Reporting only. Applying, confirming and reverting stay on admin.firmware,
+// which is privileged and refused to the console — but an operator having to
+// SSH in to discover that a confirmation window is counting down is how a
+// router ends up rolling back unattended.
+func (d *Daemon) handleFirmwareStatus(ctx context.Context, _ *ipc.Call) (any, error) {
+	if !d.cfg.Firmware.Manage {
+		return map[string]any{"managed": false}, nil
+	}
+
+	manager := firmware.New(d.cfg, "", nil)
+
+	pending, err := manager.PendingChange()
+	if err != nil {
+		return nil, err
+	}
+
+	// A failure here is usually dpkg-divert being unavailable, which says
+	// nothing about whether a change is pending. Report what was learned
+	// rather than failing the whole call.
+	files, err := manager.Status(ctx)
+	var note string
+	if err != nil {
+		note = err.Error()
+	}
+
+	return map[string]any{
+		"managed": true,
+		"files":   files,
+		"pending": pending,
+		"note":    note,
+	}, nil
+}
+
+func (d *Daemon) handleBackupList(_ context.Context, _ *ipc.Call) (any, error) {
+	backups, err := d.ListBackups()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"backups": backups}, nil
 }
 
 // --- read methods -----------------------------------------------------------

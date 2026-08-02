@@ -43,6 +43,8 @@ func (s *Server) routes(version string) (http.Handler, error) {
 	mux.Handle("GET /api/sessions", s.authenticated(s.handleSessions))
 	mux.Handle("GET /api/uplink/scan", s.authenticated(s.handleScan))
 	mux.Handle("GET /api/usage.csv", s.authenticated(s.handleUsageCSV))
+	mux.Handle("GET /api/firmware", s.authenticated(s.handleFirmwareStatus))
+	mux.Handle("GET /api/backups", s.authenticated(s.handleBackups))
 	mux.Handle("GET /api/stream", s.authenticated(s.handleStream))
 
 	mux.Handle("DELETE /api/session", s.authenticated(s.handleLogout))

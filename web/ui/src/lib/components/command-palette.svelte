@@ -20,6 +20,7 @@
     ['usage', 'Usage'],
     ['events', 'Events'],
     ['control', 'Control'],
+    ['maintenance', 'Maintenance'],
     ['account', 'Account'],
   ];
 

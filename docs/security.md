@@ -52,6 +52,18 @@ process's uid, which nothing the client sends can influence. Methods are
 classified, and `AccessPrivileged` methods — firmware, converge, restore — are
 refused to any uid but 0. A completely compromised console cannot reach them.
 
+The console can *ask about* two of those areas without being able to act on
+them. `firmware.status` reports which managed files are installed and whether a
+change is waiting to be confirmed; `backup.list` reports the names, sizes and
+times of stored backups. Both are `AccessRead` and separate registrations — the
+privileged methods are unchanged, so this widens what the console can see
+without widening what it can do.
+
+Neither reports contents. A backup cannot be downloaded through the console,
+because that would move the database, captive passwords included, through the
+process that deliberately holds no database handle. `internal/ipc` has a test
+asserting both classifications, since the registry is the boundary.
+
 ## Issues found in the previous implementation
 
 These were identified by reading the deployed code and are fixed here.

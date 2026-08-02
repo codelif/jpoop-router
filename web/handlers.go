@@ -188,6 +188,20 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request, _ sessio
 	s.proxyRead(w, r, ipc.MethodSessions, nil)
 }
 
+// handleFirmwareStatus reports installed firmware and any pending change.
+//
+// Read-only. The operations themselves — apply, confirm, revert — remain on
+// the privileged IPC method the console cannot call at all.
+func (s *Server) handleFirmwareStatus(w http.ResponseWriter, r *http.Request, _ session) {
+	s.proxyRead(w, r, ipc.MethodFirmwareStatus, nil)
+}
+
+// handleBackups lists the backups that exist. Names and sizes only: there is
+// no download, because that would move the database through this process.
+func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request, _ session) {
+	s.proxyRead(w, r, ipc.MethodBackupList, nil)
+}
+
 func (s *Server) handleScan(w http.ResponseWriter, r *http.Request, _ session) {
 	s.proxyRead(w, r, ipc.MethodScan, nil)
 }

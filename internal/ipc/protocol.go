@@ -127,6 +127,14 @@ const (
 	MethodBackup   = "admin.backup"
 	MethodConverge = "admin.converge"
 	MethodFirmware = "admin.firmware"
+
+	// Reporting counterparts to the three above. These only describe state:
+	// what firmware is installed and whether a change is waiting to be
+	// confirmed, and what backups exist. Applying, confirming, reverting,
+	// converging and restoring stay privileged and CLI-only, because those are
+	// the operations a compromised console must not be able to reach.
+	MethodFirmwareStatus = "firmware.status"
+	MethodBackupList     = "backup.list"
 )
 
 // registry is the authoritative list of callable methods and their access
@@ -167,6 +175,9 @@ var registry = map[string]Access{
 	MethodBackup:   AccessPrivileged,
 	MethodConverge: AccessPrivileged,
 	MethodFirmware: AccessPrivileged,
+
+	MethodFirmwareStatus: AccessRead,
+	MethodBackupList:     AccessRead,
 }
 
 // LookupAccess returns a method's access class.

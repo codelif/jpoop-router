@@ -20,6 +20,7 @@
   import Events from './views/Events.svelte';
   import Control from './views/Control.svelte';
   import Account from './views/Account.svelte';
+  import Maintenance from './views/Maintenance.svelte';
 
   const VIEWS = {
     overview: 'Overview',
@@ -29,6 +30,7 @@
     usage: 'Usage',
     events: 'Events',
     control: 'Control',
+    maintenance: 'Maintenance',
     account: 'Account',
   };
 
@@ -196,6 +198,8 @@
           <Events {snapshot} {act} />
         {:else if view === 'control'}
           <Control {snapshot} {act} />
+        {:else if view === 'maintenance'}
+          <Maintenance {act} />
         {:else if view === 'account'}
           <Account {snapshot} {act} onSignOut={signOut} />
         {/if}

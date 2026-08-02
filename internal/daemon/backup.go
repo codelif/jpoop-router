@@ -52,6 +52,45 @@ func (d *Daemon) Backup(ctx context.Context) (string, error) {
 	return path, nil
 }
 
+// BackupInfo describes one stored backup.
+type BackupInfo struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+	At   int64  `json:"at"`
+}
+
+// ListBackups reports what backups exist, newest first.
+//
+// Names, sizes and times only — never contents. Reading a backup out through
+// the console would move the whole database, captive passwords included,
+// through the unprivileged process that deliberately holds no database handle.
+func (d *Daemon) ListBackups() ([]BackupInfo, error) {
+	directory := filepath.Join(d.cfg.Paths.BackupDir, "database")
+	entries, err := filepath.Glob(filepath.Join(directory, "router-*.db"))
+	if err != nil {
+		return nil, err
+	}
+
+	// Names embed a sortable timestamp, so lexical order is chronological.
+	sort.Sort(sort.Reverse(sort.StringSlice(entries)))
+
+	backups := make([]BackupInfo, 0, len(entries))
+	for _, path := range entries {
+		info, err := os.Stat(path)
+		if err != nil {
+			// A backup pruned between the glob and the stat is not an error
+			// worth failing the whole listing over.
+			continue
+		}
+		backups = append(backups, BackupInfo{
+			Name: filepath.Base(path),
+			Size: info.Size(),
+			At:   info.ModTime().Unix(),
+		})
+	}
+	return backups, nil
+}
+
 // pruneBackups keeps the newest retain files and deletes the rest.
 func pruneBackups(directory string, retain int) error {
 	entries, err := filepath.Glob(filepath.Join(directory, "router-*.db"))

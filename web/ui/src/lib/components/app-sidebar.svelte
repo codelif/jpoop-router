@@ -9,6 +9,7 @@
   import ScrollTextIcon from '@lucide/svelte/icons/scroll-text';
   import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal';
   import ShieldIcon from '@lucide/svelte/icons/shield';
+  import WrenchIcon from '@lucide/svelte/icons/wrench';
   import RouterIcon from '@lucide/svelte/icons/router';
 
   let { view, onNavigate, router = {}, connection = 'live' } = $props();
@@ -21,6 +22,7 @@
     { id: 'usage', label: 'Usage', icon: ChartColumnIcon },
     { id: 'events', label: 'Events', icon: ScrollTextIcon },
     { id: 'control', label: 'Control', icon: SlidersHorizontalIcon },
+    { id: 'maintenance', label: 'Maintenance', icon: WrenchIcon },
     { id: 'account', label: 'Account', icon: ShieldIcon },
   ];
 </script>

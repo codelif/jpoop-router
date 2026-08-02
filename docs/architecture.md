@@ -198,7 +198,15 @@ JSON API and a server-sent-events stream.
 - **Strict CSP with no exceptions.** `default-src 'none'`, no inline scripts,
   no inline styles, no external origins. The UI is compiled and embedded
   precisely so that no CDN is needed — a CDN would require loosening the policy
-  that makes an XSS here unexploitable.
+  that makes an XSS here unexploitable. The component library is vendored into
+  the tree for the same reason, and the handful of its components that set a
+  style attribute are patched to go through the CSSOM instead.
+
+  The distinction that matters when writing a component: a `style="…"`
+  attribute is blocked, whether it is written in the markup or set later with
+  `setAttribute`. The `style:` directive compiles to `setProperty`, and CSSOM
+  mutation is outside the policy's reach. Dynamic styling therefore uses the
+  directive; anything static belongs in a class.
 
 ## The clock
 
