@@ -14,6 +14,10 @@ web/ui/node_modules/
 *.pem
 *.deb
 
+# The scratch router `make dev` builds: a database, certificates and a
+# generated configuration, none of which belong to anyone but this machine.
+/.dev/
+
 # Local tooling
 /bin/
 .envrc
