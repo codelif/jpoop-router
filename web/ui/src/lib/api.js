@@ -76,13 +76,14 @@ export const api = {
   login: (password, totp) => request('POST', '/api/session', { password, totp: totp ?? '' }),
   logout: () => request('DELETE', '/api/session'),
   revokeAllSessions: () => request('POST', '/api/session/revoke-all'),
+  revokeSession: (id) => request('POST', '/api/sessions/revoke', { id }),
   changePassword: (current, next, confirm) =>
     request('POST', '/api/password', { current, new: next, confirm }),
 
   snapshot: () => request('GET', '/api/snapshot'),
   events: (limit = 200) => request('GET', `/api/events?limit=${limit}`),
   usage: (limit = 400) => request('GET', `/api/usage?limit=${limit}`),
-  samples: (hours = 24) => request('GET', `/api/samples?hours=${hours}`),
+  samples: (hours = 24) => request('GET', `/api/samples?hours=${hours}&limit=3000`),
   clients: () => request('GET', '/api/clients'),
   sessions: () => request('GET', '/api/sessions'),
   scan: () => request('GET', '/api/uplink/scan'),

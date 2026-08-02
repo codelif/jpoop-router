@@ -1,7 +1,9 @@
 <script>
   import * as Card from '$lib/components/ui/card/index.js';
   import * as Table from '$lib/components/ui/table/index.js';
+  import * as Tabs from '$lib/components/ui/tabs/index.js';
   import { Button } from '$lib/components/ui/button/index.js';
+  import HistoryChart from '$lib/components/history-chart.svelte';
   import { Progress } from '$lib/components/ui/progress/index.js';
   import { Skeleton } from '$lib/components/ui/skeleton/index.js';
   import PageHeader from '$lib/components/page-header.svelte';
@@ -23,6 +25,27 @@
 
   $effect(() => {
     load();
+  });
+
+  // Samples are pruned at fourteen days (internal/health/sampling.go), so
+  // offering a longer range would only ever draw the same fortnight.
+  const RANGES = [
+    ['24', '24 hours'],
+    ['168', '7 days'],
+    ['336', '14 days'],
+  ];
+
+  let range = $state('24');
+  let samples = $state([]);
+  let loadingSamples = $state(true);
+
+  $effect(() => {
+    const hours = Number(range);
+    loadingSamples = true;
+    act(() => api.samples(hours)).then((result) => {
+      samples = result ?? [];
+      loadingSamples = false;
+    });
   });
 
   // Group by day so the table reads as a diary rather than a flat list.
@@ -55,7 +78,40 @@
   {/snippet}
 </PageHeader>
 
+<Card.Root class="mb-4">
+  <Card.Header>
+    <Card.Title>Throughput history</Card.Title>
+    <Card.Description>
+      One-minute rollups. The overview's chart covers the last fifteen minutes; this is the same
+      measurement over days.
+    </Card.Description>
+    <Card.Action>
+      <Tabs.Root bind:value={range}>
+        <Tabs.List>
+          {#each RANGES as [value, label] (value)}
+            <Tabs.Trigger {value}>{label}</Tabs.Trigger>
+          {/each}
+        </Tabs.List>
+      </Tabs.Root>
+    </Card.Action>
+  </Card.Header>
+  <Card.Content>
+    {#if loadingSamples}
+      <Skeleton class="h-60" />
+    {:else if samples.length < 2}
+      <EmptyState>
+        Not enough has been recorded yet for this range. Rollups accumulate one point per minute.
+      </EmptyState>
+    {:else}
+      <HistoryChart {samples} />
+    {/if}
+  </Card.Content>
+</Card.Root>
+
 <Card.Root>
+  <Card.Header>
+    <Card.Title>Per credential, per day</Card.Title>
+  </Card.Header>
   <Card.Content class="px-0">
     {#if loading}
       <div class="space-y-3 px-6 py-4">

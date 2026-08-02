@@ -220,6 +220,7 @@ func TestPrivilegedMethodsAreRootOnly(t *testing.T) {
 	for _, method := range []string{
 		MethodStatus, MethodSnapshot, MethodSaveCredential,
 		MethodSetEgressMode, MethodRunHealth, MethodAuthVerify,
+		MethodSessionRevoke,
 	} {
 		access, ok := LookupAccess(method)
 		if !ok {

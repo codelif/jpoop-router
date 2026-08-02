@@ -95,6 +95,33 @@ func (s *Server) handleRevokeAll(w http.ResponseWriter, r *http.Request, sess se
 	writeJSON(w, http.StatusOK, result)
 }
 
+// handleRevokeSession signs out one other browser.
+//
+// If the operator revokes the session they are using, the cookie goes with it
+// — otherwise the console would keep presenting a session the daemon has
+// already forgotten, and every later request would 401 with no explanation.
+func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request, sess session) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	var result struct {
+		OK   bool `json:"ok"`
+		Self bool `json:"self"`
+	}
+	if err := s.client.Call(r.Context(), ipc.MethodSessionRevoke,
+		map[string]string{"id": body.ID, "token": sess.Token}, &result); err != nil {
+		writeIPCError(w, err)
+		return
+	}
+	if result.Self {
+		clearSessionCookie(w)
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, sess session) {
 	var body struct {
 		Current string `json:"current"`

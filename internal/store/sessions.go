@@ -129,6 +129,16 @@ func (session Session) CheckCSRF(submitted string) bool {
 	return subtle.ConstantTimeCompare([]byte(session.CSRFToken), []byte(submitted)) == 1
 }
 
+// SessionID returns the stored ID a raw token maps to, so a caller can tell
+// whether an ID from Sessions names its own session without ever being handed
+// another session's token.
+func (s *Store) SessionID(token string) string {
+	if token == "" {
+		return ""
+	}
+	return hashToken(token)
+}
+
 // RevokeSession deletes one session by its stored ID.
 func (s *Store) RevokeSession(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)

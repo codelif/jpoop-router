@@ -122,6 +122,7 @@ const (
 	MethodSessionCheck  = "auth.session.check"
 	MethodSessionEnd    = "auth.session.end"
 	MethodSessionEndAll = "auth.session.end_all"
+	MethodSessionRevoke = "auth.session.revoke"
 
 	MethodBackup   = "admin.backup"
 	MethodConverge = "admin.converge"
@@ -161,6 +162,7 @@ var registry = map[string]Access{
 	MethodSessionCheck:  AccessMutate,
 	MethodSessionEnd:    AccessMutate,
 	MethodSessionEndAll: AccessMutate,
+	MethodSessionRevoke: AccessMutate,
 
 	MethodBackup:   AccessPrivileged,
 	MethodConverge: AccessPrivileged,

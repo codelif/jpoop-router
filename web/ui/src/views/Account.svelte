@@ -9,6 +9,7 @@
   import PageHeader from '$lib/components/page-header.svelte';
   import EmptyState from '$lib/components/empty-state.svelte';
   import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
+  import LogOutIcon from '@lucide/svelte/icons/log-out';
   import { api } from '$lib/api.js';
   import { dateTime, since } from '$lib/format.js';
 
@@ -22,6 +23,16 @@
   let sessions = $state(null);
   let loadingSessions = $state(true);
   let confirmRevokeAll = $state(false);
+  let confirmRevoke = $state(null);
+
+  async function revokeOne() {
+    const result = await act(() => api.revokeSession(confirmRevoke), 'Session signed out');
+    confirmRevoke = null;
+    // Revoking the session this page is using leaves the cookie cleared, so
+    // there is nothing to go back to but the sign-in screen.
+    if (result?.self) location.reload();
+    else await loadSessions();
+  }
 
   async function loadSessions() {
     loadingSessions = true;
@@ -155,6 +166,7 @@
                 <Table.Head>Signed in</Table.Head>
                 <Table.Head>Last seen</Table.Head>
                 <Table.Head>Expires</Table.Head>
+                <Table.Head class="w-10"><span class="sr-only">Actions</span></Table.Head>
               </Table.Row>
             </Table.Header>
             <Table.Body>
@@ -175,6 +187,17 @@
                   <Table.Cell class="tnum whitespace-nowrap">
                     {dateTime(session.expires_at)}
                   </Table.Cell>
+                  <Table.Cell class="text-right">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label="Sign this session out"
+                      title="Sign this session out"
+                      onclick={() => (confirmRevoke = session.id)}
+                    >
+                      <LogOutIcon class="size-4" />
+                    </Button>
+                  </Table.Cell>
                 </Table.Row>
               {/each}
             </Table.Body>
@@ -184,6 +207,24 @@
     </Card.Content>
   </Card.Root>
 </div>
+
+<AlertDialog.Root open={confirmRevoke !== null} onOpenChange={(v) => !v && (confirmRevoke = null)}>
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>Sign this session out?</AlertDialog.Title>
+      <AlertDialog.Description>
+        That browser will need to sign in again. If it is this one, you will be returned to the
+        sign-in screen.
+      </AlertDialog.Description>
+    </AlertDialog.Header>
+    <AlertDialog.Footer>
+      <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+      <AlertDialog.Action class={buttonVariants({ variant: 'outline' })} onclick={revokeOne}>
+        Sign out
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
+</AlertDialog.Root>
 
 <AlertDialog.Root bind:open={confirmRevokeAll}>
   <AlertDialog.Content>

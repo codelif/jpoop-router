@@ -47,6 +47,7 @@ func (d *Daemon) registerHandlers() {
 	s.Handle(ipc.MethodSessionCheck, d.handleSessionCheck)
 	s.Handle(ipc.MethodSessionEnd, d.handleSessionEnd)
 	s.Handle(ipc.MethodSessionEndAll, d.handleSessionEndAll)
+	s.Handle(ipc.MethodSessionRevoke, d.handleSessionRevoke)
 
 	s.Handle(ipc.MethodBackup, d.handleBackup)
 }
@@ -422,6 +423,36 @@ func (d *Daemon) handleSessionEnd(ctx context.Context, call *ipc.Call) (any, err
 		return nil, err
 	}
 	return nil, d.store.RevokeSessionToken(ctx, params.Token)
+}
+
+// handleSessionRevoke ends one session, named by the id the sessions listing
+// reports. That id is a hash of the token, never the token itself, so listing
+// sessions does not hand out the means to impersonate one.
+//
+// The caller passes its own token so the reply can say whether it just signed
+// itself out. Only this package knows how a token maps to an id, and it should
+// stay that way — the console would otherwise have to reimplement the hash and
+// silently break if it ever changed.
+func (d *Daemon) handleSessionRevoke(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	if params.ID == "" {
+		return nil, ipc.Errorf(ipc.CodeInvalid, "a session id is required")
+	}
+	if err := d.store.RevokeSession(ctx, params.ID); err != nil {
+		return nil, err
+	}
+	d.store.AddEvent(ctx, store.LevelWarning, "auth",
+		"Signed out one session", 0, call.Actor())
+	return map[string]bool{
+		"ok":   true,
+		"self": params.Token != "" && d.store.SessionID(params.Token) == params.ID,
+	}, nil
 }
 
 func (d *Daemon) handleSessionEndAll(ctx context.Context, call *ipc.Call) (any, error) {

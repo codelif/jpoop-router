@@ -47,6 +47,7 @@ func (s *Server) routes(version string) (http.Handler, error) {
 
 	mux.Handle("DELETE /api/session", s.authenticated(s.handleLogout))
 	mux.Handle("POST /api/session/revoke-all", s.authenticated(s.handleRevokeAll))
+	mux.Handle("POST /api/sessions/revoke", s.authenticated(s.handleRevokeSession))
 	mux.Handle("POST /api/password", s.authenticated(s.handleChangePassword))
 
 	mux.Handle("POST /api/credentials", s.authenticated(s.handleSaveCredential))
