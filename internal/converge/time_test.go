@@ -124,11 +124,11 @@ func TestTimeIsANoopWhenUnmanaged(t *testing.T) {
 	}
 }
 
-// The kernel refuses to deliver tproxied UDP to a socket bound to a specific
-// address, so this inbound must be a wildcard. Bound to the router's address
-// it receives TCP perfectly and silently drops every UDP packet, which looks
-// like a working tunnel until a client tries anything but TCP.
-func TestTproxyInboundBindsAWildcardAddress(t *testing.T) {
+// The transparent inbound carries TCP only, and binds the router's own
+// address. UDP is refused in the ruleset rather than tproxied, because the
+// kernel never delivers tproxied UDP here — so there is nothing to gain from
+// listening more widely than the LAN.
+func TestTproxyInboundIsTCPOnlyOnTheRouterAddress(t *testing.T) {
 	cfg := load(t, tunnelSite+timeSection)
 	secrets := config.NewSecrets(map[string]string{
 		"xray.uuid":        "00000000-0000-4000-8000-000000000000",
@@ -142,8 +142,11 @@ func TestTproxyInboundBindsAWildcardAddress(t *testing.T) {
 
 	var parsed struct {
 		Inbounds []struct {
-			Tag    string `json:"tag"`
-			Listen string `json:"listen"`
+			Tag      string `json:"tag"`
+			Listen   string `json:"listen"`
+			Settings struct {
+				Network string `json:"network"`
+			} `json:"settings"`
 		} `json:"inbounds"`
 	}
 	if err := json.Unmarshal(document, &parsed); err != nil {
@@ -156,9 +159,13 @@ func TestTproxyInboundBindsAWildcardAddress(t *testing.T) {
 			continue
 		}
 		found = true
-		if inbound.Listen != "0.0.0.0" {
-			t.Errorf("tproxy-in listens on %q; UDP tproxy needs a wildcard",
+		if inbound.Listen != "192.168.50.1" {
+			t.Errorf("tproxy-in listens on %q, want the router address",
 				inbound.Listen)
+		}
+		if inbound.Settings.Network != "tcp" {
+			t.Errorf("tproxy-in network = %q, want tcp: UDP never arrives",
+				inbound.Settings.Network)
 		}
 	}
 	if !found {

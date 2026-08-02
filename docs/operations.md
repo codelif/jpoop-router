@@ -174,6 +174,19 @@ sudo deploy/vps/status.sh
 This is the failure [remote-access.md](remote-access.md) covers at length; the
 permanent fix is the ssh keepalive policy the relay installer writes.
 
+### A UDP application does not work through the tunnel
+
+Expected, and refused deliberately rather than silently dropped — see
+[security.md](security.md). DNS works; everything else UDP is answered with an
+ICMP port-unreachable while tunnelling, so applications fail fast instead of
+hanging.
+
+If a client needs UDP more than it needs the tunnel:
+
+```bash
+sudo routerctl egress direct
+```
+
 ### The clock is wrong
 
 A Raspberry Pi has no battery-backed clock, so every boot starts from whatever

@@ -163,9 +163,27 @@ func RenderRuleset(cfg *config.Config, tunnelling bool) string {
 		fmt.Fprintf(&b,
 			"    meta l4proto tcp counter tproxy ip to %s:%d meta mark set 0x%x accept\n",
 			routerIP, xray.TProxyPort, xray.FWMark)
-		fmt.Fprintf(&b,
-			"    meta l4proto udp counter tproxy ip to %s:%d meta mark set 0x%x accept\n",
-			routerIP, xray.TProxyPort, xray.FWMark)
+
+		// Client UDP is rejected, not tproxied, and not let out either.
+		//
+		// UDP tproxy does not deliver on this kernel. The rule matches, the
+		// mark is set, the packet routes locally and reaches the input hook —
+		// and then no socket ever receives it. That is not the proxy's doing:
+		// a minimal listener with IP_TRANSPARENT bound to a wildcard address,
+		// with reverse-path filtering disabled, gets nothing either, while
+		// TCP through the identical statement works.
+		//
+		// Attempting it anyway is the worst option: the packets vanish, and
+		// an application waits out its own timeout with no indication why.
+		// Letting them past would be worse still — client UDP would leave in
+		// the clear across a WEP segment, which is the exact thing the tunnel
+		// exists to prevent.
+		//
+		// So it is refused explicitly, as QUIC already is, and for the same
+		// reason: a fast, visible failure beats a silent black hole. DNS is
+		// unaffected — it returned above, and is carried by the redirect to
+		// the tunnel's own resolver.
+		b.WriteString("    meta l4proto udp counter reject with icmp type port-unreachable\n")
 		b.WriteString("  }\n")
 	}
 

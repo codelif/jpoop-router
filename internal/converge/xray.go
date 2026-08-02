@@ -155,22 +155,15 @@ func (c *Converger) renderXray() ([]byte, error) {
 			},
 			{
 				Tag: "tproxy-in",
-				// A wildcard address, and it has to be. For UDP the kernel
-				// refuses a tproxy target socket that is bound to a specific
-				// address and is not connected — nf_tproxy_get_sock_udp4
-				// rejects any listener whose inet_rcv_saddr is set — so a
-				// socket bound to the router's own address receives TCP
-				// perfectly and never sees a single UDP packet. The rules
-				// match, the counters climb, and the traffic disappears.
-				//
-				// This opens the port on every interface including the
-				// uplink, so the ruleset drops direct access to it from
-				// anything but the downstream side. See internal/egress.
-				Listen:   "0.0.0.0",
+				// The router's own address, not a wildcard. This inbound
+				// carries TCP only — see the note on UDP in internal/egress —
+				// and TCP tproxy delivers to an address-bound socket, so
+				// there is nothing to gain from listening on the uplink too.
+				Listen:   router,
 				Port:     x.TProxyPort,
 				Protocol: "dokodemo-door",
 				Settings: xrayDokodemoSettings{
-					Network:        "tcp,udp",
+					Network:        "tcp",
 					FollowRedirect: true,
 				},
 				StreamSettings: &xrayStreamOpts{

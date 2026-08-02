@@ -161,6 +161,33 @@ is thin protection for a device that routes other people's traffic.
 totp = true
 ```
 
+### Client UDP is refused, not tunnelled
+
+Only DNS survives, and only because it takes a different path — a redirect to
+the tunnel's own resolver rather than transparent interception.
+
+UDP transparent proxying does not deliver on this kernel. The rule matches and
+counts, the mark is set, the packet routes locally and reaches the input hook,
+and no socket ever receives it. This is not the proxy's doing: a minimal
+listener with `IP_TRANSPARENT` bound to a wildcard address, with reverse-path
+filtering disabled, gets nothing either — while TCP through the identical
+nftables statement works.
+
+Given that, three options were available and two are worse:
+
+- **Attempt it anyway.** The packets vanish and applications wait out their own
+  timeouts with no indication why. This is what the previous implementation
+  did, and it is why UDP appeared to work while never working.
+- **Let it past.** Client UDP would leave in the clear across a WEP segment,
+  which is precisely what the tunnel exists to prevent.
+- **Refuse it**, as QUIC already is, so the failure is immediate and visible.
+
+The cost is real: VoIP, games, and WireGuard from LAN clients do not work while
+tunnelling. `routerctl egress direct` restores them, at the price of the
+tunnel. Fixing this properly means either finding why the kernel drops the
+delivery or moving UDP to a conntrack-based redirect, and neither should be
+guessed at on a live gateway.
+
 ### QUIC is rejected, not tunnelled
 
 The transparent proxy cannot carry QUIC, so UDP/443 is rejected with an ICMP

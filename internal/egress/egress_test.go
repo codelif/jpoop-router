@@ -350,3 +350,33 @@ func TestProxyPortsAreClosedToEverythingButTheLAN(t *testing.T) {
 		}
 	}
 }
+
+// UDP tproxy does not deliver on this kernel: the rule matches, the packet
+// routes locally and reaches the input hook, and no socket ever receives it —
+// including a minimal IP_TRANSPARENT listener, so it is not the proxy's doing.
+// Attempting it anyway black-holes client UDP, and letting it past would send
+// it out in the clear across the segment the tunnel exists to protect. It is
+// refused instead, as QUIC already is.
+func TestClientUDPIsRefusedRatherThanBlackHoled(t *testing.T) {
+	ruleset := RenderRuleset(testConfig(t), true)
+
+	if strings.Contains(ruleset, "meta l4proto udp counter tproxy") {
+		t.Error("UDP must not be tproxied: the kernel never delivers it")
+	}
+	if !strings.Contains(ruleset,
+		"meta l4proto udp counter reject with icmp type port-unreachable") {
+		t.Errorf("client UDP should be refused explicitly:\n%s", ruleset)
+	}
+
+	// TCP is unaffected and must still be intercepted.
+	if !strings.Contains(ruleset, "meta l4proto tcp counter tproxy ip to") {
+		t.Error("TCP interception must remain")
+	}
+
+	// DNS returns before any of this, and reaches the tunnel's own resolver.
+	dnsReturn := strings.Index(ruleset, "th dport 53 counter return")
+	udpReject := strings.Index(ruleset, "meta l4proto udp counter reject")
+	if dnsReturn < 0 || udpReject < 0 || dnsReturn > udpReject {
+		t.Error("DNS must return before UDP is refused, or name resolution breaks")
+	}
+}
