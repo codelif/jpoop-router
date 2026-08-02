@@ -124,6 +124,9 @@ const (
 	MethodSessionEnd    = "auth.session.end"
 	MethodSessionEndAll = "auth.session.end_all"
 	MethodSessionRevoke = "auth.session.revoke"
+	MethodTOTPBegin     = "auth.totp.begin"
+	MethodTOTPConfirm   = "auth.totp.confirm"
+	MethodTOTPDisable   = "auth.totp.disable"
 
 	MethodBackup   = "admin.backup"
 	MethodConverge = "admin.converge"
@@ -173,6 +176,9 @@ var registry = map[string]Access{
 	MethodSessionEnd:    AccessMutate,
 	MethodSessionEndAll: AccessMutate,
 	MethodSessionRevoke: AccessMutate,
+	MethodTOTPBegin:     AccessMutate,
+	MethodTOTPConfirm:   AccessMutate,
+	MethodTOTPDisable:   AccessMutate,
 
 	MethodBackup:   AccessPrivileged,
 	MethodConverge: AccessPrivileged,

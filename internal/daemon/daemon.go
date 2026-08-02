@@ -48,6 +48,12 @@ type Daemon struct {
 
 	server *ipc.Server
 
+	// totpPending holds an enrolment awaiting proof. In memory only: an
+	// unproved secret must not survive a restart, or a half-finished
+	// enrolment could be confirmed much later by someone else.
+	totpPending *pendingTOTP
+	totpMu      sync.Mutex
+
 	closeOnce sync.Once
 }
 

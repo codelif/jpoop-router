@@ -153,6 +153,44 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, se
 	writeJSON(w, http.StatusOK, result)
 }
 
+// --- second factor ----------------------------------------------------------
+
+// handleTOTPBegin starts enrolment and returns the secret and its otpauth URI.
+//
+// The URI is rendered into a QR code in the browser. It is never logged and
+// never stored by this process, which holds nothing about authentication
+// beyond passing it along.
+func (s *Server) handleTOTPBegin(w http.ResponseWriter, r *http.Request, _ session) {
+	var body struct {
+		Password string `json:"password"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.proxyWrite(w, r, ipc.MethodTOTPBegin, body)
+}
+
+func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request, _ session) {
+	var body struct {
+		Code string `json:"code"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.proxyWrite(w, r, ipc.MethodTOTPConfirm, body)
+}
+
+func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request, _ session) {
+	var body struct {
+		Password string `json:"password"`
+		Code     string `json:"code"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.proxyWrite(w, r, ipc.MethodTOTPDisable, body)
+}
+
 // --- read endpoints ---------------------------------------------------------
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request, _ session) {

@@ -51,6 +51,9 @@ func (s *Server) routes(version string) (http.Handler, error) {
 	mux.Handle("POST /api/session/revoke-all", s.authenticated(s.handleRevokeAll))
 	mux.Handle("POST /api/sessions/revoke", s.authenticated(s.handleRevokeSession))
 	mux.Handle("POST /api/password", s.authenticated(s.handleChangePassword))
+	mux.Handle("POST /api/totp/begin", s.authenticated(s.handleTOTPBegin))
+	mux.Handle("POST /api/totp/confirm", s.authenticated(s.handleTOTPConfirm))
+	mux.Handle("POST /api/totp/disable", s.authenticated(s.handleTOTPDisable))
 
 	mux.Handle("POST /api/credentials", s.authenticated(s.handleSaveCredential))
 	mux.Handle("POST /api/credentials/toggle", s.authenticated(s.handleToggleCredential))
@@ -152,6 +155,19 @@ func (s *Server) authenticated(next func(http.ResponseWriter, *http.Request, ses
 			clearSessionCookie(w)
 			writeError(w, http.StatusUnauthorized, "unauthenticated", "your session has expired")
 			return
+		}
+
+		// Hand the token back on safe requests so a reloaded page can recover
+		// it. The console keeps it in memory only, so without this a refresh
+		// leaves a valid session that cannot perform a single mutation until
+		// the operator signs out and back in.
+		//
+		// Safe to expose here: the token is bound to a session the caller
+		// already holds, and same-origin policy stops another origin reading a
+		// response header. It is what proves a request came from our own page,
+		// not a second secret.
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			w.Header().Set("X-CSRF-Token", result.CSRF)
 		}
 
 		// State-changing requests need both a matching CSRF token and a

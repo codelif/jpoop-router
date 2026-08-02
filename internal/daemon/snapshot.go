@@ -6,6 +6,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/codelif/pi-router/internal/auth"
 	"github.com/codelif/pi-router/internal/config"
 	"github.com/codelif/pi-router/internal/health"
 	"github.com/codelif/pi-router/internal/store"
@@ -55,6 +56,10 @@ type RouterInfo struct {
 	// to switch to one it can see in a scan. Names and SSIDs only — the
 	// secrets these profiles reference stay with the daemon.
 	UplinkProfiles []UplinkProfileInfo `json:"uplink_profiles,omitempty"`
+	// TOTPEnrolled says whether a second factor is configured, so the console
+	// can offer to enrol or remove one. The secret itself never leaves the
+	// daemon.
+	TOTPEnrolled bool `json:"totp_enrolled"`
 }
 
 // UplinkProfileInfo is one configured uplink, as the console needs it.
@@ -90,6 +95,7 @@ func (d *Daemon) snapshot(ctx context.Context) (*Snapshot, error) {
 			RemoteMode:     string(d.cfg.Remote.Mode),
 			RemoteHost:     d.cfg.Remote.Hostname,
 			UplinkProfiles: uplinkProfiles(d.cfg),
+			TOTPEnrolled:   d.totpEnrolled(),
 		},
 	}
 
@@ -180,4 +186,14 @@ func uplinkProfiles(cfg *config.Config) []UplinkProfileInfo {
 		profiles = append(profiles, UplinkProfileInfo{Name: profile.Name, SSID: profile.SSID})
 	}
 	return profiles
+}
+
+// totpEnrolled reports whether a second factor is configured.
+//
+// Read per snapshot rather than cached: enrolment happens out of band from the
+// snapshot loop, and a stale answer would leave the console offering to enrol
+// a factor that already exists. The file is small and always in page cache.
+func (d *Daemon) totpEnrolled() bool {
+	config, err := auth.Load(d.authPath())
+	return err == nil && config.TOTPSecret != ""
 }

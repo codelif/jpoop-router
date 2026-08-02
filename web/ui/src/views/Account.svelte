@@ -10,6 +10,7 @@
   import EmptyState from '$lib/components/empty-state.svelte';
   import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
   import LogOutIcon from '@lucide/svelte/icons/log-out';
+  import QrCode from '$lib/components/qr-code.svelte';
   import { api } from '$lib/api.js';
   import { dateTime, since } from '$lib/format.js';
 
@@ -60,6 +61,49 @@
   }
 
   const remote = $derived(snapshot.router?.remote_mode ?? 'none');
+  const totpEnrolled = $derived(Boolean(snapshot.router?.totp_enrolled));
+
+  // Enrolment is two steps on purpose: the secret is not written to disk until
+  // a code proves the authenticator actually holds it. Saving on the first
+  // step would lock the account behind a factor that might have been scanned
+  // by nothing, recoverable only by editing auth.json on the router.
+  let totpPassword = $state('');
+  let totpCode = $state('');
+  let enrolling = $state(null);
+  let busy2fa = $state(false);
+
+  async function beginEnrolment(event) {
+    event.preventDefault();
+    busy2fa = true;
+    enrolling = await act(() => api.totpBegin(totpPassword));
+    busy2fa = false;
+    totpPassword = '';
+  }
+
+  async function confirmEnrolment(event) {
+    event.preventDefault();
+    busy2fa = true;
+    const done = await act(() => api.totpConfirm(totpCode), 'Two-factor authentication enabled');
+    busy2fa = false;
+    if (done) {
+      enrolling = null;
+      totpCode = '';
+    }
+  }
+
+  async function disableTotp(event) {
+    event.preventDefault();
+    busy2fa = true;
+    const done = await act(
+      () => api.totpDisable(totpPassword, totpCode),
+      'Two-factor authentication removed',
+    );
+    busy2fa = false;
+    if (done) {
+      totpPassword = '';
+      totpCode = '';
+    }
+  }
 </script>
 
 <PageHeader title="Account" description="This console's own credentials and sessions." />
@@ -133,6 +177,106 @@
           Sign out everywhere
         </Button>
       </div>
+    </Card.Content>
+  </Card.Root>
+
+  <Card.Root class="lg:col-span-2">
+    <Card.Header>
+      <Card.Title>Two-factor authentication</Card.Title>
+      <Card.Description>
+        A code from an authenticator app, asked for after the password. The password alone stops
+        being enough to sign in.
+      </Card.Description>
+    </Card.Header>
+    <Card.Content>
+      {#if totpEnrolled}
+        <p class="mb-4 text-sm">A second factor is enrolled.</p>
+        <form onsubmit={disableTotp} class="grid max-w-md gap-4 sm:grid-cols-2">
+          <div class="space-y-2">
+            <Label for="totp-off-password">Password</Label>
+            <Input
+              id="totp-off-password"
+              type="password"
+              bind:value={totpPassword}
+              required
+              autocomplete="current-password"
+            />
+          </div>
+          <div class="space-y-2">
+            <Label for="totp-off-code">Current code</Label>
+            <Input
+              id="totp-off-code"
+              bind:value={totpCode}
+              required
+              inputmode="numeric"
+              pattern="[0-9]*"
+              maxlength={6}
+              class="tnum"
+              autocomplete="one-time-code"
+            />
+          </div>
+          <div class="sm:col-span-2">
+            <Button type="submit" variant="outline" disabled={busy2fa}>
+              Remove the second factor
+            </Button>
+            <p class="text-muted-foreground mt-2 text-xs">
+              Both are required, so a stolen session cannot strip the factor protecting the
+              account from it.
+            </p>
+          </div>
+        </form>
+      {:else if enrolling}
+        <div class="flex flex-col gap-6 sm:flex-row">
+          <div class="flex-none">
+            <QrCode value={enrolling.uri} label="Scan this with your authenticator app" />
+          </div>
+          <div class="min-w-0 flex-1 space-y-4">
+            <div>
+              <p class="text-sm">Scan this with your authenticator app, then enter a code it shows.</p>
+              <p class="text-muted-foreground mt-2 text-xs">Or enter the key by hand:</p>
+              <code class="bg-muted mt-1 block rounded px-2 py-1 font-mono text-xs break-all">
+                {enrolling.secret}
+              </code>
+            </div>
+            <form onsubmit={confirmEnrolment} class="space-y-2">
+              <Label for="totp-code">Code from the app</Label>
+              <Input
+                id="totp-code"
+                bind:value={totpCode}
+                required
+                inputmode="numeric"
+                pattern="[0-9]*"
+                maxlength={6}
+                class="tnum max-w-40"
+                autocomplete="one-time-code"
+              />
+              <div class="flex gap-2 pt-1">
+                <Button type="submit" disabled={busy2fa}>Confirm</Button>
+                <Button type="button" variant="outline" onclick={() => (enrolling = null)}>
+                  Cancel
+                </Button>
+              </div>
+              <p class="text-muted-foreground text-xs">
+                Nothing is stored until a code proves the app holds the key.
+              </p>
+            </form>
+          </div>
+        </div>
+      {:else}
+        <form onsubmit={beginEnrolment} class="max-w-md space-y-4">
+          <div class="space-y-2">
+            <Label for="totp-password">Confirm your password to begin</Label>
+            <Input
+              id="totp-password"
+              type="password"
+              bind:value={totpPassword}
+              required
+              autocomplete="current-password"
+            />
+          </div>
+          <Button type="submit" disabled={busy2fa}>Set up two-factor</Button>
+        </form>
+      {/if}
     </Card.Content>
   </Card.Root>
 

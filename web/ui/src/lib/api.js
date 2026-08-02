@@ -50,6 +50,12 @@ async function request(method, path, body) {
     throw new ApiError(0, 'offline', 'Cannot reach the router.');
   }
 
+  // The daemon returns the session's CSRF token on every safe request, so a
+  // reloaded page recovers it from its first snapshot rather than holding a
+  // session it cannot mutate anything with.
+  const issued = response.headers.get('X-CSRF-Token');
+  if (issued) csrfToken = issued;
+
   if (response.status === 204) return null;
 
   const text = await response.text();
@@ -79,6 +85,9 @@ export const api = {
   revokeSession: (id) => request('POST', '/api/sessions/revoke', { id }),
   changePassword: (current, next, confirm) =>
     request('POST', '/api/password', { current, new: next, confirm }),
+  totpBegin: (password) => request('POST', '/api/totp/begin', { password }),
+  totpConfirm: (code) => request('POST', '/api/totp/confirm', { code }),
+  totpDisable: (password, code) => request('POST', '/api/totp/disable', { password, code }),
 
   snapshot: () => request('GET', '/api/snapshot'),
   events: (limit = 200) => request('GET', `/api/events?limit=${limit}`),

@@ -53,6 +53,9 @@ func (d *Daemon) registerHandlers() {
 	s.Handle(ipc.MethodSessionEnd, d.handleSessionEnd)
 	s.Handle(ipc.MethodSessionEndAll, d.handleSessionEndAll)
 	s.Handle(ipc.MethodSessionRevoke, d.handleSessionRevoke)
+	s.Handle(ipc.MethodTOTPBegin, d.handleTOTPBegin)
+	s.Handle(ipc.MethodTOTPConfirm, d.handleTOTPConfirm)
+	s.Handle(ipc.MethodTOTPDisable, d.handleTOTPDisable)
 
 	s.Handle(ipc.MethodBackup, d.handleBackup)
 
@@ -639,6 +642,141 @@ func (d *Daemon) handleSetPassword(ctx context.Context, call *ipc.Call) (any, er
 		"Changed the administrator password", 0, call.Actor())
 
 	return map[string]int64{"sessions_revoked": revoked}, nil
+}
+
+// --- second factor ----------------------------------------------------------
+
+// pendingTOTP is an enrolment that has been started but not yet proved.
+//
+// The secret is deliberately not written to disk until the operator has
+// produced a code from it. Saving on begin would lock the account behind a
+// factor that might have been mistyped into the authenticator, or scanned by
+// nothing at all — and recovering from that means editing auth.json by hand on
+// the router.
+type pendingTOTP struct {
+	secret  string
+	expires time.Time
+}
+
+const totpEnrolmentWindow = 10 * time.Minute
+
+// handleTOTPBegin starts enrolment and returns the secret to display.
+//
+// The current password is required. A session is not enough: adding a factor
+// with only a stolen cookie would let an attacker lock the real operator out
+// of their own console.
+func (d *Daemon) handleTOTPBegin(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Password string `json:"password"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+
+	config, err := auth.Load(d.authPath())
+	if err != nil {
+		return nil, err
+	}
+	if !config.Verify(params.Password) {
+		d.store.AddEvent(ctx, store.LevelWarning, "auth",
+			"Two-factor enrolment rejected: the password was wrong", 0, call.Actor())
+		return nil, ipc.Errorf(ipc.CodeDenied, "the password is incorrect")
+	}
+	if config.TOTPSecret != "" {
+		return nil, ipc.Errorf(ipc.CodeInvalid,
+			"a second factor is already enrolled; remove it first")
+	}
+
+	secret, err := auth.GenerateTOTPSecret()
+	if err != nil {
+		return nil, err
+	}
+
+	d.totpMu.Lock()
+	d.totpPending = &pendingTOTP{secret: secret, expires: time.Now().Add(totpEnrolmentWindow)}
+	d.totpMu.Unlock()
+
+	return map[string]string{
+		"secret": secret,
+		"uri":    auth.TOTPURI(secret, d.cfg.Router.Hostname, "pi-router"),
+	}, nil
+}
+
+// handleTOTPConfirm proves the operator can generate codes, then stores the
+// secret.
+func (d *Daemon) handleTOTPConfirm(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Code string `json:"code"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+
+	d.totpMu.Lock()
+	pending := d.totpPending
+	d.totpMu.Unlock()
+
+	if pending == nil || time.Now().After(pending.expires) {
+		return nil, ipc.Errorf(ipc.CodeInvalid,
+			"enrolment has not been started, or it expired; start again")
+	}
+	if !auth.VerifyTOTP(pending.secret, params.Code, time.Now()) {
+		return nil, ipc.Errorf(ipc.CodeDenied, "that code is not valid")
+	}
+
+	config, err := auth.Load(d.authPath())
+	if err != nil {
+		return nil, err
+	}
+	config.TOTPSecret = pending.secret
+	if err := config.Save(d.authPath(), 0); err != nil {
+		return nil, err
+	}
+
+	d.totpMu.Lock()
+	d.totpPending = nil
+	d.totpMu.Unlock()
+
+	d.store.AddEvent(ctx, store.LevelWarning, "auth",
+		"Enrolled a second factor", 0, call.Actor())
+	return map[string]bool{"ok": true}, nil
+}
+
+// handleTOTPDisable removes the second factor.
+//
+// Both the password and a current code are required: a stolen session must not
+// be able to strip the factor that is protecting the account from it.
+func (d *Daemon) handleTOTPDisable(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Password string `json:"password"`
+		Code     string `json:"code"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+
+	config, err := auth.Load(d.authPath())
+	if err != nil {
+		return nil, err
+	}
+	if config.TOTPSecret == "" {
+		return nil, ipc.Errorf(ipc.CodeInvalid, "no second factor is enrolled")
+	}
+	if !config.Verify(params.Password) ||
+		!auth.VerifyTOTP(config.TOTPSecret, params.Code, time.Now()) {
+		d.store.AddEvent(ctx, store.LevelWarning, "auth",
+			"Two-factor removal rejected", 0, call.Actor())
+		return nil, ipc.Errorf(ipc.CodeDenied, "the password or code is incorrect")
+	}
+
+	config.TOTPSecret = ""
+	if err := config.Save(d.authPath(), 0); err != nil {
+		return nil, err
+	}
+
+	d.store.AddEvent(ctx, store.LevelWarning, "auth",
+		"Removed the second factor", 0, call.Actor())
+	return map[string]bool{"ok": true}, nil
 }
 
 // --- privileged methods -----------------------------------------------------
