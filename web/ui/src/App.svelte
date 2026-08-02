@@ -131,7 +131,12 @@
 
 <svelte:window onpopstate={() => (view = readHash())} />
 
-<ModeWatcher />
+<!-- disableTransitions injects a <style> element to suppress transitions
+     across a theme switch, which `style-src 'self'` blocks — so it never
+     worked here, and only produced a CSP violation on every toggle. Our own
+     sheet animates almost nothing, and prefers-reduced-motion already covers
+     what it does. -->
+<ModeWatcher disableTransitions={false} />
 <Toaster richColors closeButton position="bottom-right" />
 
 {#if !ready}
@@ -156,7 +161,10 @@
       {connection}
     />
 
-    <Sidebar.Inset>
+    <!-- min-w-0: as a flex item this is otherwise sized by its widest child, so
+         a wide table pushes the whole page instead of scrolling in its own
+         container. -->
+    <Sidebar.Inset class="min-w-0">
       <header
         class="bg-background/95 supports-[backdrop-filter]:bg-background/60 sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 border-b px-4 backdrop-blur"
       >
@@ -173,7 +181,8 @@
         </div>
       </header>
 
-      <main class="flex-1 p-4 pb-16 md:p-6">
+      <!-- A div, not a main: Sidebar.Inset already renders the page's main. -->
+      <div class="min-w-0 flex-1 p-4 pb-16 md:p-6">
         {#if !snapshot}
           <div class="space-y-4" role="status" aria-label="Waiting for the router">
             <Skeleton class="h-8 w-48" />
@@ -203,7 +212,7 @@
         {:else if view === 'account'}
           <Account {snapshot} {act} onSignOut={signOut} />
         {/if}
-      </main>
+      </div>
     </Sidebar.Inset>
   </Sidebar.Provider>
 {/if}
