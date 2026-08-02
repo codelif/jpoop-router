@@ -87,18 +87,12 @@ func NewClientMeter(table string, runner Runner) *ClientMeter {
 // nftJSON is the subset of `nft -j list` output we care about.
 type nftJSON struct {
 	Nftables []struct {
-		Element *struct {
+		Set *struct {
 			Family string `json:"family"`
 			Table  string `json:"table"`
 			Name   string `json:"name"`
 			Elem   []any  `json:"elem"`
-		} `json:"element,omitempty"`
-		Map *struct {
-			Family string `json:"family"`
-			Table  string `json:"table"`
-			Name   string `json:"name"`
-			Elem   []any  `json:"elem"`
-		} `json:"map,omitempty"`
+		} `json:"set,omitempty"`
 	} `json:"nftables"`
 }
 
@@ -162,7 +156,7 @@ func (m *ClientMeter) Reset() {
 	m.lastAt = time.Time{}
 }
 
-// read fetches both counter maps.
+// read fetches both counter sets.
 func (m *ClientMeter) read(ctx context.Context) (map[netip.Addr]ClientCounters, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -171,14 +165,14 @@ func (m *ClientMeter) read(ctx context.Context) (map[netip.Addr]ClientCounters, 
 	if err != nil {
 		return nil, fmt.Errorf("telemetry: reading client counters: %w", err)
 	}
-	return parseCounterMaps(output)
+	return parseCounterSets(output)
 }
 
-// parseCounterMaps extracts per-address counters from `nft -j` output.
+// parseCounterSets extracts per-address counters from `nft -j` output.
 //
-// The JSON shape nests each element as [key, {"counter": {...}}] inside a map
-// object, and the two maps are distinguished by name.
-func parseCounterMaps(data []byte) (map[netip.Addr]ClientCounters, error) {
+// Each element arrives as {"elem": {"val": "10.0.0.1", "counter": {...}}}
+// inside a set object, and the two sets are distinguished by name.
+func parseCounterSets(data []byte) (map[netip.Addr]ClientCounters, error) {
 	var parsed nftJSON
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return nil, fmt.Errorf("telemetry: parsing nft output: %w", err)
@@ -186,12 +180,12 @@ func parseCounterMaps(data []byte) (map[netip.Addr]ClientCounters, error) {
 
 	counters := map[netip.Addr]ClientCounters{}
 	for _, item := range parsed.Nftables {
-		block := item.Map
+		block := item.Set
 		if block == nil {
 			continue
 		}
-		download := block.Name == MapClientDownload
-		upload := block.Name == MapClientUpload
+		download := block.Name == SetClientDownload
+		upload := block.Name == SetClientUpload
 		if !download && !upload {
 			continue
 		}
@@ -215,13 +209,19 @@ func parseCounterMaps(data []byte) (map[netip.Addr]ClientCounters, error) {
 	return counters, nil
 }
 
-// parseCounterElement decodes one ["10.0.0.1", {"counter": {...}}] pair.
+// parseCounterElement decodes one {"elem": {"val": "10.0.0.1", "counter": …}}.
 func parseCounterElement(raw any) (addr netip.Addr, bytes, packets int64, ok bool) {
-	pair, isSlice := raw.([]any)
-	if !isSlice || len(pair) != 2 {
+	outer, isObject := raw.(map[string]any)
+	if !isObject {
 		return addr, 0, 0, false
 	}
-	key, isString := pair[0].(string)
+	// Elements of a set carrying a stateful expression are wrapped once more
+	// than plain ones: the value and its counter travel together under "elem".
+	element, isObject := outer["elem"].(map[string]any)
+	if !isObject {
+		return addr, 0, 0, false
+	}
+	key, isString := element["val"].(string)
 	if !isString {
 		return addr, 0, 0, false
 	}
@@ -230,12 +230,8 @@ func parseCounterElement(raw any) (addr netip.Addr, bytes, packets int64, ok boo
 		return addr, 0, 0, false
 	}
 
-	wrapper, isMap := pair[1].(map[string]any)
-	if !isMap {
-		return addr, 0, 0, false
-	}
-	counter, isMap := wrapper["counter"].(map[string]any)
-	if !isMap {
+	counter, isObject := element["counter"].(map[string]any)
+	if !isObject {
 		return addr, 0, 0, false
 	}
 	if value, isNumber := counter["bytes"].(float64); isNumber {
@@ -250,10 +246,10 @@ func parseCounterElement(raw any) (addr netip.Addr, bytes, packets int64, ok boo
 // Names of the nftables objects the meter reads. The converge step creates
 // them; see internal/converge.
 const (
-	// MapClientDownload is keyed on destination address: traffic to a device.
-	MapClientDownload = "client_download"
-	// MapClientUpload is keyed on source address: traffic from a device.
-	MapClientUpload = "client_upload"
+	// SetClientDownload is keyed on destination address: traffic to a device.
+	SetClientDownload = "client_download"
+	// SetClientUpload is keyed on source address: traffic from a device.
+	SetClientUpload = "client_upload"
 )
 
 func shorten(value string, limit int) string {

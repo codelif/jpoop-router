@@ -54,8 +54,19 @@ fi
 
 # --- install ---------------------------------------------------------------
 
+# --force-confold, always. /etc/pi-router/router.toml is a conffile, so dpkg
+# stops to ask what to do whenever the router's copy differs from the
+# package's — which is every deployment, because the package ships the example
+# and the router holds a real site. A deploy runs with no terminal, so an
+# unanswered prompt is an aborted install; and the only acceptable answer is
+# "keep the router's own configuration" anyway. --force-confdef lets dpkg take
+# its default for any other conffile, none of which this package owns.
 say "Installing"
-ssh "${SSH_OPTS[@]}" "$HOST" "sudo apt-get install -y --allow-downgrades $remote_package" \
+ssh "${SSH_OPTS[@]}" "$HOST" "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+	--allow-downgrades \
+	-o Dpkg::Options::=--force-confold \
+	-o Dpkg::Options::=--force-confdef \
+	$remote_package" \
 	|| die "installation failed; the previous version is still in place"
 
 # --- verify ----------------------------------------------------------------

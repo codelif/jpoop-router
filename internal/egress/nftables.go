@@ -33,14 +33,23 @@ func RenderRuleset(cfg *config.Config, tunnelling bool) string {
 
 	// Per-device counters. These are the router's accounting, independent of
 	// whether traffic is tunnelled, so they exist in both modes.
-	fmt.Fprintf(&b, "  map %s {\n", telemetry.MapClientDownload)
-	b.WriteString("    type ipv4_addr : counter\n")
-	b.WriteString("    flags dynamic\n")
-	b.WriteString("  }\n")
-	fmt.Fprintf(&b, "  map %s {\n", telemetry.MapClientUpload)
-	b.WriteString("    type ipv4_addr : counter\n")
-	b.WriteString("    flags dynamic\n")
-	b.WriteString("  }\n")
+	//
+	// A dynamic set with a counter statement, not a map to a counter datatype:
+	// the latter reads naturally and is rejected by the kernel with "Operation
+	// not supported", because a counter is a stateful expression attached to
+	// set elements rather than a value a map can hold.
+	//
+	// `size` is required for a dynamic set. It bounds how many addresses can be
+	// tracked; beyond it the kernel stops adding elements rather than growing
+	// without limit, which on a LAN this size means it never fills.
+	for _, name := range []string{telemetry.SetClientDownload, telemetry.SetClientUpload} {
+		fmt.Fprintf(&b, "  set %s {\n", name)
+		b.WriteString("    type ipv4_addr\n")
+		b.WriteString("    size 65535\n")
+		b.WriteString("    flags dynamic\n")
+		b.WriteString("    counter\n")
+		b.WriteString("  }\n")
+	}
 
 	if tunnelling {
 		b.WriteString("  set bypass {\n")
@@ -65,10 +74,10 @@ func RenderRuleset(cfg *config.Config, tunnelling bool) string {
 	// traffic addressed to the router itself.
 	b.WriteString("  chain accounting {\n")
 	b.WriteString("    type filter hook forward priority filter - 10; policy accept;\n")
-	fmt.Fprintf(&b, "    iifname \"%s\" update @%s { ip saddr counter }\n",
-		downstream, telemetry.MapClientUpload)
-	fmt.Fprintf(&b, "    oifname \"%s\" update @%s { ip daddr counter }\n",
-		downstream, telemetry.MapClientDownload)
+	fmt.Fprintf(&b, "    iifname \"%s\" update @%s { ip saddr }\n",
+		downstream, telemetry.SetClientUpload)
+	fmt.Fprintf(&b, "    oifname \"%s\" update @%s { ip daddr }\n",
+		downstream, telemetry.SetClientDownload)
 	b.WriteString("  }\n")
 
 	if tunnelling {
@@ -83,7 +92,11 @@ func RenderRuleset(cfg *config.Config, tunnelling bool) string {
 			downstream, xray.DNSPort)
 		b.WriteString("  }\n")
 
-		b.WriteString("  chain tproxy {\n")
+		// Not "tproxy": nft reserves that word for the statement, and a chain
+		// named with it fails to parse the whole ruleset — which, because the
+		// ruleset is applied atomically, means interception silently never
+		// comes up and the router quietly runs in the clear.
+		b.WriteString("  chain tproxy_prerouting {\n")
 		b.WriteString("    type filter hook prerouting priority mangle; policy accept;\n")
 		fmt.Fprintf(&b, "    iifname != \"%s\" return\n", downstream)
 

@@ -96,20 +96,24 @@ func TestLeaseWatcherEmitsInitialAndUpdates(t *testing.T) {
 	}
 }
 
-func TestParseCounterMaps(t *testing.T) {
-	// Shape of `nft -j list table ip pi_router`.
+func TestParseCounterSets(t *testing.T) {
+	// Shape of `nft -j list table ip pi_router`, copied from a live router
+	// rather than written from the documentation — the wrapping around a set
+	// element carrying a counter is not what it reads like it should be, and
+	// a fixture invented from first principles is how this went unnoticed the
+	// first time.
 	output := []byte(`{"nftables":[
 		{"metainfo":{"version":"1.1.3"}},
-		{"map":{"family":"ip","name":"client_download","table":"pi_router","elem":[
-			["192.168.50.179",{"counter":{"packets":120,"bytes":150000}}],
-			["192.168.50.69",{"counter":{"packets":10,"bytes":2048}}]
-		]}},
-		{"map":{"family":"ip","name":"client_upload","table":"pi_router","elem":[
-			["192.168.50.179",{"counter":{"packets":80,"bytes":9000}}]
-		]}}
+		{"set":{"family":"ip","name":"client_download","table":"pi_router","type":"ipv4_addr","flags":["dynamic"],"elem":[
+			{"elem":{"val":"192.168.50.179","counter":{"packets":120,"bytes":150000}}},
+			{"elem":{"val":"192.168.50.69","counter":{"packets":10,"bytes":2048}}}
+		],"stmt":[{"counter":null}]}},
+		{"set":{"family":"ip","name":"client_upload","table":"pi_router","type":"ipv4_addr","flags":["dynamic"],"elem":[
+			{"elem":{"val":"192.168.50.179","counter":{"packets":80,"bytes":9000}}}
+		],"stmt":[{"counter":null}]}}
 	]}`)
 
-	counters, err := parseCounterMaps(output)
+	counters, err := parseCounterSets(output)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,16 +131,17 @@ func TestParseCounterMaps(t *testing.T) {
 	}
 }
 
-func TestParseCounterMapsIgnoresGarbage(t *testing.T) {
-	if _, err := parseCounterMaps([]byte("not json")); err == nil {
+func TestParseCounterSetsIgnoresGarbage(t *testing.T) {
+	if _, err := parseCounterSets([]byte("not json")); err == nil {
 		t.Error("expected an error for non-JSON output")
 	}
 	// Unrecognised elements should be skipped rather than aborting the parse.
-	counters, err := parseCounterMaps([]byte(`{"nftables":[
-		{"map":{"name":"client_upload","elem":[
-			["not-an-ip",{"counter":{"bytes":1}}],
-			["10.0.0.1",{"nonsense":true}],
-			["10.0.0.2",{"counter":{"packets":1,"bytes":42}}]
+	counters, err := parseCounterSets([]byte(`{"nftables":[
+		{"set":{"name":"client_upload","elem":[
+			{"elem":{"val":"not-an-ip","counter":{"bytes":1}}},
+			{"elem":{"val":"10.0.0.1","nonsense":true}},
+			["10.0.0.3",{"counter":{"bytes":7}}],
+			{"elem":{"val":"10.0.0.2","counter":{"packets":1,"bytes":42}}}
 		]}}
 	]}`))
 	if err != nil {
@@ -156,10 +161,10 @@ func (s *stubRunner) Run(context.Context, string, ...string) ([]byte, error) {
 
 func counterJSON(download, upload int64) string {
 	return `{"nftables":[
-		{"map":{"name":"client_download","elem":[["192.168.50.179",{"counter":{"packets":1,"bytes":` +
-		itoa(download) + `}}]]}},
-		{"map":{"name":"client_upload","elem":[["192.168.50.179",{"counter":{"packets":1,"bytes":` +
-		itoa(upload) + `}}]]}}
+		{"set":{"name":"client_download","elem":[{"elem":{"val":"192.168.50.179","counter":{"packets":1,"bytes":` +
+		itoa(download) + `}}}]}},
+		{"set":{"name":"client_upload","elem":[{"elem":{"val":"192.168.50.179","counter":{"packets":1,"bytes":` +
+		itoa(upload) + `}}}]}}
 	]}`
 }
 

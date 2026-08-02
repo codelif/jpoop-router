@@ -38,7 +38,14 @@ say "Rolling back to $(basename "$target")"
 read -rp "Continue? [y/N] " answer
 [[ "$answer" =~ ^[Yy] ]] || die "cancelled"
 
-ssh "${SSH_OPTS[@]}" "$HOST" "sudo apt-get install -y --allow-downgrades $target"
+# Keep the router's own configuration, as the deploy does. A rollback that
+# reverted the site configuration along with the binaries would be a second,
+# unasked-for change at exactly the moment someone is trying to undo one.
+ssh "${SSH_OPTS[@]}" "$HOST" "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+	--allow-downgrades \
+	-o Dpkg::Options::=--force-confold \
+	-o Dpkg::Options::=--force-confdef \
+	$target"
 
 sleep 5
 ssh "${SSH_OPTS[@]}" "$HOST" "sudo routerctl status" || true

@@ -2,6 +2,7 @@ package egress
 
 import (
 	"context"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -214,5 +215,47 @@ func TestApplyRulesetIsPipedToNft(t *testing.T) {
 	// whole change atomic and leaves nothing on disk to go stale.
 	if !strings.Contains(got.stdin, "tproxy") {
 		t.Error("the ruleset should be delivered on stdin")
+	}
+}
+
+// The ruleset is applied atomically, so a single syntax error anywhere in it
+// means interception never comes up at all — and because the router fails
+// open, the visible symptom is not an error but traffic quietly running in
+// the clear. Checking the text for expected substrings cannot catch that; only
+// nft can. This test caught `chain tproxy`, where the chain name collides with
+// a reserved word and takes the whole ruleset down with it.
+func TestRenderedRulesetIsAcceptedByNft(t *testing.T) {
+	nft, err := exec.LookPath("nft")
+	if err != nil {
+		t.Skip("nft is not installed")
+	}
+
+	for _, tunnelling := range []bool{true, false} {
+		name := "native"
+		if tunnelling {
+			name = "tunnelled"
+		}
+		t.Run(name, func(t *testing.T) {
+			ruleset := RenderRuleset(testConfig(t), tunnelling)
+
+			// --check parses and validates against the kernel's abilities
+			// without committing anything, so this needs no privileges and
+			// changes nothing on the machine running the tests.
+			cmd := exec.Command(nft, "--check", "--file", "-")
+			cmd.Stdin = strings.NewReader(ruleset)
+			output, err := cmd.CombinedOutput()
+			if err == nil {
+				return
+			}
+			// --check still opens a netlink socket to learn what the kernel
+			// supports, so an unprivileged run cannot get as far as parsing.
+			// That is a missing capability, not a bad ruleset.
+			if strings.Contains(string(output), "cache initialization failed") ||
+				strings.Contains(string(output), "Operation not permitted") {
+				t.Skip("nft --check needs CAP_NET_ADMIN; run this test as root")
+			}
+			t.Fatalf("nft rejected the ruleset: %v\n%s\n--- ruleset ---\n%s",
+				err, output, ruleset)
+		})
 	}
 }
