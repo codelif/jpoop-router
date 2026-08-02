@@ -259,3 +259,29 @@ func TestRenderedRulesetIsAcceptedByNft(t *testing.T) {
 		})
 	}
 }
+
+// The nil paths matter more than they look: a router configured without a
+// tunnel unit, or running where systemd is unavailable, must not have its
+// health cycle turned into an error every thirty seconds by a recovery step
+// that has nothing to recover.
+func TestEnsureTunnelRunningIsQuietWithNothingToStart(t *testing.T) {
+	cfg := testConfig(t)
+
+	// No systemd connection at all — as when the daemon degrades rather than
+	// refusing to start.
+	controller := New(cfg, nil, &recordingRunner{})
+	started, err := controller.EnsureTunnelRunning(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureTunnelRunning without systemd: %v", err)
+	}
+	if started {
+		t.Error("reported starting a tunnel with no systemd to start it")
+	}
+
+	// Configured with no unit to manage.
+	cfg.Egress.Xray.Unit = ""
+	controller = New(cfg, nil, &recordingRunner{})
+	if started, err = controller.EnsureTunnelRunning(context.Background()); err != nil || started {
+		t.Errorf("EnsureTunnelRunning with no unit = %v, %v; want false, nil", started, err)
+	}
+}

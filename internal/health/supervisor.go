@@ -432,6 +432,30 @@ func (s *Supervisor) confirmOnline(ctx context.Context) bool {
 
 // ensureTunnel brings up tunnelled egress, or fails open if it cannot.
 func (s *Supervisor) ensureTunnel(ctx context.Context) {
+	// Before probing, make sure there is something to probe. The check dials
+	// the tunnel's own inbound, so a stopped tunnel fails it every time — and
+	// the only code that starts the tunnel runs after the check passes. Left
+	// as it was, the first fail-open was permanent: the router would report
+	// "xray requested, native effective" for ever, with a healthy uplink and
+	// nothing obviously wrong.
+	//
+	// This is also the recovery path after a restart, since routerd stops the
+	// tunnel when it fails open and does not remember that it did.
+	if started, err := s.egress.EnsureTunnelRunning(ctx); err != nil {
+		s.log.Error("starting the tunnel", "error", err)
+		s.store.AddEvent(ctx, store.LevelError, "egress",
+			"Could not start the tunnel: "+err.Error(), 0, "")
+	} else if started {
+		s.log.Info("started the tunnel process before probing it")
+		// Give it a moment to bind its inbound; probing immediately would
+		// count a failure against a process that is still starting.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+
 	probe := s.egress.ProbeTunnel(ctx)
 	now := time.Now()
 

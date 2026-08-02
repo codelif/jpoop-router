@@ -288,6 +288,29 @@ func (c *Controller) InterceptActive(ctx context.Context) bool {
 	return strings.Contains(string(output), "tproxy")
 }
 
+// EnsureTunnelRunning starts the tunnel process if it is not already up, and
+// reports whether it had to.
+//
+// This exists because of an asymmetry that is easy to miss: fail-open stops
+// the tunnel, and the only path that starts it again is the one taken after a
+// *successful* health probe — but the probe dials the tunnel's own inbound, so
+// it can never succeed while the process is stopped. Without this the router
+// fails open once and stays there for good, which turns a designed-for
+// degradation into a permanent one.
+func (c *Controller) EnsureTunnelRunning(ctx context.Context) (bool, error) {
+	unit := c.cfg.Egress.Xray.Unit
+	if unit == "" || c.systemd == nil {
+		return false, nil
+	}
+	if c.systemd.IsActive(ctx, unit) {
+		return false, nil
+	}
+	if err := c.systemd.Start(ctx, unit); err != nil {
+		return false, fmt.Errorf("egress: starting the tunnel: %w", err)
+	}
+	return true, nil
+}
+
 func truncate(value string, limit int) string {
 	if len(value) > limit {
 		return value[:limit]
