@@ -32,6 +32,7 @@ same()    { printf '    %sunchanged%s  %s\n' "$dim" "$reset" "$*"; }
 change()  { printf '    %schanged%s    %s\n' "$green" "$reset" "$*"
             changed=1; changes+=("$*"); }
 warn()    { printf '    %swarning%s    %s\n' "$yellow" "$reset" "$*" >&2; }
+note()    { printf '    %s%s%s\n' "$dim" "$*" "$reset"; }
 fail()    { printf '%serror:%s %s\n' "$red" "$reset" "$*" >&2; exit 1; }
 
 # --- configuration ----------------------------------------------------------
@@ -83,7 +84,7 @@ relay_pubkey=$(printf '%s' "$relay_pubkey" | awk '{print $1, $2, $3}')
 
 # render substitutes @NAME@ placeholders in a template.
 render() {
-	sed -e "s|@RELAY_USERS@|$relay_users|g" \
+	sed -e "s|@LEGACY_USERS@|$legacy_users|g" \
 	    -e "s|@RELAY_USER@|$RELAY_USER|g" \
 	    -e "s|@RELAY_PORT@|$RELAY_PORT|g" \
 	    -e "s|@CONNECTOR_USER@|$CONNECTOR_USER|g" \
@@ -145,18 +146,20 @@ if [ "$CONNECTOR" = cloudflared ]; then
 	fi
 fi
 
-# Accounts the sshd rules apply to. Legacy names are carried only so an
-# existing deployment can be adopted without an outage; a new install has none.
-relay_users=$RELAY_USER
+# Accounts a previous deployment used for the forward. They get the keepalive
+# and nothing else — they are ordinary login accounts, and the relay account's
+# policy would replace their authorized_keys and refuse them a terminal.
+legacy_users=''
 for legacy in $RELAY_LEGACY_USERS; do
-	id -u "$legacy" >/dev/null 2>&1 || {
+	if ! id -u "$legacy" >/dev/null 2>&1; then
 		warn "RELAY_LEGACY_USERS names $legacy, which does not exist"
 		continue
-	}
-	relay_users="$relay_users,$legacy"
+	fi
+	[ "$legacy" = "$RELAY_USER" ] && continue
+	legacy_users="${legacy_users:+$legacy_users,}$legacy"
 done
-[ "$relay_users" = "$RELAY_USER" ] || \
-	warn "the ssh policy also covers: ${relay_users#*,}"
+[ -z "$legacy_users" ] || \
+	warn "the keepalive also applies to: $legacy_users"
 
 # --- the authorised key -----------------------------------------------------
 
@@ -179,16 +182,27 @@ if ! grep -qs "^[[:space:]]*Include[[:space:]]\+$include_dir/\*.conf" \
 	fail "/etc/ssh/sshd_config does not include $include_dir/*.conf; add it first"
 fi
 
-sshd_drop_in=$include_dir/50-pi-router-relay.conf
-if install_file "$sshd_drop_in" 0644 root:root \
-	"$(render "$templates/sshd-pi-router-relay.conf")" "$sshd_drop_in"; then
+policy=$(render "$templates/sshd-pi-router-relay.conf")
+if [ -n "$legacy_users" ]; then
+	policy=$policy$'\n'$(render "$templates/sshd-pi-router-relay-legacy.conf")
+fi
+# Always last: an unterminated Match block would make the rest of the host's
+# sshd configuration conditional on this account.
+policy=$policy$'\n'$(render "$templates/sshd-pi-router-relay-close.conf")
 
-	# Validate before reloading, and put the old file back if it does not
+sshd_drop_in=$include_dir/50-pi-router-relay.conf
+if install_file "$sshd_drop_in" 0644 root:root "$policy" "$sshd_drop_in"; then
+
+	# Validate before reloading, and take the file back out if it does not
 	# parse. Locking an operator out of a host over a keepalive setting would
 	# be a poor trade.
 	if ! "$sshd_binary" -t 2>/tmp/pi-router-sshd-check; then
 		cat /tmp/pi-router-sshd-check >&2
-		rm -f "$sshd_drop_in"
+		if [ -f "$sshd_drop_in.pi-router-orig" ]; then
+			mv "$sshd_drop_in.pi-router-orig" "$sshd_drop_in"
+		else
+			rm -f "$sshd_drop_in"
+		fi
 		rm -f /tmp/pi-router-sshd-check
 		fail "the ssh configuration did not validate; nothing was reloaded"
 	fi
@@ -315,32 +329,57 @@ else
 	same "no superseded rules"
 fi
 
-# --- a stale listener -------------------------------------------------------
+# --- a stranded forward -----------------------------------------------------
 #
 # The failure this exists for: an sshd session that lost its client without
 # closing its socket still holds the forwarded port, and every reconnection
 # the router makes is refused until sshd reaps it. The policy installed above
-# prevents it happening again — but a session predating that policy inherits
-# the old, effectively infinite, timeout, so it has to be found and closed.
+# prevents it recurring, but a session predating that policy inherits the old,
+# effectively infinite, timeout — so an install that leaves it in place fixes
+# nothing an operator can see.
 
-step "stale listeners"
+step "the forward"
 
-stale=$(ss -Hltnp "sport = :$RELAY_PORT" 2>/dev/null || true)
-if [ -z "$stale" ]; then
-	same "nothing is holding port $RELAY_PORT"
-elif ! printf '%s' "$stale" | grep -q sshd; then
+# Whether the port is held tells you nothing useful: a stranded session holds
+# it exactly as a working one does, and its TCP connection stays ESTABLISHED
+# because the kernel has not yet noticed the peer is gone. The question worth
+# asking is whether the port carries traffic, so ask that.
+carries_traffic() {
+	command -v curl >/dev/null || return 0   # cannot tell; assume it does
+	local code
+	code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 8 \
+		"https://127.0.0.1:$RELAY_PORT/api/health" 2>/dev/null || true)
+	[ -n "$code" ] && [ "$code" != 000 ]
+}
+
+holder=$(ss -Hltnp "sport = :$RELAY_PORT" 2>/dev/null || true)
+
+if [ -z "$holder" ]; then
+	same "port $RELAY_PORT is free; the router has not connected yet"
+elif ! printf '%s' "$holder" | grep -q '"sshd"'; then
 	warn "port $RELAY_PORT is held by something that is not sshd:"
-	printf '      %s\n' "$stale" >&2
+	printf '      %s\n' "$holder" >&2
 	warn "the forward cannot be established until that is resolved"
+elif carries_traffic; then
+	same "the forward is up and carrying traffic"
 else
-	holder=$(printf '%s' "$stale" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
-	established=$(ss -Htnp "dport != :0" 2>/dev/null |
-		grep -c "pid=$holder," || true)
-	if [ "${established:-0}" -gt 0 ]; then
-		same "port $RELAY_PORT is held by a live session (pid $holder)"
+	pid=$(printf '%s' "$holder" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
+	owner=$(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ')
+
+	# Only ever a session belonging to an account this deployment authorises.
+	# A stranded forward is useless by definition, so closing it costs
+	# nothing — but that reasoning holds only for sessions that are this
+	# forward, and the check is what keeps it that way.
+	permitted=" $RELAY_USER ${legacy_users//,/ } "
+	if [ -n "$pid" ] && [ -n "$owner" ] && [[ $permitted == *" $owner "* ]]; then
+		kill "$pid" 2>/dev/null || true
+		sleep 2
+		change "closed a stranded forward held by $owner (pid $pid)"
+		note "the router reconnects on its next restart, within a minute"
 	else
-		warn "pid $holder holds port $RELAY_PORT with no connection behind it"
-		warn "close it with: kill $holder"
+		warn "port $RELAY_PORT is held by a session carrying no traffic,"
+		warn "owned by ${owner:-an unknown account} (pid ${pid:-?})."
+		warn "It is not one of this deployment's accounts, so it was left alone."
 	fi
 fi
 

@@ -63,14 +63,23 @@ case "$interval" in
 *  ) ok "ssh keepalive policy" "ClientAliveInterval ${interval}s" ;;
 esac
 
-# 3. The forward itself.
+# 3. The forward itself — and whether it carries anything.
+#
+# A session that lost its client holds the port exactly as a working one does,
+# and stays ESTABLISHED until the kernel notices. So the listener is checked
+# for existence and then for whether anything is behind it.
 listener=$(ss -Hltnp "sport = :$RELAY_PORT" 2>/dev/null)
 if [ -z "$listener" ]; then
 	bad "reverse forward" "nothing is listening on 127.0.0.1:$RELAY_PORT"
-elif printf '%s' "$listener" | grep -q sshd; then
-	ok "reverse forward" "held by sshd"
-else
+elif ! printf '%s' "$listener" | grep -q '"sshd"'; then
 	bad "reverse forward" "port $RELAY_PORT is held by something other than sshd"
+else
+	code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 8 \
+		"https://127.0.0.1:$RELAY_PORT/api/health" 2>/dev/null)
+	case "$code" in
+	000 | "") bad "reverse forward" "held by sshd but carrying nothing — stranded session; rerun install.sh" ;;
+	*)        ok  "reverse forward" "carrying traffic (HTTP $code)" ;;
+	esac
 fi
 
 # 4. The redirect that takes the connector's origin traffic into it.
@@ -113,7 +122,7 @@ fi
 if id -u "$CONNECTOR_USER" >/dev/null 2>&1 && command -v curl >/dev/null; then
 	code=$(setpriv --reuid "$(id -u "$CONNECTOR_USER")" --regid "$(id -g "$CONNECTOR_USER")" \
 		--clear-groups curl -sk -o /dev/null -w '%{http_code}' --max-time 10 \
-		"https://$ORIGIN_ADDR:$ORIGIN_PORT/healthz" 2>/dev/null)
+		"https://$ORIGIN_ADDR:$ORIGIN_PORT/api/health" 2>/dev/null)
 	case "$code" in
 	000 | "") bad "console through the relay" "no response" ;;
 	*) ok "console through the relay" "HTTP $code" ;;
