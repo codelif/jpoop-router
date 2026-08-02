@@ -68,7 +68,10 @@ export function duration(seconds) {
 /** Renders how long ago a unix timestamp was. */
 export function since(timestamp) {
   if (!timestamp) return 'never';
-  const seconds = Math.floor(Date.now() / 1000) - Number(timestamp);
+  // Floor the difference rather than the clock: callers derive timestamps from
+  // Date.parse()/1000, which is fractional, and the seconds branch below
+  // interpolates the number directly.
+  const seconds = Math.floor(Date.now() / 1000 - Number(timestamp));
   if (seconds < 0) return 'just now';
   if (seconds < 10) return 'just now';
   if (seconds < 90) return `${seconds}s ago`;

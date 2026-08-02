@@ -81,8 +81,8 @@
 
 <div class="wrap">
   <div class="legend">
-    <span class="key"><i style="background: var(--series-1)"></i>Download</span>
-    <span class="key"><i style="background: var(--series-2)"></i>Upload</span>
+    <span class="key"><i class="swatch-rx"></i>Download</span>
+    <span class="key"><i class="swatch-tx"></i>Upload</span>
   </div>
 
   <svg
@@ -166,16 +166,16 @@
   {#if hover !== null && points[hover]}
     <div
       class="tip"
-      style="left: {((plot.x(hover) / WIDTH) * 100).toFixed(2)}%"
+      style:left={`${((plot.x(hover) / WIDTH) * 100).toFixed(2)}%`}
       role="status"
     >
       <span class="tip-time tnum">{clockTime(points[hover].at)}</span>
       <span class="tip-row">
-        <i style="background: var(--series-1)"></i>
+        <i class="swatch-rx"></i>
         <span class="tnum">{bitrate(points[hover].rx_bps || 0)}</span>
       </span>
       <span class="tip-row">
-        <i style="background: var(--series-2)"></i>
+        <i class="swatch-tx"></i>
         <span class="tnum">{bitrate(points[hover].tx_bps || 0)}</span>
       </span>
     </div>
@@ -230,6 +230,9 @@
     font-size: 11px;
   }
 
+  /* Swatches carry their colour through a class rather than a style
+     attribute: the console's CSP sets `style-src 'self'` with no
+     'unsafe-inline', which blocks inline style attributes outright. */
   .key i,
   .tip-row i {
     width: 8px;
@@ -237,6 +240,14 @@
     border-radius: 2px;
     display: inline-block;
     flex: none;
+  }
+
+  .swatch-rx {
+    background: var(--series-1);
+  }
+
+  .swatch-tx {
+    background: var(--series-2);
   }
 
   .tip {

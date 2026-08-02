@@ -97,7 +97,7 @@
                        double-encode the bar length as hue. -->
                   <span class="bar" aria-hidden="true">
                     <span
-                      style="width: {(((client.today_rx ?? 0) + (client.today_tx ?? 0)) / busiest) * 100}%"
+                      style:width={`${(((client.today_rx ?? 0) + (client.today_tx ?? 0)) / busiest) * 100}%`}
                     ></span>
                   </span>
                   <span class="tnum">{bytes((client.today_rx ?? 0) + (client.today_tx ?? 0))}</span>

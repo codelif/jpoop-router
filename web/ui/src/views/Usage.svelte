@@ -80,7 +80,9 @@
                     <!-- One measure, one colour: a magnitude ramp here would
                          re-encode the bar length as hue. -->
                     <span class="bar" aria-hidden="true">
-                      <span style="width: {((entry.rx_bytes + entry.tx_bytes) / peakDay) * 100}%"></span>
+                      <span
+                        style:width={`${((entry.rx_bytes + entry.tx_bytes) / peakDay) * 100}%`}
+                      ></span>
                     </span>
                     <span class="tnum">{bytes(entry.rx_bytes + entry.tx_bytes)}</span>
                   </td>

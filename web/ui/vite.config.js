@@ -1,11 +1,20 @@
+import { writeFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
+
+// `emptyOutDir` takes the tracked placeholder with it on every build. Put it
+// back, because `//go:embed all:dist` needs the directory to exist for the Go
+// package to compile — including on a fresh clone, before a build has ever run.
+const keepOutDir = () => ({
+  name: 'keep-out-dir',
+  closeBundle: () => writeFileSync('dist/.gitkeep', ''),
+});
 
 // The console is served under a strict Content-Security-Policy with no
 // 'unsafe-inline' and no external origins. Several Vite defaults would violate
 // it, so they are turned off deliberately rather than by accident.
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [svelte(), keepOutDir()],
   build: {
     outDir: 'dist',
     emptyOutDir: true,
