@@ -49,7 +49,7 @@
     <!-- LAN -->
     <div class="stage">
       <span class="silk">LAN</span>
-      <span class="readout-lg mt-1 block">{online}</span>
+      <span class="readout-lg value mt-1">{online}</span>
       <span class="text-ink-faint block text-[11px]">
         {online === 1 ? 'device online' : 'devices online'}
       </span>
@@ -62,7 +62,7 @@
     <!-- Router -->
     <div class="stage">
       <span class="silk">ROUTER</span>
-      <span class="readout-lg mt-1 block">{router.hostname || 'router'}</span>
+      <span class="readout-lg value mt-1">{router.hostname || 'router'}</span>
       <span class="text-ink-faint block text-[11px]">{router.site || '—'}</span>
     </div>
 
@@ -73,7 +73,7 @@
     <!-- Egress -->
     <div class="stage">
       <span class="silk">EGRESS</span>
-      <span class="readout-lg mt-1 block" class:struck={failedOpen}>
+      <span class="readout-lg value mt-1" class:struck={failedOpen}>
         {tunnelled ? 'xray' : 'direct'}
       </span>
       <span class="text-ink-faint block text-[11px]">
@@ -90,7 +90,7 @@
     <!-- Campus -->
     <div class="stage">
       <span class="silk">CAMPUS</span>
-      <span class="readout-lg mt-1 block">{uplink.ssid || '—'}</span>
+      <span class="readout-lg value mt-1">{uplink.ssid || '—'}</span>
       <span class="text-ink-faint block text-[11px]">
         {uplink.signal_dbm ? `${uplink.signal_dbm} dBm · ch ${uplink.channel ?? '?'}` : 'not associated'}
       </span>
@@ -147,23 +147,38 @@
     min-width: 0;
   }
 
+  /* Fixed line boxes so the connector can be aligned to the value row by
+     arithmetic rather than by eye: label 14 + the 4px gap under it puts the
+     value's box at 18, and its own 23px centres the run at 29.5 from the top. */
+  .stage :global(.silk) {
+    display: block;
+    line-height: 14px;
+  }
+
+  .value {
+    display: block;
+    line-height: 23px;
+  }
+
   @media (min-width: 1024px) {
     .stage {
       width: 8.5rem;
     }
 
-    /* The run between stages is capped: stretched to fill a wide screen it
-       stops reading as a signal path and starts reading as empty space. */
     .link {
+      /* Aligned to the values, not to the middle of the block — centred on the
+         row it spans, the run cut straight through the stage names. */
+      margin-top: 18px;
+      height: 23px;
       max-width: 11rem;
     }
   }
 
   /*
-   * The connector. On a wide screen it is a horizontal run between stages; on a
-   * narrow one the chain stacks and the run turns vertical, because a diagram
-   * that only reads in landscape is useless on the device this console is most
-   * often opened on.
+   * The connector is two segments with the label between them, not one line
+   * with the label masking its middle. Masking needed the label to carry the
+   * panel's own background, and the exposure wash sits over that panel — so the
+   * "mask" stopped matching its surroundings and read as a dark chip.
    */
   .link {
     position: relative;
@@ -172,16 +187,15 @@
     justify-content: center;
     flex: 1 1 auto;
     min-width: 3.5rem;
-    min-height: 2.25rem;
-    padding: 0 0.75rem;
+    /* Keeps the run clear of the stage text on either side. */
+    padding: 0 0.875rem;
   }
 
-  .link::before {
+  .link::before,
+  .link::after {
     content: '';
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 50%;
+    flex: 1 1 auto;
+    min-width: 0.75rem;
     height: 1px;
     background: repeating-linear-gradient(
       to right,
@@ -192,11 +206,13 @@
     transition: background 500ms ease;
   }
 
-  [data-exposed] .link::before {
+  [data-exposed] .link::before,
+  [data-exposed] .link::after {
     background: repeating-linear-gradient(to right, var(--exposed) 0 5px, transparent 5px 11px);
   }
 
-  .link.flowing::before {
+  .link.flowing::before,
+  .link.flowing::after {
     animation: flow var(--period) linear infinite;
   }
 
@@ -207,12 +223,15 @@
   }
 
   .link-label {
-    position: relative;
-    padding: 0 0.5rem;
-    background: var(--panel);
+    flex: none;
+    margin: 0 0.5rem;
     font-size: 10px;
     color: var(--ink-dim);
     white-space: nowrap;
+  }
+
+  .link-label:empty {
+    display: none;
   }
 
   /* A stage that dropped out is struck through rather than hidden: the
@@ -288,17 +307,15 @@
       padding: 0 0 0 0.125rem;
     }
 
-    /* The run is drawn once by the container, so the per-gap connector is not
-       wanted here — only its label, sitting on the line. */
-    .link::before {
+    /* The run is drawn once by the container here, so the per-gap segments
+       are not wanted — only the label beside the rail. */
+    .link::before,
+    .link::after {
       display: none;
     }
 
-    /* The run no longer passes behind these, so the background that was
-       masking it would just read as a chip. */
     .link-label {
-      padding: 0 0.5rem 0 0;
-      background: none;
+      padding: 0;
     }
 
     .link-label:empty {
