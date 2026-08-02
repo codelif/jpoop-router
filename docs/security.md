@@ -35,6 +35,8 @@ stealing.
 | | `routerd` | `routerweb` |
 |---|---|---|
 | Runs as | root | `pi-router-web` |
+| Site configuration | yes | yes — it holds no secrets |
+| Secrets file | yes | **no** |
 | Database handle | yes | **no** |
 | Encryption key | yes | **no** |
 | Password verifier | yes | **no** |

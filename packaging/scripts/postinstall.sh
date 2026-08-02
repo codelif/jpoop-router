@@ -43,10 +43,17 @@ for directory in /var/lib/pi-router /var/backups/pi-router /etc/pi-router; do
 	chown root:root "$directory"
 done
 
-# The configuration is read by the daemon only; the console never opens it.
+# Both processes read the configuration: the console needs its listener,
+# certificate, and the socket path before it can ask the daemon anything. That
+# is safe precisely because this file holds no secrets — every credential is a
+# secret_ref naming an entry in secrets.toml, which stays root-only below.
 if [ -f /etc/pi-router/router.toml ]; then
 	chmod 0640 /etc/pi-router/router.toml
-	chown root:root /etc/pi-router/router.toml
+	if getent group pi-router >/dev/null 2>&1; then
+		chown root:pi-router /etc/pi-router/router.toml
+	else
+		chown root:root /etc/pi-router/router.toml
+	fi
 fi
 if [ -f /etc/pi-router/secrets.toml ]; then
 	chmod 0600 /etc/pi-router/secrets.toml

@@ -196,15 +196,26 @@ func unescapeTerse(value string) string {
 }
 
 // connectionField reads one property of a profile.
+//
+// Split on the first colon, not the last. Terse output is `property:value`,
+// and nmcli escapes colons inside a *name* but not inside a value — so a
+// BSSID comes back as `802-11-wireless.bssid:00:08:2F:F8:F8:C0` and splitting
+// from the right yields "C0". A property path never contains a colon, so the
+// first one is unambiguously the separator.
+//
+// The symptom of getting this wrong is quiet: convergence reports the BSSID
+// as drifted on every run and rewrites it to the value it already had, which
+// costs nothing but destroys the property that makes converge safe to run on
+// every deploy — that running it twice changes nothing the second time.
 func (c *Converger) connectionField(ctx context.Context, name, field string) (string, error) {
 	output, err := c.nmcli(ctx, "-t", "-f", field, "connection", "show", name)
 	if err != nil {
 		return "", err
 	}
 	line := strings.TrimSpace(string(output))
-	_, value, ok := splitTerse(line)
-	if !ok {
+	_, value, found := strings.Cut(line, ":")
+	if !found {
 		return "", nil
 	}
-	return value, nil
+	return unescapeTerse(value), nil
 }

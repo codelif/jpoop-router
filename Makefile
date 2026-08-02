@@ -126,7 +126,7 @@ deploy: deb ## Install the .deb on the router and verify it came back healthy
 converge: ## Apply site.toml to the router without reinstalling
 	@test -f site.toml || { echo "site.toml is missing; copy deploy/site.example.toml"; exit 1; }
 	scp -q site.toml secrets.toml $(PI):/tmp/
-	ssh -t $(PI) '$(PI_SUDO) install -m 0640 -o root -g root /tmp/site.toml /etc/pi-router/router.toml && \
+	ssh -t $(PI) '$(PI_SUDO) install -m 0640 -o root -g pi-router /tmp/site.toml /etc/pi-router/router.toml && \
 		$(PI_SUDO) install -m 0600 -o root -g root /tmp/secrets.toml /etc/pi-router/secrets.toml && \
 		rm -f /tmp/site.toml /tmp/secrets.toml && \
 		$(PI_SUDO) routerctl converge'

@@ -162,3 +162,39 @@ func (r refusingRunner) Run(_ context.Context, name string, _ string, args ...st
 	r.t.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
 	return nil, nil
 }
+
+// nmcli terse output is `property:value`, and a value may legitimately contain
+// colons that nmcli does not escape — a BSSID being the case that matters
+// here. Splitting from the right turns 00:08:2F:F8:F8:C0 into "C0", which
+// converge then reports as drift on every single run.
+func TestConnectionFieldSplitsOnTheFirstColon(t *testing.T) {
+	cases := []struct {
+		line string
+		want string
+	}{
+		{"802-11-wireless.bssid:00:08:2F:F8:F8:C0", "00:08:2F:F8:F8:C0"},
+		{"ipv6.method:disabled", "disabled"},
+		{"connection.autoconnect-priority:100", "100"},
+		{"802-11-wireless.ssid:AP1207", "AP1207"},
+		// An empty value is a real answer: the property is unset.
+		{"802-11-wireless.bssid:", ""},
+	}
+
+	for _, tc := range cases {
+		converger := New(load(t, site), nil, lineRunner{tc.line})
+		got, err := converger.connectionField(context.Background(), "ap", "field")
+		if err != nil {
+			t.Fatalf("connectionField(%q): %v", tc.line, err)
+		}
+		if got != tc.want {
+			t.Errorf("connectionField(%q) = %q, want %q", tc.line, got, tc.want)
+		}
+	}
+}
+
+// lineRunner returns one fixed line of nmcli terse output.
+type lineRunner struct{ line string }
+
+func (r lineRunner) Run(context.Context, string, string, ...string) ([]byte, error) {
+	return []byte(r.line + "\n"), nil
+}

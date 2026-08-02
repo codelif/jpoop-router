@@ -40,7 +40,7 @@ it in a web console.
 | Binary | Runs as | Holds |
 |---|---|---|
 | `routerd` | root | netlink, nftables, systemd, the database, the encryption key, the password verifier |
-| `routerweb` | `pi-router-web` | a TLS certificate and a socket path — nothing else |
+| `routerweb` | `pi-router-web` | the site configuration, a TLS certificate, and a socket path — nothing else |
 | `routerctl` | invoking user | a socket client, plus the privileged operations the console cannot reach |
 
 ### Why the split
