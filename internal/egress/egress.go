@@ -46,6 +46,28 @@ type Controller struct {
 	systemd *systemdx.Manager
 	runner  Runner
 	client  *http.Client
+
+	// Blocked reports the hardware addresses denied forwarding. It is a hook
+	// rather than a field because the list lives in the database, which this
+	// package does not and should not know about. Nil means none.
+	Blocked func() []string
+}
+
+// blockedMACs reads the hook, tolerating its absence.
+func (c *Controller) blockedMACs() []string {
+	if c.Blocked == nil {
+		return nil
+	}
+	return c.Blocked()
+}
+
+// Digest identifies the ruleset this controller would apply right now.
+//
+// Callers use this rather than RulesetDigest directly so the blocked list is
+// read from one place: a digest computed without it would not change when a
+// device is blocked, and the supervisor would never re-apply.
+func (c *Controller) Digest(tunnelling bool) string {
+	return RulesetDigest(c.cfg, tunnelling, c.blockedMACs())
 }
 
 // Runner executes a privileged command. Injected so tests can assert on the
@@ -126,7 +148,7 @@ func (c *Controller) Apply(ctx context.Context, mode Mode) error {
 
 // applyRuleset installs the nftables table atomically.
 func (c *Controller) applyRuleset(ctx context.Context, tunnelling bool) error {
-	ruleset := RenderRuleset(c.cfg, tunnelling)
+	ruleset := RenderRuleset(c.cfg, tunnelling, c.blockedMACs())
 	if _, err := c.runner.Run(ctx, "nft", ruleset, "-f", "-"); err != nil {
 		return fmt.Errorf("egress: applying nftables ruleset: %w", err)
 	}

@@ -48,7 +48,7 @@ listen = "192.168.50.1:443"
 }
 
 func TestRenderRulesetTunnelled(t *testing.T) {
-	ruleset := RenderRuleset(testConfig(t), true)
+	ruleset := RenderRuleset(testConfig(t), true, nil)
 
 	// The table is replaced wholesale in one atomic apply. A partial ruleset
 	// would send clients into a listener that may not exist.
@@ -92,7 +92,7 @@ func TestRenderRulesetTunnelled(t *testing.T) {
 }
 
 func TestRenderRulesetNative(t *testing.T) {
-	ruleset := RenderRuleset(testConfig(t), false)
+	ruleset := RenderRuleset(testConfig(t), false, nil)
 
 	// Native mode must contain no interception at all: this is the fail-open
 	// path, and any leftover rule would keep clients pointed at a proxy that
@@ -114,7 +114,7 @@ func TestRenderRulesetRespectsBlockQUIC(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Egress.Xray.BlockQUIC = false
 
-	ruleset := RenderRuleset(cfg, true)
+	ruleset := RenderRuleset(cfg, true, nil)
 	if strings.Contains(ruleset, "udp dport 443") {
 		t.Error("QUIC should not be rejected when block_quic is disabled")
 	}
@@ -230,13 +230,23 @@ func TestRenderedRulesetIsAcceptedByNft(t *testing.T) {
 		t.Skip("nft is not installed")
 	}
 
-	for _, tunnelling := range []bool{true, false} {
-		name := "native"
-		if tunnelling {
-			name = "tunnelled"
-		}
-		t.Run(name, func(t *testing.T) {
-			ruleset := RenderRuleset(testConfig(t), tunnelling)
+	// Blocking is included because a MAC set is a different element type from
+	// everything else in the table, and getting its syntax wrong would take
+	// interception down with it rather than just failing to block.
+	cases := []struct {
+		name       string
+		tunnelling bool
+		blocked    []string
+	}{
+		{"tunnelled", true, nil},
+		{"native", false, nil},
+		{"tunnelled with blocked devices", true, []string{"aa:bb:cc:dd:ee:ff", "02:11:22:33:44:55"}},
+		{"native with blocked devices", false, []string{"aa:bb:cc:dd:ee:ff"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ruleset := RenderRuleset(testConfig(t), tc.tunnelling, tc.blocked)
 
 			// --check parses and validates against the kernel's abilities
 			// without committing anything, so this needs no privileges and
@@ -297,7 +307,7 @@ func TestNTPRedirectIsRenderedForTunnelledTime(t *testing.T) {
 	// Both modes: the clock must resume syncing the moment the tunnel is back,
 	// without waiting for an egress mode change to rewrite the ruleset.
 	for _, tunnelling := range []bool{true, false} {
-		ruleset := RenderRuleset(cfg, tunnelling)
+		ruleset := RenderRuleset(cfg, tunnelling, nil)
 		for _, want := range []string{
 			"type nat hook output priority dstnat",
 			"ip daddr 127.0.0.2 udp dport 123 counter dnat to 127.0.0.1:11123",
@@ -312,7 +322,7 @@ func TestNTPRedirectIsRenderedForTunnelledTime(t *testing.T) {
 
 	// With the clock unmanaged, no opinion is asserted at all.
 	cfg.Time.Mode = config.TimeNone
-	if strings.Contains(RenderRuleset(cfg, true), "ntp_output") {
+	if strings.Contains(RenderRuleset(cfg, true, nil), "ntp_output") {
 		t.Error("no NTP chain should appear when time management is off")
 	}
 }
@@ -325,7 +335,7 @@ func TestProxyPortsAreClosedToEverythingButTheLAN(t *testing.T) {
 	cfg := testConfig(t)
 
 	for _, tunnelling := range []bool{true, false} {
-		ruleset := RenderRuleset(cfg, tunnelling)
+		ruleset := RenderRuleset(cfg, tunnelling, nil)
 
 		for _, want := range []string{
 			"type filter hook input priority filter",
@@ -358,7 +368,7 @@ func TestProxyPortsAreClosedToEverythingButTheLAN(t *testing.T) {
 // it out in the clear across the segment the tunnel exists to protect. It is
 // refused instead, as QUIC already is.
 func TestClientUDPIsRefusedRatherThanBlackHoled(t *testing.T) {
-	ruleset := RenderRuleset(testConfig(t), true)
+	ruleset := RenderRuleset(testConfig(t), true, nil)
 
 	if strings.Contains(ruleset, "meta l4proto udp counter tproxy") {
 		t.Error("UDP must not be tproxied: the kernel never delivers it")

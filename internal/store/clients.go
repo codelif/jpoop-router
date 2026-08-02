@@ -194,6 +194,54 @@ func (s *Store) LabelClient(ctx context.Context, mac, label, actor string) error
 	})
 }
 
+// BlockClient denies or restores a device's access to everything beyond the
+// router.
+func (s *Store) BlockClient(ctx context.Context, mac string, blocked bool, actor string) error {
+	normalized := NormalizeMAC(mac)
+	if normalized == "" {
+		return ErrNotFound
+	}
+	verb := "Unblocked "
+	if blocked {
+		verb = "Blocked "
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx,
+			`UPDATE clients SET blocked = ? WHERE mac = ?`, blocked, normalized)
+		if err != nil {
+			return err
+		}
+		if affected, _ := result.RowsAffected(); affected == 0 {
+			return ErrNotFound
+		}
+		// Warning rather than info: this one cuts a device off the network,
+		// and an operator reading the log later wants it to stand out.
+		return addEventTx(ctx, tx, s.unix(), LevelWarning, "clients",
+			verb+normalized, 0, actor)
+	})
+}
+
+// BlockedMACs lists the devices currently denied forwarding, for the packet
+// filter to deny.
+func (s *Store) BlockedMACs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT mac FROM clients WHERE blocked = 1 ORDER BY mac`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var macs []string
+	for rows.Next() {
+		var mac string
+		if err := rows.Scan(&mac); err != nil {
+			return nil, err
+		}
+		macs = append(macs, mac)
+	}
+	return macs, rows.Err()
+}
+
 // PruneClients forgets devices not seen for the retention window, along with
 // their usage history.
 func (s *Store) PruneClients(ctx context.Context, retainDays int) (int64, error) {

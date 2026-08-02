@@ -2,10 +2,12 @@
   import * as Card from '$lib/components/ui/card/index.js';
   import * as Table from '$lib/components/ui/table/index.js';
   import * as Sheet from '$lib/components/ui/sheet/index.js';
-  import { Button } from '$lib/components/ui/button/index.js';
+  import * as AlertDialog from '$lib/components/ui/alert-dialog/index.js';
+  import { Button, buttonVariants } from '$lib/components/ui/button/index.js';
   import { Input } from '$lib/components/ui/input/index.js';
   import { Label } from '$lib/components/ui/label/index.js';
   import { Progress } from '$lib/components/ui/progress/index.js';
+  import { Badge } from '$lib/components/ui/badge/index.js';
   import Status from '$lib/components/status.svelte';
   import PageHeader from '$lib/components/page-header.svelte';
   import EmptyState from '$lib/components/empty-state.svelte';
@@ -19,6 +21,7 @@
   let sortKey = $state('today');
   let selected = $state(null);
   let draft = $state('');
+  let confirmBlock = $state(false);
 
   const clients = $derived(snapshot.clients ?? []);
 
@@ -73,6 +76,15 @@
     if (!detail) return;
     await act(() => api.labelClient(detail.mac, draft), 'Label saved');
   }
+
+  async function setBlocked(blocked) {
+    if (!detail) return;
+    await act(
+      () => api.blockClient(detail.mac, blocked),
+      blocked ? 'Device blocked' : 'Device unblocked',
+    );
+    confirmBlock = false;
+  }
 </script>
 
 <PageHeader
@@ -114,6 +126,7 @@
                   <div class="flex items-center gap-2">
                     <Status status={client.online ? 'good' : 'muted'} />
                     <span class="font-medium">{client.label || client.hostname || 'unknown'}</span>
+                    {#if client.blocked}<Badge variant="outline">blocked</Badge>{/if}
                   </div>
                 </Table.Cell>
                 <Table.Cell class="font-mono text-xs leading-tight">
@@ -208,7 +221,50 @@
             <dd class="tnum">{dateTime(detail.last_seen_at)}</dd>
           </div>
         </dl>
+
+        <div class="border-t pt-4">
+          {#if detail.blocked}
+            <p class="text-muted-foreground mb-2 text-sm">
+              This device is blocked. It still gets an address and can reach the router, but
+              nothing beyond it.
+            </p>
+            <Button variant="outline" size="sm" onclick={() => setBlocked(false)}>
+              Unblock this device
+            </Button>
+          {:else}
+            <p class="text-muted-foreground mb-2 text-sm">
+              Blocking denies this device everything past the router. It keeps its lease, so it
+              reports a working connection with no internet rather than dropping off the network.
+            </p>
+            <Button variant="outline" size="sm" onclick={() => (confirmBlock = true)}>
+              Block this device
+            </Button>
+          {/if}
+        </div>
       </div>
     {/if}
   </Sheet.Content>
 </Sheet.Root>
+
+<AlertDialog.Root bind:open={confirmBlock}>
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>
+        Block {detail?.label || detail?.hostname || detail?.mac}?
+      </AlertDialog.Title>
+      <AlertDialog.Description>
+        It loses access to everything beyond the router immediately. DHCP and DNS keep answering,
+        so it holds its lease and simply cannot reach anything.
+      </AlertDialog.Description>
+    </AlertDialog.Header>
+    <AlertDialog.Footer>
+      <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+      <AlertDialog.Action
+        class={buttonVariants({ variant: 'outline' })}
+        onclick={() => setBlocked(true)}
+      >
+        Block
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
+</AlertDialog.Root>

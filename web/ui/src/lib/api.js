@@ -101,6 +101,7 @@ export const api = {
   runHealth: () => request('POST', '/api/health/run'),
   captiveLogin: () => request('POST', '/api/captive/login'),
   labelClient: (mac, label) => request('POST', '/api/clients/label', { mac, label }),
+  blockClient: (mac, blocked) => request('POST', '/api/clients/block', { mac, blocked }),
 };
 
 /**

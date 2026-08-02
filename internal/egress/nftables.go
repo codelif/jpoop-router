@@ -21,7 +21,12 @@ const TableName = "pi_router"
 // delete, which makes application atomic: the kernel either switches to the
 // new ruleset or keeps the old one. A partially applied ruleset would route
 // some traffic into a proxy that is not listening.
-func RenderRuleset(cfg *config.Config, tunnelling bool) string {
+// blocked is the set of downstream hardware addresses denied forwarding.
+//
+// Keyed on MAC rather than IP because a lease expiring would otherwise hand a
+// blocked device a working address, and because the client table is keyed that
+// way too — the operator blocks a device, not an address it happens to hold.
+func RenderRuleset(cfg *config.Config, tunnelling bool, blocked []string) string {
 	xray := cfg.Egress.Xray
 	downstream := cfg.Downstream.Interface
 	routerIP := cfg.Downstream.Address().String()
@@ -52,6 +57,23 @@ func RenderRuleset(cfg *config.Config, tunnelling bool) string {
 		b.WriteString("    counter\n")
 		b.WriteString("  }\n")
 	}
+
+	// Rendered whether or not anything is blocked, so the set exists for the
+	// forward rule below to reference in either case.
+	b.WriteString("  set blocked {\n")
+	b.WriteString("    type ether_addr\n")
+	if len(blocked) > 0 {
+		b.WriteString("    elements = {\n")
+		for i, mac := range blocked {
+			separator := ","
+			if i == len(blocked)-1 {
+				separator = ""
+			}
+			fmt.Fprintf(&b, "      %s%s\n", mac, separator)
+		}
+		b.WriteString("    }\n")
+	}
+	b.WriteString("  }\n")
 
 	if tunnelling {
 		b.WriteString("  set bypass {\n")
@@ -112,6 +134,26 @@ func RenderRuleset(cfg *config.Config, tunnelling bool) string {
 	fmt.Fprintf(&b, "    udp dport %d counter drop\n", xray.TProxyPort)
 	fmt.Fprintf(&b, "    tcp dport %d counter drop\n", xray.DNSPort)
 	fmt.Fprintf(&b, "    udp dport %d counter drop\n", xray.DNSPort)
+	b.WriteString("  }\n")
+
+	// Blocking sits ahead of accounting, and ahead of interception, so a
+	// blocked device is denied before its packets are counted or handed to the
+	// proxy.
+	//
+	// Only the ingress direction is matched, and only on source. At the
+	// forward hook the ethernet header is still the one the router received,
+	// so `ether daddr` there is the router's own address rather than the
+	// destination client's — a rule matching it would never fire for the
+	// device it names. Dropping what the device sends is enough regardless:
+	// nothing goes out, so nothing comes back.
+	//
+	// Forward-only, so DHCP and DNS to the router still answer. A blocked
+	// device keeps its lease and fails to reach anything, rather than
+	// appearing to have fallen off the network entirely — which is the
+	// difference between a diagnosable state and a mysterious one.
+	b.WriteString("  chain blocking {\n")
+	b.WriteString("    type filter hook forward priority filter - 20; policy accept;\n")
+	fmt.Fprintf(&b, "    iifname \"%s\" ether saddr @blocked counter drop\n", downstream)
 	b.WriteString("  }\n")
 
 	// Accounting runs in the forward hook, where every routed packet passes
@@ -198,7 +240,9 @@ func RenderRuleset(cfg *config.Config, tunnelling bool) string {
 // port, the NTP redirects — is only installed the next time the egress mode
 // happens to flip, so `routerctl converge` can report success while the kernel
 // keeps running the old rules indefinitely.
-func RulesetDigest(cfg *config.Config, tunnelling bool) string {
-	sum := sha256.Sum256([]byte(RenderRuleset(cfg, tunnelling)))
+// The blocked list is part of the digest, so blocking a device is enough to
+// make the supervisor re-apply — no separate path is needed to push it.
+func RulesetDigest(cfg *config.Config, tunnelling bool, blocked []string) string {
+	sum := sha256.Sum256([]byte(RenderRuleset(cfg, tunnelling, blocked)))
 	return hex.EncodeToString(sum[:12])
 }

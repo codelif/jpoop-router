@@ -117,6 +117,30 @@ func New(ctx context.Context, opts Options) (*Daemon, error) {
 	}
 
 	d.egress = egress.New(opts.Config, d.systemd, nil)
+
+	// The blocked list lives in the database, which the egress package does
+	// not know about. Handing it a reader keeps the packet filter rendered
+	// from one source of truth without inverting that dependency.
+	//
+	// The last good answer is retained because the alternative is worse: a
+	// transient database error would otherwise render an empty set, and the
+	// next apply would silently restore access to every blocked device. A
+	// stale list keeps them blocked, which is the safer way to be wrong.
+	var lastBlocked []string
+	var blockedMu sync.Mutex
+	d.egress.Blocked = func() []string {
+		blockedMu.Lock()
+		defer blockedMu.Unlock()
+
+		macs, err := d.store.BlockedMACs(context.Background())
+		if err != nil {
+			d.log.Error("reading the blocked device list; keeping the last known one",
+				"error", err, "devices", len(lastBlocked))
+			return lastBlocked
+		}
+		lastBlocked = macs
+		return macs
+	}
 	d.supervisor = health.New(health.Options{
 		Config:   opts.Config,
 		Store:    database,

@@ -486,7 +486,7 @@ func (s *Supervisor) ensureTunnel(ctx context.Context) {
 		s.store.Transition(ctx, RuntimeTunnelHealthy, "1",
 			store.LevelInfo, "egress", "Tunnel is healthy")
 
-		desired := egress.RulesetDigest(s.cfg, true)
+		desired := s.egress.Digest(true)
 		if !s.egress.InterceptActive(ctx) || s.appliedRuleset != desired {
 			if err := s.egress.Apply(ctx, egress.ModeTunnelled); err != nil {
 				s.log.Error("enabling tunnelled egress", "error", err)
@@ -554,7 +554,7 @@ func (s *Supervisor) failOpen(ctx context.Context, why string) {
 		return
 	}
 	s.meter.Reset()
-	s.appliedRuleset = egress.RulesetDigest(s.cfg, false)
+	s.appliedRuleset = s.egress.Digest(false)
 
 	changed, _ := s.store.Transition(ctx, RuntimeTunnelHealthy, "0",
 		store.LevelWarning, "egress", "Failing open to direct routing: "+why)
@@ -572,7 +572,7 @@ func (s *Supervisor) failOpen(ctx context.Context, why string) {
 // zeroes the per-device counters, so an unconditional apply quietly discarded
 // a sample of every device's accounting every thirty seconds.
 func (s *Supervisor) applyNative(ctx context.Context, why string) {
-	desired := egress.RulesetDigest(s.cfg, false)
+	desired := s.egress.Digest(false)
 	if s.appliedRuleset == desired && !s.egress.InterceptActive(ctx) {
 		s.setEffectiveMode(ctx, string(egress.ModeNative), false)
 		return
@@ -585,10 +585,38 @@ func (s *Supervisor) applyNative(ctx context.Context, why string) {
 		return
 	}
 	s.meter.Reset()
-	s.appliedRuleset = egress.RulesetDigest(s.cfg, false)
+	s.appliedRuleset = s.egress.Digest(false)
 	s.setEffectiveMode(ctx, string(egress.ModeNative), false)
 	s.store.Transition(ctx, RuntimeEffectiveMode, string(egress.ModeNative),
 		store.LevelInfo, "egress", "Native routing active: "+why)
+}
+
+// ReapplyRuleset re-installs the packet filter in whatever mode is currently
+// effective.
+//
+// For changes that alter the ruleset without altering the mode — blocking a
+// device is the one that exists today. It reads the effective mode rather than
+// the requested one, so re-applying while failed open does not quietly drag the
+// router back into tunnelling a tunnel that is still broken.
+func (s *Supervisor) ReapplyRuleset(ctx context.Context) error {
+	s.mu.Lock()
+	tunnelling := s.state.EffectiveMode == string(egress.ModeTunnelled)
+	s.mu.Unlock()
+
+	mode := egress.ModeNative
+	if tunnelling {
+		mode = egress.ModeTunnelled
+	}
+	if err := s.egress.Apply(ctx, mode); err != nil {
+		return err
+	}
+
+	// Applying replaces the table, which zeroes the per-device counters. The
+	// meter has to be told, or the next sample reads the reset as an enormous
+	// negative delta.
+	s.meter.Reset()
+	s.appliedRuleset = s.egress.Digest(tunnelling)
+	return nil
 }
 
 // SetMode records an operator's requested egress mode and applies it.

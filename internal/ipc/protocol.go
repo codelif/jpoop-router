@@ -115,6 +115,7 @@ const (
 	MethodSelectUplink  = "uplink.select"
 
 	MethodLabelClient = "client.label"
+	MethodBlockClient = "client.block"
 
 	MethodAuthVerify    = "auth.verify"
 	MethodAuthSetPass   = "auth.password"
@@ -161,6 +162,7 @@ var registry = map[string]Access{
 	MethodCaptiveLogin:      AccessMutate,
 	MethodSelectUplink:      AccessMutate,
 	MethodLabelClient:       AccessMutate,
+	MethodBlockClient:       AccessMutate,
 
 	// Authentication methods are mutating because they issue and revoke
 	// sessions and rewrite the stored password.

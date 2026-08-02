@@ -347,6 +347,18 @@ func (s *Server) handleCaptiveLogin(w http.ResponseWriter, r *http.Request, _ se
 	s.proxyWrite(w, r, ipc.MethodCaptiveLogin, nil)
 }
 
+// handleBlockClient denies or restores a device's access beyond the router.
+func (s *Server) handleBlockClient(w http.ResponseWriter, r *http.Request, _ session) {
+	var body struct {
+		MAC     string `json:"mac"`
+		Blocked bool   `json:"blocked"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.proxyWrite(w, r, ipc.MethodBlockClient, body)
+}
+
 func (s *Server) handleLabelClient(w http.ResponseWriter, r *http.Request, _ session) {
 	var body struct {
 		MAC   string `json:"mac"`

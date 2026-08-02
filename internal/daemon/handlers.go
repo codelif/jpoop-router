@@ -41,6 +41,7 @@ func (d *Daemon) registerHandlers() {
 	s.Handle(ipc.MethodCaptiveLogin, d.handleCaptiveLogin)
 
 	s.Handle(ipc.MethodLabelClient, d.handleLabelClient)
+	s.Handle(ipc.MethodBlockClient, d.handleBlockClient)
 
 	s.Handle(ipc.MethodAuthVerify, d.handleAuthVerify)
 	s.Handle(ipc.MethodAuthSetPass, d.handleSetPassword)
@@ -350,6 +351,35 @@ func (d *Daemon) handleLabelClient(ctx context.Context, call *ipc.Call) (any, er
 		return nil, asInvalid(err)
 	}
 	return nil, nil
+}
+
+// handleBlockClient denies or restores a device's access beyond the router.
+//
+// The packet filter reads the blocked list while rendering its ruleset and the
+// ruleset digest covers it, so re-applying is what makes the change take
+// effect — there is no separate path that pushes a single address, and so no
+// way for the kernel and the database to drift apart.
+func (d *Daemon) handleBlockClient(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		MAC     string `json:"mac"`
+		Blocked bool   `json:"blocked"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	if err := d.store.BlockClient(ctx, params.MAC, params.Blocked, call.Actor()); err != nil {
+		return nil, asInvalid(err)
+	}
+
+	// Apply now rather than waiting for the next health cycle: an operator
+	// blocking a device expects it off the network, not off it within thirty
+	// seconds.
+	if err := d.supervisor.ReapplyRuleset(ctx); err != nil {
+		d.log.Error("applying the ruleset after a block change", "error", err)
+		return nil, ipc.Errorf(ipc.CodeUnavailable,
+			"the device was recorded but the packet filter could not be updated")
+	}
+	return map[string]bool{"ok": true}, nil
 }
 
 // --- authentication methods -------------------------------------------------
