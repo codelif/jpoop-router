@@ -1,0 +1,66 @@
+[Unit]
+Description=Router control plane
+Documentation=file:///usr/share/doc/pi-router/architecture.md
+Wants=network.target
+After=network.target NetworkManager.service dbus.service
+# NetworkManager owns the interfaces this daemon reads and converges.
+Requires=dbus.service
+# A router that cannot start its control plane is a router nobody can fix
+# remotely, so keep retrying forever rather than entering a failed state.
+# (This directive lives in [Unit]; systemd ignores it under [Service].)
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/pi-router/routerd --config /etc/pi-router/router.toml
+Restart=always
+RestartSec=3s
+
+# This daemon is root by design: it manipulates netlink, nftables, systemd
+# units, and firmware. The sandboxing below removes everything it does *not*
+# need, so a flaw here is not automatically a whole-system compromise.
+User=root
+Group=root
+UMask=0077
+
+RuntimeDirectory=pi-router
+RuntimeDirectoryMode=0755
+StateDirectory=pi-router
+StateDirectoryMode=0700
+
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pi-router /var/backups/pi-router /etc/pi-router /run/pi-router
+ProtectHome=true
+PrivateTmp=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# Not ProtectKernelTunables: policy routing for the transparent proxy needs to
+# write /proc/sys/net.
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+
+# CAP_NET_ADMIN for netlink and nftables; CAP_NET_RAW for the connectivity
+# probe; CAP_SYS_ADMIN because dpkg-divert and firmware writes need it.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_SYS_BOOT
+
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @network-io
+SystemCallFilter=~@clock @cpu-emulation @debug @mount @obsolete @swap
+SystemCallErrorNumber=EPERM
+
+# The health loop can be waiting on a probe when a stop arrives; give it time
+# to unwind rather than killing it mid-transaction.
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

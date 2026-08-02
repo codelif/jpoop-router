@@ -1,0 +1,95 @@
+name: pi-router
+arch: arm64
+platform: linux
+version: ${VERSION}
+version_schema: none
+section: net
+priority: optional
+maintainer: Harsh Sharma <harsh@codelif.in>
+description: |
+  Router control plane, console, and administration tool.
+  Captive-portal authentication with credential rotation, transparent egress
+  with automatic fail-open, per-device traffic accounting, and a live web
+  console. Configuration is declarative; deployment is idempotent.
+homepage: https://github.com/codelif/pi-router
+license: MIT
+
+depends:
+  - network-manager
+  - nftables
+  - dnsmasq-base
+  - iproute2
+recommends:
+  # Only needed when egress.mode is "xray"; a direct-routing deployment has no
+  # use for it.
+  - xray
+
+contents:
+  - src: build/routerd
+    dst: /usr/lib/pi-router/routerd
+    file_info: { mode: 0755 }
+  - src: build/routerweb
+    dst: /usr/lib/pi-router/routerweb
+    file_info: { mode: 0755 }
+  # routerctl is on PATH because operators run it; the daemons are not.
+  - src: build/routerctl
+    dst: /usr/bin/routerctl
+    file_info: { mode: 0755 }
+
+  - src: packaging/systemd/routerd.service
+    dst: /lib/systemd/system/routerd.service
+  - src: packaging/systemd/routerweb.service
+    dst: /lib/systemd/system/routerweb.service
+  - src: packaging/systemd/pi-router-firmware-rollback.service
+    dst: /lib/systemd/system/pi-router-firmware-rollback.service
+  - src: packaging/systemd/pi-router-firmware-rollback.timer
+    dst: /lib/systemd/system/pi-router-firmware-rollback.timer
+
+  - src: packaging/sysusers.d/pi-router.conf
+    dst: /usr/lib/sysusers.d/pi-router.conf
+  - src: packaging/tmpfiles.d/pi-router.conf
+    dst: /usr/lib/tmpfiles.d/pi-router.conf
+
+  # The example is documentation, not configuration: it is never installed as
+  # the live file, so an upgrade cannot overwrite a working deployment with a
+  # placeholder.
+  - src: deploy/site.example.toml
+    dst: /usr/share/doc/pi-router/site.example.toml
+  - src: docs/architecture.md
+    dst: /usr/share/doc/pi-router/architecture.md
+  - src: docs/firmware-in-5ghz.md
+    dst: /usr/share/doc/pi-router/firmware-in-5ghz.md
+  - src: docs/operations.md
+    dst: /usr/share/doc/pi-router/operations.md
+  - src: docs/security.md
+    dst: /usr/share/doc/pi-router/security.md
+
+  # Marked as a config file so dpkg preserves local edits across upgrades and
+  # prompts rather than silently replacing a working router's configuration.
+  - src: deploy/site.example.toml
+    dst: /etc/pi-router/router.toml
+    type: config|noreplace
+    file_info:
+      mode: 0640
+      owner: root
+      group: root
+
+  - dst: /var/lib/pi-router
+    type: dir
+    file_info: { mode: 0700, owner: root, group: root }
+  - dst: /var/backups/pi-router
+    type: dir
+    file_info: { mode: 0700, owner: root, group: root }
+  - dst: /usr/share/pi-router/firmware
+    type: dir
+    file_info: { mode: 0755, owner: root, group: root }
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh
+  postremove: packaging/scripts/postremove.sh
+
+deb:
+  triggers:
+    interest_noawait:
+      - /lib/systemd/system

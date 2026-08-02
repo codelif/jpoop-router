@@ -1,0 +1,17 @@
+[Unit]
+Description=Check unconfirmed wireless firmware after boot
+Documentation=file:///usr/share/doc/pi-router/firmware-in-5ghz.md
+
+[Timer]
+# Three minutes gives the kernel, the firmware, the supplicant, and DHCP time
+# to complete on a cold boot. Checking sooner would revert firmware that was
+# about to work.
+OnBootSec=3min
+AccuracySec=5s
+Unit=pi-router-firmware-rollback.service
+
+[Install]
+# This timer is enabled only while a firmware change awaits confirmation, and
+# `routerctl firmware confirm` disables it again. It is not enabled by the
+# package.
+WantedBy=timers.target

@@ -1,0 +1,23 @@
+[Unit]
+Description=Revert unconfirmed wireless firmware
+Documentation=file:///usr/share/doc/pi-router/firmware-in-5ghz.md
+# Deliberately ordered before the control plane and independent of it: if the
+# firmware change broke the radio, the daemon may be unable to start, and this
+# check must run anyway. That is the entire point of it.
+DefaultDependencies=no
+After=local-fs.target sysinit.target
+Before=routerd.service
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+# Confirms the change if the uplink came back, or restores the previous
+# firmware and reboots if it did not. Waits for association internally, so the
+# timeout must exceed that window.
+ExecStart=/usr/bin/routerctl --config /etc/pi-router/router.toml firmware check
+TimeoutStartSec=180s
+RemainAfterExit=no
+
+# Failing here must not block boot: a router that will not boot is worse than
+# one running unconfirmed firmware, and the operator can still intervene.
+SuccessExitStatus=0 1

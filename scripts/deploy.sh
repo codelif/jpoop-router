@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+#
+# Install a built .deb on the router and verify it came back healthy.
+#
+# The router is usually reached over the very network it is about to
+# reconfigure, so this script is built around one rule: never leave the router
+# in a state nobody can reach. It records what was installed before, verifies
+# afterwards, and puts the previous version back if verification fails.
+set -euo pipefail
+
+HOST="${1:?usage: deploy.sh <ssh-host> <dist-dir> <version>}"
+DIST="${2:?}"
+VERSION="${3:?}"
+
+SSH_OPTS=(-o ConnectTimeout=10 -o BatchMode=yes)
+REMOTE_DIR=/var/cache/pi-router-deploy
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m==>\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[1;31m==>\033[0m %s\n' "$*" >&2; exit 1; }
+
+package=$(ls -1 "$DIST"/pi-router_*.deb 2>/dev/null | tail -1) \
+	|| die "no package found in $DIST; run make deb"
+[[ -n "$package" ]] || die "no package found in $DIST; run make deb"
+
+say "Deploying $(basename "$package") to $HOST"
+
+# --- pre-flight ------------------------------------------------------------
+
+ssh "${SSH_OPTS[@]}" "$HOST" true \
+	|| die "cannot reach $HOST over ssh"
+
+# Record what is installed now, so rollback has something to go back to.
+previous=$(ssh "${SSH_OPTS[@]}" "$HOST" \
+	"dpkg-query -W -f='\${Version}' pi-router 2>/dev/null || true")
+
+if [[ -n "$previous" ]]; then
+	say "Currently installed: $previous"
+else
+	say "No existing installation; this is a first install"
+fi
+
+# --- transfer --------------------------------------------------------------
+
+ssh "${SSH_OPTS[@]}" "$HOST" "sudo mkdir -p $REMOTE_DIR && sudo chown \$(id -u) $REMOTE_DIR"
+scp "${SSH_OPTS[@]}" -q "$package" "$HOST:$REMOTE_DIR/"
+remote_package="$REMOTE_DIR/$(basename "$package")"
+
+# Keep the outgoing package so a rollback does not need this workstation.
+if [[ -n "$previous" ]]; then
+	ssh "${SSH_OPTS[@]}" "$HOST" \
+		"sudo cp -n $REMOTE_DIR/pi-router_${previous}_arm64.deb $REMOTE_DIR/rollback.deb 2>/dev/null || true"
+fi
+
+# --- install ---------------------------------------------------------------
+
+say "Installing"
+ssh "${SSH_OPTS[@]}" "$HOST" "sudo apt-get install -y --allow-downgrades $remote_package" \
+	|| die "installation failed; the previous version is still in place"
+
+# --- verify ----------------------------------------------------------------
+#
+# A package that installs cleanly can still be broken: the point of verifying
+# is to catch a daemon that starts and immediately fails, or a console that
+# never binds.
+
+say "Verifying"
+healthy=false
+
+for attempt in $(seq 1 20); do
+	sleep 3
+
+	if ! ssh "${SSH_OPTS[@]}" "$HOST" "systemctl is-active --quiet routerd"; then
+		continue
+	fi
+	if ! ssh "${SSH_OPTS[@]}" "$HOST" "systemctl is-active --quiet routerweb"; then
+		continue
+	fi
+	# The console answering means the whole chain works: TLS is up, the socket
+	# is bound, and the daemon is responding on it.
+	if ssh "${SSH_OPTS[@]}" "$HOST" \
+		"curl -fsS --max-time 5 --insecure https://127.0.0.1/api/health >/dev/null 2>&1 || \
+		 curl -fsS --max-time 5 --insecure https://\$(hostname -I | awk '{print \$1}')/api/health >/dev/null 2>&1"; then
+		healthy=true
+		break
+	fi
+	printf '  attempt %d/20\n' "$attempt"
+done
+
+if [[ "$healthy" != true ]]; then
+	warn "The router did not come back healthy."
+	ssh "${SSH_OPTS[@]}" "$HOST" \
+		"sudo journalctl -u routerd -u routerweb -n 40 --no-pager" || true
+
+	if [[ -z "$previous" ]]; then
+		die "This was a first install, so there is nothing to roll back to. \
+Fix the configuration and re-run, or remove the package."
+	fi
+
+	warn "Rolling back to $previous"
+	if ssh "${SSH_OPTS[@]}" "$HOST" \
+		"sudo apt-get install -y --allow-downgrades $REMOTE_DIR/pi-router_${previous}_arm64.deb"; then
+		die "Rolled back to $previous. The router should be reachable again."
+	fi
+	die "Rollback also failed. The router needs attention: \
+ssh $HOST and check 'systemctl status routerd'."
+fi
+
+say "Healthy"
+
+# --- summary ---------------------------------------------------------------
+
+ssh "${SSH_OPTS[@]}" "$HOST" "sudo routerctl status" || true
+
+# Firmware and network convergence are deliberately NOT run here. Both can
+# disconnect the router, and a deploy should be a boring, repeatable step.
+if ssh "${SSH_OPTS[@]}" "$HOST" \
+	"sudo routerctl converge --dry-run 2>/dev/null | grep -q 'would apply'"; then
+	echo
+	warn "The running configuration has drifted from site.toml."
+	warn "Review it with:  make converge-check"
+	warn "Apply it with:   make converge"
+fi
+
+echo
+say "Deployed $VERSION to $HOST"

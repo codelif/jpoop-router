@@ -1,0 +1,125 @@
+#!/bin/sh
+# Post-install: create the console account, prepare state, and start services.
+#
+# Written to be safe on both a first install and an upgrade, because dpkg runs
+# it for both and there is no reliable way to reconstruct which one happened
+# once something has already been created.
+set -e
+
+SERVICES="routerd.service routerweb.service"
+
+systemd_available() {
+	[ -d /run/systemd/system ]
+}
+
+# --- accounts and directories ----------------------------------------------
+
+if command -v systemd-sysusers >/dev/null 2>&1; then
+	systemd-sysusers /usr/lib/sysusers.d/pi-router.conf || true
+elif ! getent passwd pi-router-web >/dev/null 2>&1; then
+	# A system without systemd-sysusers still needs the account, or the
+	# control socket has no uid to authorise and the console cannot connect.
+	adduser --system --no-create-home --group \
+		--home /nonexistent --shell /usr/sbin/nologin \
+		pi-router-web >/dev/null 2>&1 || true
+fi
+
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+	systemd-tmpfiles --create /usr/lib/tmpfiles.d/pi-router.conf || true
+fi
+
+# These hold captive credentials and traffic history; tighten them even if
+# tmpfiles did not run.
+for directory in /var/lib/pi-router /var/backups/pi-router /etc/pi-router; do
+	[ -d "$directory" ] || mkdir -p "$directory"
+	chmod 0700 "$directory"
+	chown root:root "$directory"
+done
+
+# The configuration is read by the daemon only; the console never opens it.
+if [ -f /etc/pi-router/router.toml ]; then
+	chmod 0640 /etc/pi-router/router.toml
+	chown root:root /etc/pi-router/router.toml
+fi
+if [ -f /etc/pi-router/secrets.toml ]; then
+	chmod 0600 /etc/pi-router/secrets.toml
+	chown root:root /etc/pi-router/secrets.toml
+fi
+
+# --- TLS -------------------------------------------------------------------
+
+# Generate a self-signed certificate if none exists, so a fresh install serves
+# the console immediately rather than failing to start. An operator who wants
+# a private CA replaces these two files.
+if [ ! -f /etc/pi-router/tls.crt ] && command -v openssl >/dev/null 2>&1; then
+	listen=$(sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+		/etc/pi-router/router.toml 2>/dev/null | head -1)
+	host=${listen%:*}
+	[ -n "$host" ] || host=$(hostname -I 2>/dev/null | awk '{print $1}')
+	[ -n "$host" ] || host=127.0.0.1
+
+	openssl req -x509 -newkey rsa:2048 -nodes \
+		-keyout /etc/pi-router/tls.key \
+		-out /etc/pi-router/tls.crt \
+		-days 3650 \
+		-subj "/CN=$(hostname)" \
+		-addext "subjectAltName=IP:${host},DNS:$(hostname)" \
+		>/dev/null 2>&1 || true
+
+	if [ -f /etc/pi-router/tls.key ]; then
+		chmod 0640 /etc/pi-router/tls.key
+		chown root:pi-router-web /etc/pi-router/tls.key 2>/dev/null || \
+			chmod 0644 /etc/pi-router/tls.key
+		chmod 0644 /etc/pi-router/tls.crt
+		echo "pi-router: generated a self-signed certificate for the console."
+	fi
+fi
+
+# The console reads the certificate and key but nothing else in /etc/pi-router.
+if [ -f /etc/pi-router/tls.key ] && getent group pi-router-web >/dev/null 2>&1; then
+	chown root:pi-router-web /etc/pi-router/tls.key || true
+	chmod 0640 /etc/pi-router/tls.key || true
+	# The directory must be traversable for the console to open the key at all.
+	chmod 0710 /etc/pi-router
+	chown root:pi-router-web /etc/pi-router || true
+fi
+
+# --- services --------------------------------------------------------------
+
+if systemd_available; then
+	systemctl daemon-reload || true
+
+	# Enable on first install only. An upgrade must not re-enable services an
+	# operator deliberately disabled.
+	if [ ! -e /var/lib/pi-router/.installed ]; then
+		systemctl enable $SERVICES >/dev/null 2>&1 || true
+		: > /var/lib/pi-router/.installed
+		chmod 0600 /var/lib/pi-router/.installed
+	fi
+
+	# Restart rather than start: on an upgrade the old binaries are running.
+	for service in $SERVICES; do
+		if systemctl is-enabled "$service" >/dev/null 2>&1; then
+			systemctl restart "$service" >/dev/null 2>&1 || true
+		fi
+	done
+fi
+
+# --- first-run guidance ----------------------------------------------------
+
+if ! grep -q '^[[:space:]]*expected_ip' /etc/pi-router/router.toml 2>/dev/null || \
+   grep -q 'tunnel.example.net' /etc/pi-router/router.toml 2>/dev/null; then
+	cat <<'GUIDE'
+
+pi-router is installed but still holds the example configuration.
+
+  1. Edit /etc/pi-router/router.toml for this site.
+  2. Create /etc/pi-router/secrets.toml (mode 0600) with the referenced secrets.
+  3. Validate:  sudo routerctl check
+  4. Apply:     sudo routerctl converge
+  5. Sign in:   the initial password is in `journalctl -u routerd`.
+
+GUIDE
+fi
+
+exit 0
