@@ -19,9 +19,13 @@ say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m==>\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31m==>\033[0m %s\n' "$*" >&2; exit 1; }
 
-package=$(ls -1 "$DIST"/pi-router_*.deb 2>/dev/null | tail -1) \
-	|| die "no package found in $DIST; run make deb"
-[[ -n "$package" ]] || die "no package found in $DIST; run make deb"
+# Name the package rather than picking the newest-looking one. Globbing and
+# taking the last match sorts "0.1.0-10-gabc_arm64.deb" *before*
+# "0.1.0_arm64.deb", because '-' precedes '_' — so a release build left in
+# dist/ would be deployed in place of the version that was just built, and the
+# deploy would report success having shipped something else entirely.
+package="$DIST/pi-router_${VERSION}_arm64.deb"
+[[ -f "$package" ]] || die "no package for $VERSION in $DIST; run make deb"
 
 say "Deploying $(basename "$package") to $HOST"
 
