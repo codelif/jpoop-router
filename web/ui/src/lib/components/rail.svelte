@@ -33,7 +33,7 @@
     </span>
   </div>
 
-  <ul class="flex-1 py-3">
+  <ul class="min-h-0 flex-1 overflow-y-auto py-3">
     {#each sections as section (section.id)}
       <li>
         <button

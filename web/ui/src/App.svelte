@@ -228,7 +228,7 @@
   </div>
 
   <Sheet.Root bind:open={navOpen}>
-    <Sheet.Content side="left" class="w-[240px] p-0">
+    <Sheet.Content side="left" class="w-[240px]! max-w-[calc(100vw-2rem)]! p-0">
       <Sheet.Header class="sr-only">
         <Sheet.Title>Sections</Sheet.Title>
       </Sheet.Header>
@@ -238,7 +238,7 @@
         router={snapshot?.router ?? {}}
         {connection}
         sections={SECTIONS}
-        class="flex w-full border-r-0"
+        class="flex h-full min-h-0 w-full border-r-0"
       />
     </Sheet.Content>
   </Sheet.Root>
