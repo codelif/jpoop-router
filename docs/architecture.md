@@ -146,12 +146,13 @@ inode-based watch on the first update.
 
 ### Per-device accounting
 
-Two nftables dynamic sets in the forward hook, one keyed on source address and
-one on destination, give exact per-device byte counts for free — the kernel
-already sees every forwarded packet. Sets carrying a counter statement, not
-maps to a counter datatype: the latter reads more naturally and the kernel
-rejects it outright. Counters are keyed by address; the database is
-keyed by MAC, because addresses churn while devices do not.
+Two nftables dynamic sets, one keyed on source address in prerouting and one on
+destination in postrouting, give per-device byte counts for both forwarded and
+locally proxied traffic. Router-local and DHCP traffic is excluded. Sets carry
+a counter statement rather than mapping to a counter datatype: the latter reads
+more naturally and the kernel rejects it outright. Counters are keyed by
+address; the database is keyed by MAC, because addresses churn while devices do
+not.
 
 A counter that moves backwards means the ruleset was reloaded (which happens on
 every egress mode change), not that traffic was negative, so the sample is

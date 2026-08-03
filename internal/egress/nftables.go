@@ -136,35 +136,36 @@ func RenderRuleset(cfg *config.Config, tunnelling bool, blocked []string) string
 	fmt.Fprintf(&b, "    udp dport %d counter drop\n", xray.DNSPort)
 	b.WriteString("  }\n")
 
-	// Blocking sits ahead of accounting, and ahead of interception, so a
-	// blocked device is denied before its packets are counted or handed to the
-	// proxy.
-	//
-	// Only the ingress direction is matched, and only on source. At the
-	// forward hook the ethernet header is still the one the router received,
-	// so `ether daddr` there is the router's own address rather than the
-	// destination client's — a rule matching it would never fire for the
-	// device it names. Dropping what the device sends is enough regardless:
-	// nothing goes out, so nothing comes back.
-	//
-	// Forward-only, so DHCP and DNS to the router still answer. A blocked
-	// device keeps its lease and fails to reach anything, rather than
-	// appearing to have fallen off the network entirely — which is the
-	// difference between a diagnosable state and a mysterious one.
+	// Blocking runs immediately before interception. TPROXY routes packets to
+	// a local socket, so a forward-hook rule would never see or block them.
+	// Router-local traffic and DHCP remain available: a blocked device keeps
+	// its lease and can reach the console, but cannot reach beyond the router.
 	b.WriteString("  chain blocking {\n")
-	b.WriteString("    type filter hook forward priority filter - 20; policy accept;\n")
-	fmt.Fprintf(&b, "    iifname \"%s\" ether saddr @blocked counter drop\n", downstream)
+	b.WriteString("    type filter hook prerouting priority mangle - 10; policy accept;\n")
+	fmt.Fprintf(&b, "    iifname != \"%s\" return\n", downstream)
+	b.WriteString("    fib daddr type local return\n")
+	b.WriteString("    ip daddr 255.255.255.255 udp sport 68 udp dport 67 return\n")
+	b.WriteString("    ether saddr @blocked counter drop\n")
 	b.WriteString("  }\n")
 
-	// Accounting runs in the forward hook, where every routed packet passes
-	// exactly once in each direction. Counting in prerouting would also catch
-	// traffic addressed to the router itself.
-	b.WriteString("  chain accounting {\n")
-	b.WriteString("    type filter hook forward priority filter - 10; policy accept;\n")
-	fmt.Fprintf(&b, "    iifname \"%s\" update @%s { ip saddr }\n",
-		downstream, telemetry.SetClientUpload)
-	fmt.Fprintf(&b, "    oifname \"%s\" update @%s { ip daddr }\n",
-		downstream, telemetry.SetClientDownload)
+	// TPROXY traffic is locally delivered rather than forwarded. Count client
+	// ingress after interception and egress just before it leaves for the LAN,
+	// covering both native forwarding and the local proxy path exactly once.
+	// Excluding the router address and DHCP preserves the metric's existing
+	// meaning: traffic beyond the router, not console and lease traffic.
+	b.WriteString("  chain accounting_upload {\n")
+	b.WriteString("    type filter hook prerouting priority filter - 10; policy accept;\n")
+	fmt.Fprintf(&b, "    iifname != \"%s\" return\n", downstream)
+	b.WriteString("    fib daddr type local return\n")
+	b.WriteString("    ip daddr 255.255.255.255 udp sport 68 udp dport 67 return\n")
+	fmt.Fprintf(&b, "    update @%s { ip saddr }\n", telemetry.SetClientUpload)
+	b.WriteString("  }\n")
+
+	b.WriteString("  chain accounting_download {\n")
+	b.WriteString("    type filter hook postrouting priority filter - 10; policy accept;\n")
+	fmt.Fprintf(&b, "    oifname != \"%s\" return\n", downstream)
+	b.WriteString("    fib saddr type local return\n")
+	fmt.Fprintf(&b, "    update @%s { ip daddr }\n", telemetry.SetClientDownload)
 	b.WriteString("  }\n")
 
 	if tunnelling {
@@ -186,6 +187,7 @@ func RenderRuleset(cfg *config.Config, tunnelling bool, blocked []string) string
 		b.WriteString("  chain tproxy_prerouting {\n")
 		b.WriteString("    type filter hook prerouting priority mangle; policy accept;\n")
 		fmt.Fprintf(&b, "    iifname != \"%s\" return\n", downstream)
+		b.WriteString("    fib daddr type local return\n")
 
 		// DNS is already redirected above; it must not also be tproxied.
 		b.WriteString("    meta l4proto { tcp, udp } th dport 53 counter return\n")

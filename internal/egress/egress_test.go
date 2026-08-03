@@ -110,6 +110,42 @@ func TestRenderRulesetNative(t *testing.T) {
 	}
 }
 
+func TestClientPolicyCoversTransparentProxyTraffic(t *testing.T) {
+	ruleset := RenderRuleset(testConfig(t), true, []string{"aa:bb:cc:dd:ee:ff"})
+
+	for _, want := range []string{
+		"type filter hook prerouting priority mangle - 10",
+		"fib daddr type local return",
+		"ip daddr 255.255.255.255 udp sport 68 udp dport 67 return",
+		"ether saddr @blocked counter drop",
+		"type filter hook prerouting priority filter - 10",
+		"update @client_upload { ip saddr }",
+		"type filter hook postrouting priority filter - 10",
+		"fib saddr type local return",
+		"update @client_download { ip daddr }",
+	} {
+		if !strings.Contains(ruleset, want) {
+			t.Errorf("ruleset is missing %q:\n%s", want, ruleset)
+		}
+	}
+
+	// TPROXY traffic is routed to a local socket and never reaches forward.
+	// Blocking and accounting must therefore use hooks on both the forwarded
+	// and locally delivered paths.
+	if strings.Contains(ruleset, "hook forward") {
+		t.Errorf("client policy still relies on the forward hook:\n%s", ruleset)
+	}
+	if strings.Contains(ruleset, "\n    udp sport 68 udp dport 67 return") {
+		t.Errorf("DHCP exception is not restricted to broadcast:\n%s", ruleset)
+	}
+	if !strings.Contains(ruleset, "  chain tproxy_prerouting {\n"+
+		"    type filter hook prerouting priority mangle; policy accept;\n"+
+		"    iifname != \"eth0\" return\n"+
+		"    fib daddr type local return\n") {
+		t.Errorf("TPROXY does not exclude router-local destinations:\n%s", ruleset)
+	}
+}
+
 func TestRenderRulesetRespectsBlockQUIC(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Egress.Xray.BlockQUIC = false
