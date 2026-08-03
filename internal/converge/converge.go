@@ -135,6 +135,12 @@ func (c *Converger) Run(ctx context.Context) (*Plan, error) {
 	if err := c.convergeDownstream(ctx, plan); err != nil {
 		return plan, err
 	}
+	// After the LAN profile, because the resolver this configures is the one
+	// NetworkManager runs for it, and before the relay, because restarting
+	// that resolver briefly interrupts nothing the relay depends on.
+	if err := c.convergeDNSCache(ctx, plan); err != nil {
+		return plan, err
+	}
 	if err := c.convergeRelay(ctx, plan); err != nil {
 		return plan, err
 	}
@@ -142,9 +148,20 @@ func (c *Converger) Run(ctx context.Context) (*Plan, error) {
 	if err := c.convergeTime(ctx, plan); err != nil {
 		return plan, err
 	}
-	// The uplink comes last, and deliberately so: it is the only step that can
-	// disconnect the machine running the deploy.
+	// Nothing else depends on these, and nothing here can take the network
+	// down, so they sit before the one step that can.
+	if err := c.convergeTuning(ctx, plan); err != nil {
+		return plan, err
+	}
+	// The uplink comes last of the things that change the system, and
+	// deliberately so: it is the only step that can disconnect the machine
+	// running the deploy.
 	if err := c.convergeUplink(ctx, plan); err != nil {
+		return plan, err
+	}
+	// After everything, because it exists to make the daemon read what
+	// everything else just wrote.
+	if err := c.convergeDaemon(ctx, plan); err != nil {
 		return plan, err
 	}
 	return plan, nil

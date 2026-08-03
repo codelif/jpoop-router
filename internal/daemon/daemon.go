@@ -147,6 +147,17 @@ func New(ctx context.Context, opts Options) (*Daemon, error) {
 		lastBlocked = macs
 		return macs
 	}
+
+	// The tunnel's own server and the relay host, joined to the bypass set so
+	// client traffic aimed at them does not travel through the tunnel that
+	// terminates there — a pointless extra encrypt and round trip to reach a
+	// host this router can already see directly, and a loop if the tunnel ever
+	// dials itself.
+	exits := newExitResolver(logger,
+		opts.Config.Egress.Xray.Server,
+		opts.Config.Remote.Relay.Host,
+	)
+	d.egress.TunnelExits = exits.Addresses
 	d.supervisor = health.New(health.Options{
 		Config:   opts.Config,
 		Store:    database,

@@ -12,8 +12,32 @@ HOST="${1:?usage: deploy.sh <ssh-host> <dist-dir> <version>}"
 DIST="${2:?}"
 VERSION="${3:?}"
 
-SSH_OPTS=(-o ConnectTimeout=10 -o BatchMode=yes)
+# One connection for the whole deploy.
+#
+# This script talks to the router around thirty times, and every one of those
+# was a full TCP handshake, key exchange, and authentication — a fifth of a
+# second each over a wireless hop, spent to run commands that take
+# milliseconds. Multiplexing opens the connection once and runs the rest as
+# channels on it.
+#
+# The control socket lives in a directory made here rather than in ~/.ssh, so
+# nothing is left behind in the operator's configuration, and it is closed
+# explicitly on exit rather than left to ControlPersist.
+CONTROL_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pi-router-deploy.XXXXXX")
+SSH_OPTS=(
+	-o ConnectTimeout=10
+	-o BatchMode=yes
+	-o ControlMaster=auto
+	-o ControlPath="$CONTROL_DIR/%C"
+	-o ControlPersist=60
+)
 REMOTE_DIR=/var/cache/pi-router-deploy
+
+cleanup() {
+	ssh "${SSH_OPTS[@]}" -O exit "$HOST" 2>/dev/null || true
+	rm -rf "$CONTROL_DIR"
+}
+trap cleanup EXIT
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m==>\033[0m %s\n' "$*" >&2; }
@@ -97,23 +121,31 @@ listen=$(ssh "${SSH_OPTS[@]}" "$HOST" \
 [[ -n "$listen" ]] || die "could not read web.listen from /etc/pi-router/router.toml"
 say "Console should answer on https://$listen"
 
+# One command per attempt, and the first one runs immediately.
+#
+# This loop used to sleep three seconds before looking, then ask three
+# separate questions over three separate connections. The services are
+# restarted by the package's own postinstall, so by the time apt has returned
+# they are usually already up — which made that first sleep three seconds
+# spent, every deploy, waiting for something that had already happened.
+#
+# The three checks are one remote command because they are one question:
+# either the console answers or the deploy is not finished. The unit checks
+# stay because they name which half is wrong when it does not.
 for attempt in $(seq 1 20); do
-	sleep 3
-
-	if ! ssh "${SSH_OPTS[@]}" "$HOST" "systemctl is-active --quiet routerd"; then
-		continue
-	fi
-	if ! ssh "${SSH_OPTS[@]}" "$HOST" "systemctl is-active --quiet routerweb"; then
-		continue
-	fi
-	# The console answering means the whole chain works: TLS is up, the socket
-	# is bound, and the daemon is responding on it.
-	if ssh "${SSH_OPTS[@]}" "$HOST" \
-		"curl -fsS --max-time 5 --insecure https://$listen/api/health >/dev/null 2>&1"; then
+	if ssh "${SSH_OPTS[@]}" "$HOST" "
+		systemctl is-active --quiet routerd || exit 1
+		systemctl is-active --quiet routerweb || exit 2
+		# The console answering means the whole chain works: TLS is up, the
+		# socket is bound, and the daemon is responding on it.
+		curl -fsS --max-time 5 --insecure https://$listen/api/health >/dev/null 2>&1 || exit 3
+	"; then
 		healthy=true
 		break
 	fi
+
 	printf '  attempt %d/20\n' "$attempt"
+	sleep 3
 done
 
 if [[ "$healthy" != true ]]; then

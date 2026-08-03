@@ -124,6 +124,70 @@ sudo routerctl egress direct
 
 Clients route directly and immediately. Then diagnose the tunnel at leisure.
 
+### Name resolution is slow
+
+`tuning.dns_cache` points the interception rules at the resolver
+NetworkManager already runs, instead of past it to the tunnel's own forwarder.
+Ask for the same name twice and compare:
+
+```bash
+for i in 1 2 3; do dig +tries=1 @192.168.50.1 www.wikipedia.org A | grep "Query time"; done
+```
+
+The first may be tens of milliseconds. The rest should be 0 or 1 ms. If they
+are not:
+
+```bash
+# Is the fragment there, and did the resolver restart to read it?
+sudo cat /etc/NetworkManager/dnsmasq-shared.d/pi-router-cache.conf
+sudo journalctl -u NetworkManager | grep -c "started, version"
+
+# Does the redirect point at :53 rather than :1053?
+sudo nft list chain ip pi_router dns_redirect
+```
+
+dnsmasq re-reads that directory only when it starts. `SIGHUP` clears its cache
+and reloads host files but not its configuration, so a fragment delivered by
+signal alone looks applied and is not; convergence restarts the process
+instead, and NetworkManager respawns it in well under a second.
+
+If clients can route but resolve nothing, the tunnel is down and
+`tuning.dns_fallback` is empty — the cache has one upstream and it is closed.
+Add resolvers this network can reach and converge.
+
+### Latency is fine until somebody downloads
+
+Measure it before changing anything:
+
+```bash
+scripts/bufferbloat.sh pi
+```
+
+It samples round-trip time to the relay host while idle and again under a real
+download, and reports the difference in p95 with a recommendation. Do not
+reach for a shaper on the strength of the qdisc counters: this router shows
+`backlog 0b 0p` and no AQM drops even while queueing badly, because the
+queues live in the wireless chip's firmware below the qdisc and in the campus
+access point above it. Neither is visible to `tc`.
+
+On this deployment the answer was +41 ms at p95, which is not worth 10-15% of
+a 54 Mbit link to fix.
+
+### `ssh` to the router feels slow to get a prompt
+
+Most of it is the interactive shell, not the network:
+
+```bash
+ssh pi 'time bash -c exit; time bash -lic exit'
+```
+
+Around 7 ms against 141 ms here — bash-completion, loaded on every interactive
+login. That is the operator's own shell configuration and this package does
+not touch it; trim `~/.bashrc` if it matters.
+
+The rest is the handshake, once per connection. `make` and `scripts/deploy.sh`
+already share one connection across all their commands.
+
 ### Every credential is exhausted
 
 ```bash
@@ -331,6 +395,10 @@ be watching.
 | `/etc/pi-router/tls.{crt,key}` | console certificate |
 | `/etc/pi-router/relay_ed25519` | reverse relay key — `0640 root:pi-router-relay` |
 | `/etc/pi-router/relay_known_hosts` | the relay host's pinned key |
+| `/etc/ssh/sshd_config.d/60-pi-router.conf` | keepalives on the router's own sshd |
+| `/etc/sysctl.d/60-pi-router.conf` | rendered from `[tuning]` |
+| `/etc/systemd/system/pi-router-tuning.service` | pins the CPU governor |
+| `/etc/NetworkManager/dnsmasq-shared.d/pi-router-cache.conf` | the LAN resolver's cache |
 | `/var/lib/pi-router/router.db` | credentials, usage, events, sessions |
 | `/var/backups/pi-router/database/` | database backups |
 | `/run/pi-router/control.sock` | the control socket |

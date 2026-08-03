@@ -38,7 +38,6 @@ type xrayInbound struct {
 	Protocol       string          `json:"protocol"`
 	Settings       any             `json:"settings"`
 	StreamSettings *xrayStreamOpts `json:"streamSettings,omitempty"`
-	Sniffing       *xraySniffing   `json:"sniffing,omitempty"`
 }
 
 type xraySocksSettings struct {
@@ -59,12 +58,6 @@ type xrayStreamOpts struct {
 
 type xraySockopt struct {
 	TProxy string `json:"tproxy,omitempty"`
-}
-
-type xraySniffing struct {
-	Enabled      bool     `json:"enabled"`
-	DestOverride []string `json:"destOverride"`
-	RouteOnly    bool     `json:"routeOnly"`
 }
 
 type xrayOutbound struct {
@@ -169,14 +162,18 @@ func (c *Converger) renderXray() ([]byte, error) {
 				StreamSettings: &xrayStreamOpts{
 					Sockopt: &xraySockopt{TProxy: "tproxy"},
 				},
-				Sniffing: &xraySniffing{
-					Enabled:      true,
-					DestOverride: []string{"http", "tls", "quic"},
-					// routeOnly keeps the original destination address for
-					// the connection while still using the sniffed name for
-					// routing decisions.
-					RouteOnly: true,
-				},
+				// No sniffing. It was here to recover the destination name
+				// for routing decisions, and this configuration makes none:
+				// the single routing rule below matches on inboundTag alone
+				// and sends everything to the tunnel, so a sniffed name has
+				// nowhere to be consulted. What it did cost was reading the
+				// first payload of every connection before dialling.
+				//
+				// A configuration that grows per-destination routing rules
+				// will need it back, and will need `routeOnly` with it —
+				// without that, the sniffed name replaces the original
+				// destination address rather than merely informing the
+				// choice.
 			},
 			{
 				Tag:      "dns-in",

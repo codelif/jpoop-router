@@ -226,6 +226,46 @@ servers     = ["time.cloudflare.com", "time.google.com"]
 listen_base = 11123
 
 # ---------------------------------------------------------------------------
+# Tuning.
+#
+# Everything here is opt-in and off by default, because an upgrade must not
+# silently change how a working router clocks its CPU or resolves names.
+#
+# The DNS cache is the one worth enabling first. NetworkManager already runs a
+# resolver for the LAN, but the interception rules send client lookups past it
+# to the tunnel's own forwarder, which does not cache — so the same name asked
+# twice costs two round trips through the tunnel. Turning this on points the
+# redirect at that resolver instead and gives it the tunnel as its upstream.
+#
+# dns_fallback is a fail-open guarantee, not a convenience. Every path that
+# gives up on the tunnel stops it, which closes the resolver inbound; without a
+# second upstream, clients would route fine and resolve nothing. Lookups that
+# reach these are in the clear, which is the same trade native routing already
+# makes, and made only once the private path has failed.
+# ---------------------------------------------------------------------------
+[tuning]
+# "performance" pins the maximum clock. "ondemand" raises it only after it has
+# already seen demand, which on a router means almost every packet that matters
+# is processed during the ramp.
+cpu_governor = "performance"
+
+# "bbr" models bandwidth and round-trip time instead of treating loss as
+# congestion. That distinction matters on a wireless uplink, where frames are
+# lost for radio reasons and a loss-based algorithm answers by halving a window
+# that was never too large.
+congestion = "bbr"
+
+dns_cache      = true
+dns_cache_size = 10000
+dns_min_ttl    = "120s"
+# dns_fallback = ["192.0.2.53"]
+
+# Masked. Bluetooth shares a die with the wireless radio on a Raspberry Pi and
+# its coexistence arbitration costs airtime; avahi is mDNS chatter on both
+# interfaces.
+quiet_services = ["avahi-daemon.service", "bluetooth.service"]
+
+# ---------------------------------------------------------------------------
 # Paths. Defaults suit a package install; override only for testing.
 # ---------------------------------------------------------------------------
 [paths]

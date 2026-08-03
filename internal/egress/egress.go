@@ -51,6 +51,22 @@ type Controller struct {
 	// rather than a field because the list lives in the database, which this
 	// package does not and should not know about. Nil means none.
 	Blocked func() []string
+
+	// TunnelExits reports the addresses that must never be tunnelled because
+	// the tunnel itself terminates on them — its own server, and the relay
+	// host the console is reached through.
+	//
+	// A hook for the same reason Blocked is: the configuration names these by
+	// hostname, so producing an address means resolving one, and a resolver is
+	// not something a package that renders packet filters should own. It also
+	// changes without the configuration changing, which is precisely what the
+	// ruleset digest exists to notice.
+	//
+	// Sending client traffic to the tunnel's own exit through the tunnel is
+	// pointless work at best — an extra encrypt, an extra hop, and an extra
+	// round trip to reach a host the router can already see directly — and a
+	// loop at worst.
+	TunnelExits func() []string
 }
 
 // blockedMACs reads the hook, tolerating its absence.
@@ -61,13 +77,22 @@ func (c *Controller) blockedMACs() []string {
 	return c.Blocked()
 }
 
+// tunnelExits reads the hook, tolerating its absence.
+func (c *Controller) tunnelExits() []string {
+	if c.TunnelExits == nil {
+		return nil
+	}
+	return c.TunnelExits()
+}
+
 // Digest identifies the ruleset this controller would apply right now.
 //
-// Callers use this rather than RulesetDigest directly so the blocked list is
-// read from one place: a digest computed without it would not change when a
-// device is blocked, and the supervisor would never re-apply.
+// Callers use this rather than RulesetDigest directly so the hooks are read
+// from one place: a digest computed without them would not change when a
+// device is blocked or when the tunnel's server resolves to a new address, and
+// the supervisor would never re-apply.
 func (c *Controller) Digest(tunnelling bool) string {
-	return RulesetDigest(c.cfg, tunnelling, c.blockedMACs())
+	return RulesetDigest(c.cfg, tunnelling, c.blockedMACs(), c.tunnelExits())
 }
 
 // Runner executes a privileged command. Injected so tests can assert on the
@@ -148,7 +173,7 @@ func (c *Controller) Apply(ctx context.Context, mode Mode) error {
 
 // applyRuleset installs the nftables table atomically.
 func (c *Controller) applyRuleset(ctx context.Context, tunnelling bool) error {
-	ruleset := RenderRuleset(c.cfg, tunnelling, c.blockedMACs())
+	ruleset := RenderRuleset(c.cfg, tunnelling, c.blockedMACs(), c.tunnelExits())
 	if _, err := c.runner.Run(ctx, "nft", ruleset, "-f", "-"); err != nil {
 		return fmt.Errorf("egress: applying nftables ruleset: %w", err)
 	}

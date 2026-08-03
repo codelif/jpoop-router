@@ -115,6 +115,24 @@ if getent group pi-router >/dev/null 2>&1; then
 	chmod 0710 /etc/pi-router || true
 fi
 
+# --- sshd ------------------------------------------------------------------
+
+# The drop-in is inert until sshd re-reads its configuration, and sshd is how
+# this machine is reached — so it is validated first and the reload is never
+# allowed to fail the install. A router that rejects a package because its own
+# ssh configuration is unhappy is a router someone has to walk to.
+#
+# Reload, not restart: reload leaves established sessions alone, including the
+# one whoever is running this deploy is sitting in.
+if [ -f /etc/ssh/sshd_config.d/60-pi-router.conf ] && systemd_available; then
+	if command -v sshd >/dev/null 2>&1 && sshd -t 2>/dev/null; then
+		systemctl reload ssh >/dev/null 2>&1 || \
+			systemctl reload sshd >/dev/null 2>&1 || true
+	else
+		echo "pi-router: sshd rejected its configuration; leaving it unreloaded." >&2
+	fi
+fi
+
 # --- services --------------------------------------------------------------
 
 if systemd_available; then

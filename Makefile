@@ -41,6 +41,24 @@ BINARIES := routerd routerweb routerctl
 PI      ?= pi
 PI_SUDO ?= sudo
 
+# Every target below opens at least one connection, and some open several.
+# Sharing a master makes the second and later ones a channel on an existing
+# session rather than another handshake — which over a wireless hop is the
+# difference between a fifth of a second and none.
+#
+# ControlPersist keeps it warm between commands, so `make converge` right
+# after `make deploy` costs nothing to connect. The socket lives under the
+# build directory rather than ~/.ssh so this leaves nothing behind in the
+# operator's own configuration; `make clean` removes it with everything else.
+SSH_CONTROL := $(BUILD_DIR)/ssh
+SSH_MUX     := -o ControlMaster=auto -o ControlPath=$(SSH_CONTROL)/%C -o ControlPersist=120
+SSH         := ssh $(SSH_MUX)
+SCP         := scp $(SSH_MUX)
+
+.PHONY: ssh-control
+ssh-control:
+	@mkdir -p $(SSH_CONTROL) && chmod 700 $(SSH_CONTROL)
+
 .PHONY: help
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -123,26 +141,26 @@ deploy: deb ## Install the .deb on the router and verify it came back healthy
 	@scripts/deploy.sh "$(PI)" "$(DIST_DIR)" "$(VERSION)"
 
 .PHONY: converge
-converge: ## Apply site.toml to the router without reinstalling
+converge: ssh-control ## Apply site.toml to the router without reinstalling
 	@test -f site.toml || { echo "site.toml is missing; copy deploy/site.example.toml"; exit 1; }
-	scp -q site.toml secrets.toml $(PI):/tmp/
-	ssh -t $(PI) '$(PI_SUDO) install -m 0640 -o root -g pi-router /tmp/site.toml /etc/pi-router/router.toml && \
+	$(SCP) -q site.toml secrets.toml $(PI):/tmp/
+	$(SSH) -t $(PI) '$(PI_SUDO) install -m 0640 -o root -g pi-router /tmp/site.toml /etc/pi-router/router.toml && \
 		$(PI_SUDO) install -m 0600 -o root -g root /tmp/secrets.toml /etc/pi-router/secrets.toml && \
 		rm -f /tmp/site.toml /tmp/secrets.toml && \
 		$(PI_SUDO) routerctl converge'
 
 .PHONY: converge-check
-converge-check: ## Show what converge would change, without changing anything
-	scp -q site.toml $(PI):/tmp/site.toml
-	ssh -t $(PI) '$(PI_SUDO) routerctl converge --dry-run --config /tmp/site.toml; rm -f /tmp/site.toml'
+converge-check: ssh-control ## Show what converge would change, without changing anything
+	$(SCP) -q site.toml $(PI):/tmp/site.toml
+	$(SSH) -t $(PI) '$(PI_SUDO) routerctl converge --dry-run --config /tmp/site.toml; rm -f /tmp/site.toml'
 
 .PHONY: status
-status: ## Print the router's current status
-	ssh $(PI) '$(PI_SUDO) routerctl status'
+status: ssh-control ## Print the router's current status
+	$(SSH) $(PI) '$(PI_SUDO) routerctl status'
 
 .PHONY: logs
-logs: ## Follow the daemon logs on the router
-	ssh $(PI) '$(PI_SUDO) journalctl -u routerd -u routerweb -f -n 100'
+logs: ssh-control ## Follow the daemon logs on the router
+	$(SSH) $(PI) '$(PI_SUDO) journalctl -u routerd -u routerweb -f -n 100'
 
 .PHONY: rollback
 rollback: ## Reinstall the previously installed .deb on the router
@@ -162,20 +180,20 @@ vps-install: ## Install the relay host's half of remote access
 	@test -f deploy/vps/relay.env || \
 		{ echo "deploy/vps/relay.env is missing; copy relay.example.env"; exit 1; }
 	@$(MAKE) --no-print-directory vps-stage
-	ssh -t $(VPS) 'cd $(VPS_DIR) && $(VPS_SUDO) ./install.sh relay.env; \
+	$(SSH) -t $(VPS) 'cd $(VPS_DIR) && $(VPS_SUDO) ./install.sh relay.env; \
 		rm -rf $(VPS_DIR)'
 
 .PHONY: vps-status
 vps-status: ## Check the relay host end to end
 	@$(MAKE) --no-print-directory vps-stage
-	ssh -t $(VPS) 'cd $(VPS_DIR) && $(VPS_SUDO) ./status.sh; rm -rf $(VPS_DIR)'
+	$(SSH) -t $(VPS) 'cd $(VPS_DIR) && $(VPS_SUDO) ./status.sh; rm -rf $(VPS_DIR)'
 
 # relay.env carries a tunnel token path and a public key, not secrets — but it
 # still goes to a directory only its owner can read, and is removed after.
 .PHONY: vps-stage
-vps-stage:
-	ssh $(VPS) 'rm -rf $(VPS_DIR) && mkdir -m 0700 -p $(VPS_DIR)'
-	scp -q -r deploy/vps/. docs/remote-access.md $(VPS):$(VPS_DIR)/
+vps-stage: ssh-control
+	$(SSH) $(VPS) 'rm -rf $(VPS_DIR) && mkdir -m 0700 -p $(VPS_DIR)'
+	$(SCP) -q -r deploy/vps/. docs/remote-access.md $(VPS):$(VPS_DIR)/
 
 # --- development ------------------------------------------------------------
 

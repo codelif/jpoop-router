@@ -48,7 +48,7 @@ listen = "192.168.50.1:443"
 }
 
 func TestRenderRulesetTunnelled(t *testing.T) {
-	ruleset := RenderRuleset(testConfig(t), true, nil)
+	ruleset := RenderRuleset(testConfig(t), true, nil, nil)
 
 	// The table is replaced wholesale in one atomic apply. A partial ruleset
 	// would send clients into a listener that may not exist.
@@ -91,8 +91,98 @@ func TestRenderRulesetTunnelled(t *testing.T) {
 	}
 }
 
+// Where client DNS lands decides whether a cache exists at all. Pointed at the
+// tunnel's dokodemo-door inbound, every lookup — including one just made —
+// costs a round trip through the tunnel, because that inbound forwards and
+// forgets. Pointed at :53 it reaches the resolver NetworkManager already runs
+// on this address, which caches and forwards only its misses to that inbound.
+func TestDNSRedirectFollowsTheCache(t *testing.T) {
+	cfg := testConfig(t)
+
+	// Off by default, so an upgrade cannot silently change how an existing
+	// router resolves names.
+	if !strings.Contains(RenderRuleset(cfg, true, nil, nil), "redirect to :1053") {
+		t.Error("without tuning.dns_cache the redirect should still reach the tunnel inbound")
+	}
+
+	cfg.Tuning.DNSCache = true
+	cached := RenderRuleset(cfg, true, nil, nil)
+	if !strings.Contains(cached, "redirect to :53") {
+		t.Errorf("with the cache on, DNS must land on the caching resolver:\n%s", cached)
+	}
+	if strings.Contains(cached, "redirect to :1053") {
+		t.Errorf("redirecting past the cache defeats it entirely:\n%s", cached)
+	}
+}
+
+// Traffic to the host the tunnel terminates on must not go through the tunnel:
+// it is an extra encrypt and an extra round trip to reach a machine the router
+// can already see directly, and a loop if the tunnel ever dials itself.
+func TestTunnelExitsJoinTheBypassSet(t *testing.T) {
+	ruleset := RenderRuleset(testConfig(t), true, nil, []string{"140.245.4.242"})
+
+	if !strings.Contains(ruleset, "140.245.4.242") {
+		t.Errorf("the tunnel's exit should be bypassed:\n%s", ruleset)
+	}
+	// Inside the set, not as a rule of its own: the bypass return already
+	// precedes interception, and a second rule would be a second place to
+	// keep in step with it.
+	bypassSet := strings.Index(ruleset, "set bypass {")
+	exit := strings.Index(ruleset, "140.245.4.242")
+	if exit < bypassSet {
+		t.Errorf("the exit belongs in the bypass set:\n%s", ruleset)
+	}
+}
+
+// The set carries `flags interval` and the kernel refuses overlapping
+// elements. Since the table is applied as one atomic `nft -f`, one bad element
+// means no ruleset applies at all — the previous one silently stays while
+// convergence reports success.
+func TestBypassMergeCannotProduceOverlaps(t *testing.T) {
+	prefixes := []string{"10.0.0.0/8", "192.168.0.0/16"}
+
+	// The deployment this was written for has the tunnel server and the relay
+	// host on one machine, so both names resolve to the same address.
+	merged := mergeBypass(prefixes, []string{"140.245.4.242", "140.245.4.242"})
+	if got := strings.Count(strings.Join(merged, " "), "140.245.4.242"); got != 1 {
+		t.Errorf("duplicate exits must collapse to one element, got %d: %v", got, merged)
+	}
+
+	// A relay host on a private address is already inside a configured range.
+	merged = mergeBypass(prefixes, []string{"10.0.0.5"})
+	if len(merged) != len(prefixes) {
+		t.Errorf("an exit already covered by a prefix must not be added again: %v", merged)
+	}
+
+	// The set is typed ipv4_addr, so an AAAA answer belongs nowhere in it.
+	merged = mergeBypass(prefixes, []string{"2606:4700::1111", "not-an-address"})
+	if len(merged) != len(prefixes) {
+		t.Errorf("non-IPv4 exits must be dropped: %v", merged)
+	}
+}
+
+// The exits come from a resolver, which is free to answer in a different order
+// each time. Since the digest is a hash of the rendered ruleset, an unstable
+// order would look like a changed ruleset and re-apply the whole table every
+// cycle, for nothing.
+func TestBypassMergeIsOrderStable(t *testing.T) {
+	cfg := testConfig(t)
+	forwards := RulesetDigest(cfg, true, nil, []string{"140.245.4.242", "93.184.216.34"})
+	backwards := RulesetDigest(cfg, true, nil, []string{"93.184.216.34", "140.245.4.242"})
+
+	if forwards != backwards {
+		t.Errorf("digest depends on resolver ordering: %s vs %s", forwards, backwards)
+	}
+
+	// And it must still change when the addresses genuinely do, or a rebuilt
+	// tunnel server would never be picked up.
+	if moved := RulesetDigest(cfg, true, nil, []string{"140.245.4.243"}); moved == forwards {
+		t.Error("digest should change when an exit resolves elsewhere")
+	}
+}
+
 func TestRenderRulesetNative(t *testing.T) {
-	ruleset := RenderRuleset(testConfig(t), false, nil)
+	ruleset := RenderRuleset(testConfig(t), false, nil, nil)
 
 	// Native mode must contain no interception at all: this is the fail-open
 	// path, and any leftover rule would keep clients pointed at a proxy that
@@ -111,7 +201,7 @@ func TestRenderRulesetNative(t *testing.T) {
 }
 
 func TestClientPolicyCoversTransparentProxyTraffic(t *testing.T) {
-	ruleset := RenderRuleset(testConfig(t), true, []string{"aa:bb:cc:dd:ee:ff"})
+	ruleset := RenderRuleset(testConfig(t), true, []string{"aa:bb:cc:dd:ee:ff"}, nil)
 
 	for _, want := range []string{
 		"type filter hook prerouting priority mangle - 10",
@@ -150,7 +240,7 @@ func TestRenderRulesetRespectsBlockQUIC(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Egress.Xray.BlockQUIC = false
 
-	ruleset := RenderRuleset(cfg, true, nil)
+	ruleset := RenderRuleset(cfg, true, nil, nil)
 	if strings.Contains(ruleset, "udp dport 443") {
 		t.Error("QUIC should not be rejected when block_quic is disabled")
 	}
@@ -282,7 +372,7 @@ func TestRenderedRulesetIsAcceptedByNft(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ruleset := RenderRuleset(testConfig(t), tc.tunnelling, tc.blocked)
+			ruleset := RenderRuleset(testConfig(t), tc.tunnelling, tc.blocked, nil)
 
 			// --check parses and validates against the kernel's abilities
 			// without committing anything, so this needs no privileges and
@@ -343,7 +433,7 @@ func TestNTPRedirectIsRenderedForTunnelledTime(t *testing.T) {
 	// Both modes: the clock must resume syncing the moment the tunnel is back,
 	// without waiting for an egress mode change to rewrite the ruleset.
 	for _, tunnelling := range []bool{true, false} {
-		ruleset := RenderRuleset(cfg, tunnelling, nil)
+		ruleset := RenderRuleset(cfg, tunnelling, nil, nil)
 		for _, want := range []string{
 			"type nat hook output priority dstnat",
 			"ip daddr 127.0.0.2 udp dport 123 counter dnat to 127.0.0.1:11123",
@@ -358,7 +448,7 @@ func TestNTPRedirectIsRenderedForTunnelledTime(t *testing.T) {
 
 	// With the clock unmanaged, no opinion is asserted at all.
 	cfg.Time.Mode = config.TimeNone
-	if strings.Contains(RenderRuleset(cfg, true, nil), "ntp_output") {
+	if strings.Contains(RenderRuleset(cfg, true, nil, nil), "ntp_output") {
 		t.Error("no NTP chain should appear when time management is off")
 	}
 }
@@ -371,7 +461,7 @@ func TestProxyPortsAreClosedToEverythingButTheLAN(t *testing.T) {
 	cfg := testConfig(t)
 
 	for _, tunnelling := range []bool{true, false} {
-		ruleset := RenderRuleset(cfg, tunnelling, nil)
+		ruleset := RenderRuleset(cfg, tunnelling, nil, nil)
 
 		for _, want := range []string{
 			"type filter hook input priority filter",
@@ -404,7 +494,7 @@ func TestProxyPortsAreClosedToEverythingButTheLAN(t *testing.T) {
 // it out in the clear across the segment the tunnel exists to protect. It is
 // refused instead, as QUIC already is.
 func TestClientUDPIsRefusedRatherThanBlackHoled(t *testing.T) {
-	ruleset := RenderRuleset(testConfig(t), true, nil)
+	ruleset := RenderRuleset(testConfig(t), true, nil, nil)
 
 	if strings.Contains(ruleset, "meta l4proto udp counter tproxy") {
 		t.Error("UDP must not be tproxied: the kernel never delivers it")

@@ -144,6 +144,53 @@ The lease watch is on the *directory*, not the file: dnsmasq rewrites leases by
 writing a temporary file and renaming over the original, which destroys any
 inode-based watch on the first update.
 
+### Name resolution
+
+NetworkManager's `shared` mode already runs dnsmasq on the downstream address
+for DHCP and DNS, and dnsmasq already caches. For a long time nothing used
+that cache: the interception rules redirected client port 53 straight to the
+tunnel's own resolver inbound, which is a `dokodemo-door` — it forwards and
+forgets. The same name, asked five times in a row, measured 33, 43, 47, 34 and
+44 ms. Every one of those was a round trip through the tunnel to answer a
+question that had just been answered.
+
+With `tuning.dns_cache` the redirect lands on dnsmasq instead, and dnsmasq is
+given the tunnel's inbound as its upstream. A hit costs nothing; a miss still
+leaves encrypted. Redirecting rather than relying on clients to use the
+advertised resolver is what catches the ones that hardcode a public address —
+`redirect` rewrites the destination to the local address on the inbound
+interface, which is the address dnsmasq is bound to.
+
+The second upstream is not an optimisation. Every fail-open path in this
+router stops the tunnel, which closes that inbound; with only one upstream,
+clients would be able to route and unable to resolve, which they experience as
+no internet at all. `strict-order` makes the fallback reachable only after the
+private path has failed, and a stopped tunnel fails it immediately with a
+port-unreachable rather than a timeout.
+
+### Never tunnelling to the tunnel's own exit
+
+The addresses the tunnel terminates on — its server, and the relay host — are
+joined to the bypass set. Traffic sent through a tunnel to reach the machine
+that tunnel ends on pays an extra encrypt, an extra hop, and an extra round
+trip to arrive somewhere the router could already see directly; and if the
+tunnel ever dials itself, it loops.
+
+They cannot be resolved where the ruleset is rendered, because that function
+is pure and its output is hashed to decide whether to re-apply. So they arrive
+through a hook, exactly as the blocked-device list does, and the digest covers
+them — which means a server that resolves somewhere new is picked up on the
+next cycle without anything else changing. A failed lookup keeps the previous
+answer, because returning nothing would put the exit back inside the tunnel at
+the moment the network is already unwell.
+
+The bypass set carries `flags interval` and the kernel refuses overlapping
+elements. Since the table is applied as one atomic `nft -f`, one bad element
+means no ruleset applies at all while convergence reports success — so exits
+that duplicate each other, that fall inside a configured prefix, or that are
+not IPv4 are filtered out before rendering, and the result is sorted so a
+resolver answering in a different order does not look like a changed ruleset.
+
 ### Per-device accounting
 
 Two nftables dynamic sets, one keyed on source address in prerouting and one on

@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
+	"sort"
 	"strings"
 
 	"github.com/codelif/pi-router/internal/config"
@@ -26,7 +28,11 @@ const TableName = "pi_router"
 // Keyed on MAC rather than IP because a lease expiring would otherwise hand a
 // blocked device a working address, and because the client table is keyed that
 // way too — the operator blocks a device, not an address it happens to hold.
-func RenderRuleset(cfg *config.Config, tunnelling bool, blocked []string) string {
+//
+// exits are the resolved addresses of the tunnel's own server and the relay
+// host, joined to the bypass set. See Controller.TunnelExits for why they
+// arrive from outside rather than being resolved here.
+func RenderRuleset(cfg *config.Config, tunnelling bool, blocked, exits []string) string {
 	xray := cfg.Egress.Xray
 	downstream := cfg.Downstream.Interface
 	routerIP := cfg.Downstream.Address().String()
@@ -76,17 +82,19 @@ func RenderRuleset(cfg *config.Config, tunnelling bool, blocked []string) string
 	b.WriteString("  }\n")
 
 	if tunnelling {
+		elements := mergeBypass(xray.Bypass, exits)
+
 		b.WriteString("  set bypass {\n")
 		b.WriteString("    type ipv4_addr\n")
 		b.WriteString("    flags interval\n")
-		if len(xray.Bypass) > 0 {
+		if len(elements) > 0 {
 			b.WriteString("    elements = {\n")
-			for i, prefix := range xray.Bypass {
+			for i, element := range elements {
 				separator := ","
-				if i == len(xray.Bypass)-1 {
+				if i == len(elements)-1 {
 					separator = ""
 				}
-				fmt.Fprintf(&b, "      %s%s\n", prefix, separator)
+				fmt.Fprintf(&b, "      %s%s\n", element, separator)
 			}
 			b.WriteString("    }\n")
 		}
@@ -169,15 +177,31 @@ func RenderRuleset(cfg *config.Config, tunnelling bool, blocked []string) string
 	b.WriteString("  }\n")
 
 	if tunnelling {
-		// Redirect client DNS to the proxy's resolver. Without this, clients
-		// keep using the campus resolver and every name they look up leaks,
-		// regardless of the tunnel carrying their traffic.
+		// Redirect client DNS. Without this, clients that name a public
+		// resolver keep using it and every lookup leaks to the campus
+		// segment, regardless of the tunnel carrying their traffic.
+		//
+		// Where it points is the difference between a cache and a toll. The
+		// tunnel's own resolver inbound is a dokodemo-door: it forwards and
+		// forgets, so the same name asked twice costs two round trips. When
+		// the site has asked for a cache, the redirect lands on the resolver
+		// NetworkManager already runs on this address instead, which caches
+		// and forwards its own misses through that same inbound — see
+		// internal/converge/dns.go. A hit then costs nothing.
+		//
+		// `redirect` rewrites the destination to the local address on the
+		// inbound interface, which is the address that resolver is bound to,
+		// so a client insisting on 8.8.8.8 is served by the cache too.
+		resolverPort := xray.DNSPort
+		if cfg.Tuning.DNSCache {
+			resolverPort = 53
+		}
 		b.WriteString("  chain dns_redirect {\n")
 		b.WriteString("    type nat hook prerouting priority dstnat; policy accept;\n")
 		fmt.Fprintf(&b, "    iifname \"%s\" udp dport 53 counter redirect to :%d\n",
-			downstream, xray.DNSPort)
+			downstream, resolverPort)
 		fmt.Fprintf(&b, "    iifname \"%s\" tcp dport 53 counter redirect to :%d\n",
-			downstream, xray.DNSPort)
+			downstream, resolverPort)
 		b.WriteString("  }\n")
 
 		// Not "tproxy": nft reserves that word for the statement, and a chain
@@ -235,6 +259,64 @@ func RenderRuleset(cfg *config.Config, tunnelling bool, blocked []string) string
 	return b.String()
 }
 
+// mergeBypass folds the resolved tunnel exits into the configured prefixes.
+//
+// The set carries `flags interval`, and the kernel refuses an interval set
+// whose elements overlap. Because the whole table is applied as one atomic
+// `nft -f`, a single overlapping element does not produce a partial ruleset —
+// it produces none, leaving the previous one in place while convergence
+// reports having applied something. So three things are filtered here, and
+// each of them is a real case rather than a defensive one:
+//
+//   - Duplicates. On this deployment the tunnel server and the relay host are
+//     the same machine, so both names resolve to one address.
+//   - Addresses already covered by a configured prefix. A relay host on a
+//     private address sits inside the 10/8 or 172.16/12 entry that
+//     DefaultBypass already contains.
+//   - Anything that is not an IPv4 address. The set is typed ipv4_addr, so an
+//     AAAA answer belongs nowhere in it.
+//
+// The result is sorted. The exits arrive from a resolver, and a resolver is
+// free to return the same addresses in a different order each time — which,
+// since the ruleset digest is a hash of this output, would otherwise look like
+// a changed ruleset and re-apply the whole table every cycle.
+func mergeBypass(prefixes, exits []string) []string {
+	merged := make([]string, 0, len(prefixes)+len(exits))
+	parsed := make([]netip.Prefix, 0, len(prefixes))
+
+	for _, entry := range prefixes {
+		merged = append(merged, entry)
+		if prefix, err := netip.ParsePrefix(entry); err == nil {
+			parsed = append(parsed, prefix)
+		}
+	}
+
+	seen := map[netip.Addr]bool{}
+	extra := make([]string, 0, len(exits))
+
+	for _, exit := range exits {
+		addr, err := netip.ParseAddr(exit)
+		if err != nil || !addr.Is4() || seen[addr] {
+			continue
+		}
+		covered := false
+		for _, prefix := range parsed {
+			if prefix.Contains(addr) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		seen[addr] = true
+		extra = append(extra, addr.String())
+	}
+
+	sort.Strings(extra)
+	return append(merged, extra...)
+}
+
 // RulesetDigest identifies the ruleset a configuration renders to.
 //
 // The supervisor re-applies whenever this changes. Without it, a ruleset that
@@ -243,8 +325,10 @@ func RenderRuleset(cfg *config.Config, tunnelling bool, blocked []string) string
 // happens to flip, so `routerctl converge` can report success while the kernel
 // keeps running the old rules indefinitely.
 // The blocked list is part of the digest, so blocking a device is enough to
-// make the supervisor re-apply — no separate path is needed to push it.
-func RulesetDigest(cfg *config.Config, tunnelling bool, blocked []string) string {
-	sum := sha256.Sum256([]byte(RenderRuleset(cfg, tunnelling, blocked)))
+// make the supervisor re-apply — no separate path is needed to push it. The
+// tunnel exits are part of it for the same reason: the tunnel's server can
+// resolve to a new address without the configuration changing at all.
+func RulesetDigest(cfg *config.Config, tunnelling bool, blocked, exits []string) string {
+	sum := sha256.Sum256([]byte(RenderRuleset(cfg, tunnelling, blocked, exits)))
 	return hex.EncodeToString(sum[:12])
 }

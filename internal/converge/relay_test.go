@@ -88,6 +88,57 @@ func TestRenderedUnitForwardsTheConsole(t *testing.T) {
 	}
 }
 
+// systemd splits ExecStart on spaces, and these options are joined with
+// spaces to build it. An option value containing one is therefore torn in
+// half: the tail becomes a separate argument, and ssh reads the first stray
+// argument as the host to connect to.
+//
+// That is how "IPQoS=lowdelay throughput" — valid ssh, and what the manual
+// page suggests — took remote access down with "Could not resolve hostname
+// throughput", restarting every fifteen seconds against a configuration that
+// reads perfectly.
+func TestNoRelayOptionContainsASpace(t *testing.T) {
+	unit := renderRelayUnit(load(t, site), "192.168.50.1:443")
+
+	var exec string
+	for line := range strings.SplitSeq(unit, "\n") {
+		if after, ok := strings.CutPrefix(line, "ExecStart="); ok {
+			exec = after
+			break
+		}
+	}
+	if exec == "" {
+		t.Fatalf("no ExecStart in the rendered unit:\n%s", unit)
+	}
+
+	// Counting the bare arguments is what catches this, and checking that the
+	// command still ends in user@host is not: a torn value lands in the
+	// middle, leaving the real destination untouched at the end. ssh takes
+	// the *first* bare argument as the host, so the fragment wins.
+	fields := strings.Fields(exec)
+	takesValue := map[string]bool{"-o": true, "-p": true, "-R": true, "-L": true, "-i": true}
+
+	var bare []string
+	for i := 1; i < len(fields); i++ {
+		field := fields[i]
+		if strings.HasPrefix(field, "-") {
+			if takesValue[field] {
+				i++
+			}
+			continue
+		}
+		bare = append(bare, field)
+	}
+
+	if len(bare) != 1 {
+		t.Errorf("ExecStart has %d bare arguments %q, want exactly one "+
+			"(the destination) — an option value was split on a space:\n%s",
+			len(bare), bare, exec)
+	} else if !strings.Contains(bare[0], "@") {
+		t.Errorf("the only bare argument is %q, want user@host:\n%s", bare[0], exec)
+	}
+}
+
 // A rate limit on restarts would let a long outage leave the console
 // permanently unreachable, and systemd honours the key only in [Unit] — so
 // where it lands is the whole difference between a guarantee and a comment.

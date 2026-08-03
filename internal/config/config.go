@@ -37,6 +37,7 @@ type Config struct {
 	Web        WebConfig        `toml:"web"`
 	Firmware   FirmwareConfig   `toml:"firmware"`
 	Time       TimeConfig       `toml:"time"`
+	Tuning     TuningConfig     `toml:"tuning"`
 	Paths      PathConfig       `toml:"paths"`
 }
 
@@ -361,6 +362,66 @@ type FirmwareFile struct {
 	DivertSuffix string `toml:"divert_suffix"`
 }
 
+// TuningConfig holds the knobs that trade power and peak throughput for
+// latency. They are configuration rather than compiled-in constants because
+// the right answer depends on the site: a router on a battery, or one whose
+// uplink is fast enough that queueing never happens, wants different values
+// from one bridging a congested campus link.
+//
+// The defaults suit this program's reason for existing. A Raspberry Pi acting
+// as a router is mains-powered and spends its cycles on tunnel crypto, so it
+// should not be asked to guess whether it is busy; and its uplink loses frames
+// for radio reasons, which loss-based congestion control reads as congestion
+// and answers by halving a window that was never too large.
+type TuningConfig struct {
+	// CPUGovernor pins the scaling governor. Empty leaves whatever the
+	// distribution chose.
+	//
+	// "ondemand" samples load on an interval and raises the clock only after
+	// it has already seen demand, so the first packets of every burst are
+	// processed slowly and the ramp itself costs milliseconds. On a router
+	// that is idle between bursts by definition, that penalty applies to
+	// almost every packet that matters.
+	CPUGovernor string `toml:"cpu_governor"`
+
+	// Congestion is the TCP congestion-control algorithm. Empty leaves the
+	// distribution's choice.
+	Congestion string `toml:"congestion"`
+
+	// DNSCache turns the resolver NetworkManager already runs for the LAN
+	// into a real cache, forwarding through the tunnel.
+	DNSCache bool `toml:"dns_cache"`
+	// DNSCacheSize is how many names it remembers. dnsmasq's own default is
+	// 150, which on a LAN of browsers evicts faster than pages load.
+	DNSCacheSize int `toml:"dns_cache_size"`
+	// DNSMinTTL floors the lifetime of a cached answer. Content-delivery
+	// networks publish TTLs of a few seconds to steer load; honouring those
+	// literally, when every miss costs a round trip through a tunnel, buys
+	// their load balancing at our latency's expense.
+	DNSMinTTL Duration `toml:"dns_min_ttl"`
+
+	// DNSFallback are resolvers tried only when the tunnel's resolver does
+	// not answer, which is what fail-open means for name resolution.
+	//
+	// Without this the cache has exactly one upstream, and stopping the
+	// tunnel — which every fail-open path does — leaves clients able to route
+	// but unable to resolve, which is indistinguishable from no internet at
+	// all. Lookups that reach these are in the clear; that is the same trade
+	// native mode already makes for every other packet, and it is only made
+	// once the private path has already failed.
+	DNSFallback []string `toml:"dns_fallback"`
+
+	// QuietServices are masked. Intended for daemons that cost airtime or
+	// wake the radio without serving the router's purpose.
+	QuietServices []string `toml:"quiet_services"`
+
+	// SysctlPath and GovernorUnit are where the rendered artefacts go.
+	SysctlPath   string `toml:"sysctl_path"`
+	GovernorUnit string `toml:"governor_unit"`
+	// DNSCachePath is the dnsmasq fragment NetworkManager's resolver reads.
+	DNSCachePath string `toml:"dns_cache_path"`
+}
+
 // PathConfig locates mutable state. Defaults suit a package install.
 type PathConfig struct {
 	StateDir   string `toml:"state_dir"`
@@ -509,6 +570,16 @@ func (c *Config) applyDefaults() {
 	if len(c.Time.Servers) == 0 && c.Time.Mode != TimeNone {
 		c.Time.Servers = []string{"time.cloudflare.com", "time.google.com"}
 	}
+
+	// Every tuning knob is opt-in, like firmware.manage and web.totp: an
+	// upgrade must not silently change how an existing router resolves names
+	// or clocks its CPU. The paths below are only where the artefacts land
+	// once a site has asked for them.
+	setDefaultInt(&c.Tuning.DNSCacheSize, 10000)
+	setDefault(&c.Tuning.SysctlPath, "/etc/sysctl.d/60-pi-router.conf")
+	setDefault(&c.Tuning.GovernorUnit, "pi-router-tuning.service")
+	setDefault(&c.Tuning.DNSCachePath,
+		"/etc/NetworkManager/dnsmasq-shared.d/pi-router-cache.conf")
 
 	setDefault(&c.Paths.StateDir, "/var/lib/pi-router")
 	setDefault(&c.Paths.BackupDir, "/var/backups/pi-router")
@@ -802,6 +873,35 @@ func (c *Config) Validate() error {
 			if file.DivertSuffix == "" {
 				add("%s.divert_suffix is required", where)
 			}
+		}
+	}
+
+	switch c.Tuning.CPUGovernor {
+	case "", "performance", "powersave", "ondemand", "conservative",
+		"schedutil", "userspace":
+	default:
+		add("tuning.cpu_governor %q is not a governor Linux offers",
+			c.Tuning.CPUGovernor)
+	}
+	if c.Tuning.DNSCache {
+		// The cache forwards to the tunnel's own resolver inbound, so without
+		// the tunnel there is nowhere for a miss to go that would not leak
+		// the lookup to the network this router exists to hide it from.
+		if c.Egress.Mode != EgressXray {
+			add("tuning.dns_cache requires egress.mode = %q", EgressXray)
+		}
+		if c.Tuning.DNSCacheSize < 1 {
+			add("tuning.dns_cache_size must be positive")
+		}
+	}
+	for i, server := range c.Tuning.DNSFallback {
+		if _, err := netip.ParseAddr(server); err != nil {
+			add("tuning.dns_fallback[%d] %q is not an address", i, server)
+		}
+	}
+	for i, unit := range c.Tuning.QuietServices {
+		if !strings.HasSuffix(unit, ".service") {
+			add("tuning.quiet_services[%d] %q must name a .service unit", i, unit)
 		}
 	}
 

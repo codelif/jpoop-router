@@ -47,6 +47,11 @@ contents:
 
   - src: packaging/sysusers.d/pi-router.conf
     dst: /usr/lib/sysusers.d/pi-router.conf
+  # In /usr/lib rather than /etc: the modules named here are what the
+  # converged sysctl drop-in needs in order to mean anything, so they belong
+  # to the package, not to the site.
+  - src: packaging/modules-load.d/pi-router.conf
+    dst: /usr/lib/modules-load.d/pi-router.conf
   - src: packaging/tmpfiles.d/pi-router.conf
     dst: /usr/lib/tmpfiles.d/pi-router.conf
 
@@ -65,6 +70,14 @@ contents:
     dst: /usr/share/doc/pi-router/remote-access.md
   - src: docs/security.md
     dst: /usr/share/doc/pi-router/security.md
+
+  # sshd on the router itself, not on the relay host. Kept as a conffile so an
+  # operator who has tuned it for their own reasons is not overruled by an
+  # upgrade — this is the daemon they reach the machine through.
+  - src: packaging/sshd_config.d/60-pi-router.conf
+    dst: /etc/ssh/sshd_config.d/60-pi-router.conf
+    type: config|noreplace
+    file_info: { mode: 0644 }
 
   # Marked as a config file so dpkg preserves local edits across upgrades and
   # prompts rather than silently replacing a working router's configuration.

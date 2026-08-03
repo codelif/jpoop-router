@@ -105,6 +105,22 @@ func renderRelayUnit(cfg *config.Config, target string) string {
 		"ServerAliveInterval=30",
 		"ServerAliveCountMax=3",
 		"ConnectTimeout=15",
+		// What this session carries is the console's TLS, which is already
+		// compressed as well as it is going to be. Asking ssh to compress it
+		// again spends the router's CPU on every byte to produce slightly
+		// more bytes.
+		"Compression=no",
+		// The forward carries interactive traffic — a console someone is
+		// clicking in — so the connection is marked for low delay rather than
+		// throughput.
+		//
+		// One argument, not two. ssh takes "IPQoS=lowdelay throughput" as
+		// interactive and bulk classes, but these options are joined with
+		// spaces into a systemd ExecStart, and systemd splits that on spaces:
+		// the second class became a separate argument, which ssh read as the
+		// host to connect to. A single argument sets the class
+		// unconditionally and contains no space to be split on.
+		"IPQoS=lowdelay",
 		// The forward is the entire point of the session; a shell, an agent,
 		// or an X11 channel on it would only widen what a compromised relay
 		// host could reach back into.
