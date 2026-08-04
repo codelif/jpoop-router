@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -190,6 +191,70 @@ func TestBrowseListRevalidatesWithETag(t *testing.T) {
 		url.Values{"path": {"Software"}}, headers)
 	if other.Code == http.StatusNotModified {
 		t.Fatal("a different listing matched the wrong ETag")
+	}
+}
+
+func TestPublicBrowseListingsNegotiateCachedRepresentations(t *testing.T) {
+	browser := newTestBrowser(t)
+	query := url.Values{"path": {"Coursework/Semester-3"}}
+
+	identity := browseGet(t, browser, "/api/browse/list", query, nil)
+	brotliResponse := browseGet(t, browser, "/api/browse/list", query,
+		http.Header{"Accept-Encoding": {"br"}})
+	if brotliResponse.Header().Get("Content-Encoding") != "br" {
+		t.Fatalf("Content-Encoding = %q", brotliResponse.Header().Get("Content-Encoding"))
+	}
+	if got := decodeResponseBody(t, brotliResponse); !bytes.Equal(got, identity.Body.Bytes()) {
+		t.Fatal("compressed listing changed its decoded JSON")
+	}
+	if identity.Header().Get("ETag") == brotliResponse.Header().Get("ETag") {
+		t.Fatal("identity and Brotli listings share a strong ETag")
+	}
+	for _, name := range []string{"Cookie", "Accept-Encoding"} {
+		if vary := brotliResponse.Header().Get("Vary"); !strings.Contains(vary, name) {
+			t.Fatalf("Vary = %q, want %s", vary, name)
+		}
+	}
+	if cache := brotliResponse.Header().Get("Cache-Control"); !strings.Contains(cache, "public") {
+		t.Fatalf("Cache-Control = %q", cache)
+	}
+
+	matched := browseGet(t, browser, "/api/browse/list", query, http.Header{
+		"Accept-Encoding": {"br"},
+		"If-None-Match":   {brotliResponse.Header().Get("ETag")},
+	})
+	if matched.Code != http.StatusNotModified || matched.Body.Len() != 0 {
+		t.Fatalf("Brotli revalidation = %d with %d bytes", matched.Code, matched.Body.Len())
+	}
+	wrongRepresentation := browseGet(t, browser, "/api/browse/list", query,
+		http.Header{"If-None-Match": {brotliResponse.Header().Get("ETag")}})
+	if wrongRepresentation.Code == http.StatusNotModified {
+		t.Fatal("Brotli ETag matched the identity representation")
+	}
+}
+
+func TestUserBrowseListingsRemainPrivateIdentity(t *testing.T) {
+	browser := newTestBrowser(t)
+	memory := browser.backend.(*smb.Memory)
+	token, err := browser.sessions.Create("fileserver", smb.Credential{Username: "visitor", Password: memory.Password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := browseGet(t, browser, "/api/browse/list", url.Values{"host": {"fileserver"}}, http.Header{
+		"Cookie":          {browseCookie + "=" + token},
+		"Accept-Encoding": {"br"},
+	})
+	if response.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", response.Code, response.Body)
+	}
+	if encoding := response.Header().Get("Content-Encoding"); encoding != "" {
+		t.Fatalf("Content-Encoding = %q", encoding)
+	}
+	if vary := response.Header().Get("Vary"); vary != "Cookie" {
+		t.Fatalf("Vary = %q, want Cookie only", vary)
+	}
+	if cache := response.Header().Get("Cache-Control"); !strings.Contains(cache, "private") {
+		t.Fatalf("Cache-Control = %q", cache)
 	}
 }
 
@@ -419,7 +484,7 @@ func TestBrowseSessionExpires(t *testing.T) {
 	}
 }
 
-func TestRelayedIsDecidedByTheSourceAddress(t *testing.T) {
+func TestSharedRelayClassifierUsesTheSourceAddress(t *testing.T) {
 	browser := newTestBrowser(t)
 
 	// The budget is the only thing between an open file browser and a month's
@@ -561,6 +626,7 @@ func TestContentDispositionSurvivesHostileNames(t *testing.T) {
 		// the UTF-8 form, it can no longer start a header of its own.
 		{"line\r\nInjected: yes", "\r\n", "%0D%0A"},
 		{"résumé.pdf", "", "r%C3%A9sum%C3%A9.pdf"},
+		{"notes-📚.pdf", "📚", "notes-%F0%9F%93%9A.pdf"},
 		{`back\slash.txt`, `back\slash`, "filename*=UTF-8''"},
 	}
 
@@ -577,6 +643,13 @@ func TestContentDispositionSurvivesHostileNames(t *testing.T) {
 		// A header value cannot contain a bare newline under any circumstance.
 		if strings.ContainsAny(header, "\r\n") {
 			t.Errorf("%q produced a header with a line break: %q", testCase.name, header)
+		}
+		fallback, _, _ := strings.Cut(header, "; filename*=")
+		for _, value := range []byte(fallback) {
+			if value < 0x20 || value > 0x7e {
+				t.Errorf("%q produced non-printable ASCII fallback %q", testCase.name, fallback)
+				break
+			}
 		}
 	}
 }
@@ -645,22 +718,22 @@ func TestListingCache(t *testing.T) {
 	now := time.Now()
 	cache.now = func() time.Time { return now }
 
-	cache.Put("a", []byte("body-a"), `"tag-a"`)
-	if body, etag, ok := cache.Get("a"); !ok || string(body) != "body-a" || etag != `"tag-a"` {
-		t.Fatalf("cache miss on a fresh entry: %q %q %v", body, etag, ok)
+	cache.Put("a", []byte("body-a"), false)
+	if response, ok := cache.Get("a"); !ok || string(response.representations["identity"].body) != "body-a" {
+		t.Fatalf("cache miss on a fresh entry: %#v %v", response, ok)
 	}
 
 	// Expiry.
 	now = now.Add(2 * time.Minute)
-	if _, _, ok := cache.Get("a"); ok {
+	if _, ok := cache.Get("a"); ok {
 		t.Fatal("an expired entry was served")
 	}
 
 	// Bounded: the map is keyed partly by paths a visitor supplies.
 	now = time.Now()
-	cache.Put("a", []byte("1"), `"1"`)
-	cache.Put("b", []byte("2"), `"2"`)
-	cache.Put("c", []byte("3"), `"3"`)
+	cache.Put("a", []byte("1"), false)
+	cache.Put("b", []byte("2"), false)
+	cache.Put("c", []byte("3"), false)
 	if len(cache.entries) > 2 {
 		t.Fatalf("the cache holds %d entries, want at most 2", len(cache.entries))
 	}

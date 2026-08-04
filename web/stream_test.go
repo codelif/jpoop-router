@@ -49,8 +49,11 @@ func (s snapshotJSON) encode(t *testing.T) json.RawMessage {
 			"captive_online": true, "effective_mode": "xray",
 			"rx_bps": s.rx, "tx_bps": s.tx,
 		},
-		"system":      map[string]any{"uptime": 42, "model": "Pi 4"},
-		"uplink":      map[string]any{"signal_dbm": -55},
+		"system": map[string]any{"uptime": 42, "model": "Pi 4"},
+		"uplink": map[string]any{
+			"connected": true, "ssid": "Campus", "bssid": "aa:bb:cc:dd:ee:ff",
+			"signal_dbm": -55, "channel": 11, "frequency_mhz": 2462,
+		},
 		"links":       map[string]any{"wlan0": map[string]any{"rx_bytes": s.rx}},
 		"credentials": []map[string]any{{"id": 1, "username": "someone"}},
 		"clients":     clients,
@@ -97,6 +100,7 @@ type viewer struct {
 	points   []health.Point
 	cur      cursor
 	held     map[string]bool
+	format   streamFormat
 }
 
 func newViewer() *viewer {
@@ -108,7 +112,7 @@ func newViewer() *viewer {
 func (v *viewer) pull(t *testing.T, hub *Hub, want []string) (map[string]json.RawMessage, bool) {
 	t.Helper()
 
-	payload, next, full, ok := hub.frame(want, v.held, v.cur)
+	payload, next, full, ok := hub.frame(want, v.held, v.cur, v.format)
 	if !ok {
 		return nil, false
 	}
@@ -133,7 +137,18 @@ func (v *viewer) pull(t *testing.T, hub *Hub, want []string) (map[string]json.Ra
 			v.points = decodeHistory(columns)
 		case secHistory:
 			var appended []health.Point
-			if err := json.Unmarshal(raw, &appended); err != nil {
+			if v.format.v2 {
+				var tuples [][5]int64
+				if err := json.Unmarshal(raw, &tuples); err != nil {
+					t.Fatalf("decoding the tuple history: %v", err)
+				}
+				for _, tuple := range tuples {
+					appended = append(appended, health.Point{
+						At: tuple[0], RxBps: tuple[1], TxBps: tuple[2],
+						SignalDBm: int(tuple[3]), TemperatureMC: tuple[4],
+					})
+				}
+			} else if err := json.Unmarshal(raw, &appended); err != nil {
 				t.Fatalf("decoding the history: %v", err)
 			}
 			v.points = append(v.points, appended...)
@@ -262,6 +277,125 @@ func TestOnlyChangedSectionsTravel(t *testing.T) {
 	}
 }
 
+func TestV2UsesTupleHistoryPatchesWithoutBodySequence(t *testing.T) {
+	hub := newTestHub()
+	mustApply(t, hub, snapshotJSON{rx: 1, tx: 1, points: points(100, 1)})
+
+	view := newViewer()
+	view.format = streamFormat{v2: true, compactOverview: true}
+	first, ok := view.pull(t, hub, sectionsFor("overview"))
+	if !ok {
+		t.Fatal("the first v2 frame carried nothing")
+	}
+	if _, sent := first["seq"]; sent {
+		t.Error("v2 repeated the event id sequence in the body")
+	}
+
+	var uplink map[string]json.RawMessage
+	if err := json.Unmarshal(first[secUplink], &uplink); err != nil {
+		t.Fatalf("decoding compact uplink: %v", err)
+	}
+	if len(uplink) != 3 || uplink["ssid"] == nil || uplink["signal_dbm"] == nil || uplink["channel"] == nil {
+		t.Errorf("overview uplink fields = %v, want only ssid, signal_dbm, and channel", uplink)
+	}
+
+	// Five one-second samples arrive while a relayed viewer is gated. One tuple
+	// patch must carry every sample rather than keeping only the latest one.
+	mustApply(t, hub, snapshotJSON{rx: 2, tx: 2, points: points(101, 5)})
+	patch, ok := view.pull(t, hub, sectionsFor("overview"))
+	if !ok {
+		t.Fatal("the v2 viewer got no patch")
+	}
+	var tuples [][5]int64
+	if err := json.Unmarshal(patch[secHistory], &tuples); err != nil {
+		t.Fatalf("decoding tuple patch: %v", err)
+	}
+	if len(tuples) != 5 {
+		t.Fatalf("tuple patch has %d points, want 5", len(tuples))
+	}
+	for i, tuple := range tuples {
+		if tuple[0] != int64(101+i) {
+			t.Errorf("tuple %d timestamp = %d, want %d", i, tuple[0], 101+i)
+		}
+	}
+	if len(view.points) != 6 {
+		t.Errorf("expanded v2 history has %d points, want 6", len(view.points))
+	}
+}
+
+func TestUnversionedFramesKeepLegacyShape(t *testing.T) {
+	hub := newTestHub()
+	mustApply(t, hub, snapshotJSON{rx: 1, tx: 1, points: points(100, 1)})
+
+	view := newViewer()
+	first, ok := view.pull(t, hub, sectionsFor("overview"))
+	if !ok {
+		t.Fatal("the legacy frame carried nothing")
+	}
+	if _, sent := first["seq"]; !sent {
+		t.Error("the unversioned frame lost its body sequence")
+	}
+	var uplink map[string]json.RawMessage
+	if err := json.Unmarshal(first[secUplink], &uplink); err != nil {
+		t.Fatalf("decoding legacy uplink: %v", err)
+	}
+	if uplink["bssid"] == nil || uplink["frequency_mhz"] == nil {
+		t.Error("the unversioned frame received the compact v2 uplink")
+	}
+
+	mustApply(t, hub, snapshotJSON{rx: 2, tx: 2, points: points(101, 1)})
+	patch, _ := view.pull(t, hub, sectionsFor("overview"))
+	var objects []health.Point
+	if err := json.Unmarshal(patch[secHistory], &objects); err != nil || len(objects) != 1 {
+		t.Errorf("legacy history patch = %s, error %v", patch[secHistory], err)
+	}
+}
+
+func TestOverviewEventsAreProjectedToSixRows(t *testing.T) {
+	events := make([]map[string]any, 8)
+	for i := range events {
+		events[i] = map[string]any{
+			"id": 8 - i, "created_at": 100 - i, "level": "info",
+			"component": "health", "message": fmt.Sprintf("event %d", i),
+			"username": "operator", "actor": "192.0.2.1",
+		}
+	}
+	hub := newTestHub()
+	mustApply(t, hub, snapshotJSON{events: events})
+
+	v2 := newViewer()
+	v2.format = streamFormat{v2: true, compactOverview: true}
+	frame, ok := v2.pull(t, hub, sectionsFor("overview"))
+	if !ok {
+		t.Fatal("the v2 overview frame carried nothing")
+	}
+	var projected []map[string]json.RawMessage
+	if err := json.Unmarshal(frame[secEvents], &projected); err != nil {
+		t.Fatalf("decoding projected events: %v", err)
+	}
+	if len(projected) != 6 {
+		t.Fatalf("projected %d events, want 6", len(projected))
+	}
+	for i, event := range projected {
+		if len(event) != 4 || event["id"] == nil || event["created_at"] == nil || event["level"] == nil || event["message"] == nil {
+			t.Errorf("event %d fields = %v", i, event)
+		}
+	}
+
+	legacy := newViewer()
+	frame, ok = legacy.pull(t, hub, sectionsFor("overview"))
+	if !ok {
+		t.Fatal("the legacy overview frame carried nothing")
+	}
+	var complete []map[string]json.RawMessage
+	if err := json.Unmarshal(frame[secEvents], &complete); err != nil {
+		t.Fatalf("decoding legacy events: %v", err)
+	}
+	if len(complete) != 8 || complete[0]["component"] == nil || complete[0]["actor"] == nil {
+		t.Errorf("legacy events were projected: %v", complete)
+	}
+}
+
 func TestResumeMatchesAFullSync(t *testing.T) {
 	hub := newTestHub()
 	mustApply(t, hub, snapshotJSON{rx: 1, tx: 1, points: points(100, 900)})
@@ -312,7 +446,7 @@ func TestStaleCursorFallsBackToAFullSync(t *testing.T) {
 	stale := cursor{boot: hub.boot - 1, seq: 5, at: 105}
 	held := map[string]bool{secHealth: true, secHistory: true, secRouter: true}
 
-	payload, next, full, ok := hub.frame(sectionsFor("overview"), held, stale)
+	payload, next, full, ok := hub.frame(sectionsFor("overview"), held, stale, streamFormat{})
 	if !ok {
 		t.Fatal("a stale cursor got nothing at all")
 	}
@@ -477,12 +611,32 @@ func TestParseCursor(t *testing.T) {
 	}
 }
 
+func TestStreamCadence(t *testing.T) {
+	if got := streamInterval(false); got != time.Second {
+		t.Errorf("LAN interval = %v, want 1s", got)
+	}
+	if got := streamInterval(true); got != 5*time.Second {
+		t.Errorf("relay interval = %v, want 5s", got)
+	}
+
+	now := time.Unix(100, 0)
+	if delay := streamFrameDelay(time.Time{}, now, relayStreamInterval); delay != 0 {
+		t.Errorf("initial frame delay = %v, want immediate", delay)
+	}
+	if delay := streamFrameDelay(now, now.Add(time.Second), relayStreamInterval); delay != 4*time.Second {
+		t.Errorf("relay delay after one second = %v, want 4s", delay)
+	}
+	if delay := streamFrameDelay(now, now.Add(relayStreamInterval), relayStreamInterval); delay != 0 {
+		t.Errorf("relay delay at five seconds = %v, want due", delay)
+	}
+}
+
 func TestFutureCursorFallsBackToFullSync(t *testing.T) {
 	hub := newTestHub()
 	mustApply(t, hub, snapshotJSON{rx: 1, tx: 1, points: points(100, 3)})
 
 	cur := cursor{boot: hub.boot, seq: hub.seq + 1, at: 999}
-	_, next, full, ok := hub.frame(sectionsFor("overview"), map[string]bool{secRouter: true}, cur)
+	_, next, full, ok := hub.frame(sectionsFor("overview"), map[string]bool{secRouter: true}, cur, streamFormat{})
 	if !ok || !full {
 		t.Fatal("a future cursor did not force a full sync")
 	}

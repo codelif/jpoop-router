@@ -2,14 +2,12 @@ package web
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +15,7 @@ import (
 	"github.com/codelif/pi-router/internal/config"
 	"github.com/codelif/pi-router/internal/ipc"
 	"github.com/codelif/pi-router/internal/smb"
+	"github.com/codelif/pi-router/internal/vpscache"
 )
 
 // Browser serves the public file browser.
@@ -33,19 +32,20 @@ type Browser struct {
 	client  *ipc.Client
 	log     *slog.Logger
 
-	// lan is the downstream prefix. A request from inside it reached the
-	// router without crossing the metered uplink, which decides whether its
-	// bytes are charged against the daily budget.
-	lan netip.Prefix
-	// self is the router's own address on that prefix, which is where every
-	// relayed request appears to come from. See relayed().
-	self netip.Addr
+	sources sourceClassifier
 
-	sessions  *browseSessions
-	cache     *listingCache
-	rate      *browseRate
-	transfers *transferLimits
-	usage     *usageMeter
+	sessions     *browseSessions
+	cache        *listingCache
+	rate         *browseRate
+	manifestRate *manifestRate
+	transfers    *transferLimits
+	usage        *usageMeter
+	checksums    chan struct{}
+	versions     *versionStore
+	signer       *vpscache.CapabilitySigner
+
+	manifestMu      sync.Mutex
+	manifestFlights map[string]*manifestFlight
 
 	requestTimeout time.Duration
 
@@ -63,6 +63,14 @@ type Browser struct {
 func NewBrowser(cfg *config.Config, client *ipc.Client, log *slog.Logger) (*Browser, error) {
 	fileserver := cfg.Fileserver
 	limits := fileserver.Limits
+	checksumConcurrent := limits.ChecksumConcurrent
+	if checksumConcurrent <= 0 {
+		checksumConcurrent = 2
+	}
+	versionRecords := limits.VersionRecords
+	if versionRecords <= 0 {
+		versionRecords = 512
+	}
 
 	var backend smb.Backend
 	switch fileserver.Driver {
@@ -76,21 +84,43 @@ func NewBrowser(cfg *config.Config, client *ipc.Client, log *slog.Logger) (*Brow
 			Logger:      log,
 		})
 	}
+	signingKey := signingKeyPath(fileserver.SigningKey, "/etc/pi-router/chunk_signing_key.pem")
+	if signingKey == "" && fileserver.Driver != config.FileserverDriverMemory {
+		return nil, errors.New("fileserver requires a persistent chunk signing key")
+	}
+	signer, err := vpscache.NewCapabilitySigner(signingKey)
+	if err != nil {
+		return nil, err
+	}
 
 	return &Browser{
-		cfg:            fileserver,
-		backend:        backend,
-		client:         client,
-		log:            log,
-		lan:            cfg.Downstream.Prefix(),
-		self:           cfg.Downstream.Address(),
-		sessions:       newBrowseSessions(limits.SessionIdle.Duration, limits.SessionMax.Duration, 256),
-		cache:          newListingCache(limits.ListCacheTTL.Duration, 512),
-		rate:           newBrowseRate(limits.ListRequestsPerMinute, 2*time.Second),
-		transfers:      newTransferLimits(limits.MaxConcurrent, limits.PerSourceDownloads),
-		usage:          newUsageMeter(client, limits.DailyBudget.Bytes),
-		requestTimeout: limits.RequestTimeout.Or(30 * time.Second),
+		cfg:             fileserver,
+		backend:         backend,
+		client:          client,
+		log:             log,
+		sources:         newSourceClassifier(cfg),
+		sessions:        newBrowseSessions(limits.SessionIdle.Duration, limits.SessionMax.Duration, 256),
+		cache:           newListingCache(limits.ListCacheTTL.Duration, 512),
+		rate:            newBrowseRate(limits.ListRequestsPerMinute, 2*time.Second),
+		manifestRate:    newManifestRate(30),
+		transfers:       newTransferLimits(limits.MaxConcurrent, limits.PerSourceDownloads),
+		usage:           newUsageMeter(client, limits.DailyBudget.Bytes),
+		checksums:       make(chan struct{}, checksumConcurrent),
+		versions:        newVersionStore(versionRecords, maxVersionBytes),
+		signer:          signer,
+		manifestFlights: make(map[string]*manifestFlight),
+		requestTimeout:  limits.RequestTimeout.Or(30 * time.Second),
 	}, nil
+}
+
+func signingKeyPath(configured, fallback string) string {
+	if configured != "" {
+		return configured
+	}
+	if info, err := os.Stat(fallback); err == nil && info.Mode().IsRegular() {
+		return fallback
+	}
+	return ""
 }
 
 // Run keeps the browser's background work going until the context ends:
@@ -214,8 +244,8 @@ func (b *Browser) handleBrowseList(w http.ResponseWriter, r *http.Request) {
 	if all {
 		key += "\x00all"
 	}
-	if body, etag, hit := b.cache.Get(key); hit {
-		b.writeListing(w, r, body, etag)
+	if response, hit := b.cache.Get(key); hit {
+		b.writeListing(w, r, response)
 		return
 	}
 
@@ -243,13 +273,11 @@ func (b *Browser) handleBrowseList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sum := sha256.Sum256(body)
-	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
-	b.cache.Put(key, body, etag)
+	response := b.cache.Put(key, body, host.Auth == smb.AuthRouter)
 	// One listing request, whichever path it came in on. Bytes are counted
 	// separately for downloads, which are the ones that matter.
 	b.usage.Record(host.ID, b.relayed(r), 0, 1)
-	b.writeListing(w, r, body, etag)
+	b.writeListing(w, r, response)
 }
 
 // writeListing sends a listing, or a 304 when the browser already has it.
@@ -258,23 +286,49 @@ func (b *Browser) handleBrowseList(w http.ResponseWriter, r *http.Request) {
 // small but a visitor walking a tree re-requests the same handful of them
 // constantly, and an empty 304 is a fraction of the bytes of the smallest
 // listing that could replace it.
-func (b *Browser) writeListing(w http.ResponseWriter, r *http.Request, body []byte, etag string) {
+func (b *Browser) writeListing(w http.ResponseWriter, r *http.Request, response listingResponse) {
 	header := w.Header()
-	header.Set("ETag", etag)
 	// Overrides the blanket no-store: that directive tells a browser not to
-	// keep the response at all, which would make the ETag above unusable.
+	// keep the response at all, which would make the representation ETag unusable.
 	// "no-cache" keeps it and requires revalidation, which is what allows the
 	// 304 this whole path exists for.
-	header.Set("Cache-Control", "private, no-cache")
-	header.Set("Vary", "Cookie")
+	cacheScope := "private"
+	if response.public {
+		cacheScope = "public"
+	}
+	header.Set("Cache-Control", cacheScope+", no-cache")
+	addVary(header, "Cookie")
 
-	if match := r.Header.Get("If-None-Match"); match != "" && etagMatches(match, etag) {
+	available := map[string]bool{"identity": true}
+	if response.public {
+		identityLength := len(response.representations["identity"].body)
+		for _, encoding := range []string{"br", "gzip"} {
+			if representation, ok := response.representations[encoding]; ok && len(representation.body) < identityLength {
+				available[encoding] = true
+			}
+		}
+		addVary(header, "Accept-Encoding")
+	}
+	encoding, acceptable := negotiateEncoding(r.Header.Get("Accept-Encoding"), available)
+	if !acceptable {
+		http.Error(w, "no acceptable response encoding", http.StatusNotAcceptable)
+		return
+	}
+	representation := response.representations[encoding]
+	header.Set("ETag", representation.etag)
+	if encoding != "identity" {
+		header.Set("Content-Encoding", encoding)
+	} else {
+		header.Del("Content-Encoding")
+	}
+
+	if match := r.Header.Get("If-None-Match"); match != "" && etagMatches(match, representation.etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 
 	header.Set("Content-Type", "application/json; charset=utf-8")
-	w.Write(body)
+	w.Write(representation.body)
 }
 
 // handleBrowseFile streams one file.
@@ -360,6 +414,10 @@ func (b *Browser) handleBrowseFile(w http.ResponseWriter, r *http.Request) {
 
 // handleBrowseSignIn proves a visitor's own credentials and holds them.
 func (b *Browser) handleBrowseSignIn(w http.ResponseWriter, r *http.Request) {
+	if !checkRequestOrigin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "cross-origin request rejected")
+		return
+	}
 	var params struct {
 		Host     string `json:"host"`
 		Username string `json:"username"`
@@ -430,6 +488,10 @@ func (b *Browser) handleBrowseSignIn(w http.ResponseWriter, r *http.Request) {
 
 // handleBrowseSignOut forgets a visitor's credentials immediately.
 func (b *Browser) handleBrowseSignOut(w http.ResponseWriter, r *http.Request) {
+	if !checkRequestOrigin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "cross-origin request rejected")
+		return
+	}
 	b.sessions.Forget(browseToken(r))
 	http.SetCookie(w, &http.Cookie{
 		Name:     browseCookie,
@@ -448,7 +510,10 @@ func (b *Browser) handleBrowseSignOut(w http.ResponseWriter, r *http.Request) {
 // resolve turns a request into the host and credential it should be served
 // with, or writes the reason it cannot be.
 func (b *Browser) resolve(w http.ResponseWriter, r *http.Request) (smb.Host, smb.Credential, bool) {
-	id := r.URL.Query().Get("host")
+	return b.resolveID(w, r, r.URL.Query().Get("host"))
+}
+
+func (b *Browser) resolveID(w http.ResponseWriter, r *http.Request, id string) (smb.Host, smb.Credential, bool) {
 	if id == "" {
 		id = b.cfg.Default
 	}
@@ -556,47 +621,12 @@ func (b *Browser) noteAuthFailure(ctx context.Context, host smb.Host, err error)
 	b.accountMu.Unlock()
 }
 
-// relayed reports whether a request arrived from outside the LAN, and
-// therefore whether serving it costs metered uplink.
-//
-// Decided from the source address, never from Host or a forwarding header: the
-// budget is the only thing standing between an open file browser and a month's
-// quota, and a client-controlled input must not be able to step around it.
-//
-// The router's own address counts as relayed, and that is not a special case —
-// it is how the relay actually presents. The forward is opened outward by the
-// router, so its ssh client receives the forwarded channel and dials the
-// console's LAN address from the router itself; every request from the
-// internet therefore arrives from 192.168.50.1. Reading that as "on the LAN"
-// is what a plain prefix check does, and it meant the budget could never bind
-// on the only traffic it exists to bound. No genuine LAN client can hold the
-// router's address, so there is nothing to lose by charging it.
 func (b *Browser) relayed(r *http.Request) bool {
-	addr, err := netip.ParseAddr(b.source(r))
-	if err != nil {
-		// Unparseable means it did not come from the LAN in any form this
-		// router understands, so charge it. Failing towards the budget is the
-		// safe direction.
-		return true
-	}
-	if !b.lan.IsValid() {
-		return true
-	}
-	if b.self.IsValid() && addr == b.self {
-		return true
-	}
-	return !b.lan.Contains(addr)
+	return b.sources.relayed(r)
 }
 
 func (b *Browser) source(r *http.Request) string {
-	addrPort, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil {
-		if index := strings.LastIndex(r.RemoteAddr, ":"); index > 0 {
-			return r.RemoteAddr[:index]
-		}
-		return r.RemoteAddr
-	}
-	return addrPort.Addr().Unmap().String()
+	return b.sources.address(r)
 }
 
 // handleFileserverStatus reports the browser's state to the operator.

@@ -25,6 +25,7 @@
   import Listing from './components/listing.svelte';
   import Banner from './components/banner.svelte';
   import CredentialDialog from './components/credential-dialog.svelte';
+  import DownloadTray from './components/download-tray.svelte';
   import SiteFooter from '$lib/components/site-footer.svelte';
 
   import { bytes } from '$lib/format.js';
@@ -40,7 +41,9 @@
     DENIED,
     AUTH_FAILED,
     NEEDS_CREDENTIALS,
+    downloadURL,
   } from './api.js';
+  import { supportsProgressiveDownloads, startProgressiveDownload } from './download-client.js';
 
   import SignOutIcon from '@lucide/svelte/icons/log-out';
   import AdminIcon from '@lucide/svelte/icons/sliders-horizontal';
@@ -75,6 +78,11 @@
   let notice = $state(null);
   let signInOpen = $state(false);
   let filterElement = $state(null);
+  let relayed = $state(false);
+  let downloads = $state([]);
+  const downloadSessions = new Map();
+  const cancelledDownloads = new Set();
+  const preparingDownloads = new Set();
 
   /**
    * Folders this account was refused, remembered for the visit.
@@ -138,6 +146,7 @@
     try {
       const payload = await browse.hosts();
       hosts = payload.hosts ?? [];
+      relayed = payload.budget?.relayed ?? false;
       const wanted = readHash(hosts.map((entry) => entry.id));
       host = wanted.host ?? payload.default ?? hosts[0]?.id ?? '';
       return wanted.path;
@@ -182,7 +191,11 @@
 
       // Reaching it clears any memory of it having been closed: rights change,
       // and a lock that outlived the refusal would be a lie.
-      if (denied.delete(target)) denied = denied;
+      if (denied.has(target)) {
+        const nextDenied = new Set(denied);
+        nextDenied.delete(target);
+        denied = nextDenied;
+      }
       if (notice?.kind !== 'auth') notice = null;
 
       if (push) syncHash();
@@ -210,8 +223,7 @@
     const code = failure instanceof ApiError ? failure.code : 'error';
 
     if (code === DENIED) {
-      denied.add(attempted);
-      denied = denied;
+      denied = new Set(denied).add(attempted);
       toast.error(describe(failure), {
         // Long enough to read a sentence naming an account, and the lock on the
         // row outlasts it anyway.
@@ -260,6 +272,124 @@
     }
     if (!entry.dir) return;
     go(target);
+  }
+
+  function updateDownload(id, changes) {
+    downloads = downloads.map((download) =>
+      download.id === id ? { ...download, ...changes } : download,
+    );
+  }
+
+  function removeDownload(id) {
+    downloads = downloads.filter((download) => download.id !== id);
+    downloadSessions.delete(id);
+  }
+
+  function directDownload(href, filename) {
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = filename;
+    link.hidden = true;
+    document.body.append(link);
+    link.click();
+    link.remove();
+  }
+
+  async function download(event, entry) {
+    if (
+      !relayed ||
+      !supportsProgressiveDownloads() ||
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+
+    event.preventDefault();
+    const filePath = childOf(path, entry.name);
+    const href = downloadURL(host, filePath);
+    const id = crypto.randomUUID();
+    downloads = [
+      ...downloads,
+      { id, filename: entry.name, status: 'checking', loaded: 0, total: entry.size },
+    ];
+
+    let started = false;
+    const manifestController = new AbortController();
+    downloadSessions.set(id, { cancel: () => manifestController.abort() });
+    preparingDownloads.add(id);
+    try {
+      const manifest = await browse.manifest(host, filePath, manifestController.signal);
+      if (cancelledDownloads.has(id)) return;
+      if (!manifest.relayed) {
+        removeDownload(id);
+        directDownload(href, entry.name);
+        return;
+      }
+      updateDownload(id, {
+        filename: manifest.filename,
+        total: manifest.size,
+        status: 'downloading',
+      });
+      const session = await startProgressiveDownload({
+        id,
+        host,
+        path: filePath,
+        manifest,
+        signal: manifestController.signal,
+        onMessage: (message) => handleDownloadMessage(id, message),
+      });
+      if (cancelledDownloads.has(id)) {
+        session.cancel();
+        return;
+      }
+      downloadSessions.set(id, session);
+      started = true;
+    } catch (failure) {
+      if (cancelledDownloads.has(id)) return;
+      if (!started) {
+        removeDownload(id);
+        directDownload(href, entry.name);
+      } else {
+        updateDownload(id, { status: 'error', message: failure.message || 'The download failed.' });
+      }
+    } finally {
+      preparingDownloads.delete(id);
+      cancelledDownloads.delete(id);
+    }
+  }
+
+  function handleDownloadMessage(id, message) {
+    if (message?.type === 'progress') {
+      updateDownload(id, { status: 'downloading', loaded: message.loaded, total: message.total });
+      return;
+    }
+    if (message?.type === 'complete') {
+      updateDownload(id, {
+        status: 'complete',
+        loaded: message.loaded,
+        total: message.total,
+      });
+      setTimeout(() => removeDownload(id), 10_000);
+      return;
+    }
+    if (message?.type === 'error') {
+      updateDownload(id, { status: 'error', message: message.message || 'The download failed.' });
+    }
+  }
+
+  function cancelDownload(id) {
+    cancelledDownloads.add(id);
+    downloadSessions.get(id)?.cancel();
+    updateDownload(id, { status: 'cancelled', message: 'Download cancelled.' });
+    setTimeout(() => {
+      removeDownload(id);
+      if (!preparingDownloads.has(id)) cancelledDownloads.delete(id);
+    }, 4000);
   }
 
   function switchHost(next) {
@@ -502,6 +632,7 @@
         {sortKey}
         {sortAscending}
         onOpen={open}
+        onDownload={download}
         parentSelected={selected === PARENT}
         onUp={() => go(parentOf(path))}
         onSort={sortBy}
@@ -522,6 +653,8 @@
     <SiteFooter />
   </div>
 </div>
+
+<DownloadTray {downloads} onCancel={cancelDownload} onDismiss={removeDownload} />
 
 {#if current?.needs_credentials}
   <CredentialDialog

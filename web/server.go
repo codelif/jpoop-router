@@ -27,6 +27,7 @@ type Server struct {
 	log    *slog.Logger
 	http   *http.Server
 	hub    *Hub
+	source sourceClassifier
 
 	// browser serves the public file browser, or is nil when the site has not
 	// enabled one — in which case "/" is the console again and none of the
@@ -59,6 +60,7 @@ func New(opts Options) (*Server, error) {
 		client:         opts.Client,
 		log:            logger,
 		hub:            NewHub(logger),
+		source:         newSourceClassifier(opts.Config),
 		compressStream: opts.Config.Web.CompressStream == nil || *opts.Config.Web.CompressStream,
 	}
 
@@ -135,19 +137,22 @@ func (s *Server) Run(ctx context.Context) error {
 // securityHeaders applies the response headers the console relies on.
 //
 // The content security policy is strict and the dashboard is built to fit it:
-// no inline scripts, no inline styles, no external origins of any kind. That
-// is why the UI is compiled to files served from this binary rather than
-// pulling a framework from a CDN — a CDN would require loosening exactly the
-// policy that makes an XSS in this console non-exploitable.
-func securityHeaders(next http.Handler) http.Handler {
+// no inline scripts or styles, and only relayed requests may try the pinned CDN
+// font before falling back to the copy compiled into the UI.
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := w.Header()
+		fontSource := "font-src 'self'; "
+		if s.source.relayed(r) {
+			fontSource = "font-src 'self' https://cdn.jsdelivr.net; "
+		}
 		header.Set("Content-Security-Policy",
 			"default-src 'none'; "+
 				"script-src 'self'; "+
+				"worker-src 'self'; "+
 				"style-src 'self'; "+
 				"img-src 'self' data:; "+
-				"font-src 'self'; "+
+				fontSource+
 				"connect-src 'self'; "+
 				"form-action 'self'; "+
 				"frame-ancestors 'none'; "+

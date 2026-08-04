@@ -313,6 +313,10 @@ account = "your-account"
 # all, which is what `make dev` uses.
 driver = "smb"
 
+# Dedicated Ed25519 key for opaque download capabilities. Generate with:
+# openssl genpkey -algorithm ED25519 -out /etc/pi-router/chunk_signing_key.pem
+signing_key = "/etc/pi-router/chunk_signing_key.pem"
+
 [[fileserver.host]]
 id      = "fileserver2"
 label   = "fileserver2"
@@ -355,6 +359,11 @@ daily_budget = "20GB"
 # it stops a single LAN client from taking every slot.
 max_concurrent       = 8
 per_source_downloads = 3
+
+# Full-file checksums and verified 4 MiB chunk encodes in flight, plus the
+# number of signed file versions whose chunk hashes stay in memory.
+checksum_concurrent = 2
+version_records     = 512
 
 # Listing requests per minute per source. Over budget the response is delayed,
 # not refused, for the reason the login limiter documents.

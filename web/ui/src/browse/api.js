@@ -1,13 +1,13 @@
 /**
  * The file browser's API client.
  *
- * Small on purpose. This page makes three kinds of request — list a folder,
- * sign in, sign out — and downloads are not among them: a file is fetched by
- * navigating to its URL, so the browser owns streaming, progress, and resume
- * rather than this code holding a response in memory.
+ * Small on purpose. File bodies are still fetched by browser navigation; the
+ * progressive relayed path only asks for metadata before handing the transfer
+ * to a narrowly scoped service worker.
  */
 
 import { request, ApiError } from '$lib/http.js';
+import { requestManifest } from './download.js';
 
 export { ApiError };
 
@@ -35,6 +35,7 @@ export const browse = {
   signIn: (host, username, password) =>
     request('POST', '/api/browse/session', { host, username, password }),
   signOut: () => request('DELETE', '/api/browse/session'),
+  manifest: (host, path, signal) => requestManifest(fetch, host, path, signal),
 };
 
 /**

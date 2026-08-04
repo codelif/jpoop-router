@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -41,6 +42,11 @@ type FileserverConfig struct {
 	// network, the same way captive.driver = "none" makes the daemon runnable
 	// off-router.
 	Driver string `toml:"driver"`
+
+	// SigningKey is a dedicated Ed25519 PKCS#8 PEM key used only for chunk
+	// capabilities. Empty uses the packaged key when present, otherwise it
+	// generates a process-local key for development and tests.
+	SigningKey string `toml:"signing_key"`
 
 	Hosts  []FileserverHost `toml:"host"`
 	Limits FileserverLimits `toml:"limits"`
@@ -135,6 +141,10 @@ type FileserverLimits struct {
 	// relayed request shares one source address, so this is deliberately not
 	// the primary defence — it stops one LAN client, not the internet.
 	PerSourceDownloads int `toml:"per_source_downloads"`
+	// ChecksumConcurrent bounds full-file hashing and verified chunk encoding.
+	ChecksumConcurrent int `toml:"checksum_concurrent"`
+	// VersionRecords bounds signed file versions retained in memory.
+	VersionRecords int `toml:"version_records"`
 
 	// ListRequestsPerMinute bounds directory listings from one source. Over
 	// budget the response is delayed rather than refused, for the reason the
@@ -194,6 +204,10 @@ func (c *Config) applyFileserverDefaults() {
 	limits := &f.Limits
 	setDefaultInt(&limits.MaxConcurrent, 8)
 	setDefaultInt(&limits.PerSourceDownloads, 3)
+	if limits.ChecksumConcurrent == 0 {
+		limits.ChecksumConcurrent = min(2, limits.MaxConcurrent)
+	}
+	setDefaultInt(&limits.VersionRecords, 512)
 	setDefaultInt(&limits.ListRequestsPerMinute, 120)
 	setDefaultInt(&limits.MaxSessions, 16)
 	setDefaultDuration(&limits.ListCacheTTL, 10*time.Second)
@@ -314,6 +328,9 @@ func (c *Config) validateFileserver(add func(string, ...any)) {
 		add("fileserver.account is required because a host uses auth = %q",
 			FileserverAuthRouter)
 	}
+	if f.SigningKey != "" && !filepath.IsAbs(f.SigningKey) {
+		add("fileserver.signing_key must be an absolute path")
+	}
 
 	limits := f.Limits
 	if limits.MaxConcurrent < 1 {
@@ -325,6 +342,16 @@ func (c *Config) validateFileserver(add func(string, ...any)) {
 	if limits.PerSourceDownloads > limits.MaxConcurrent {
 		add("fileserver.limits.per_source_downloads (%d) exceeds max_concurrent (%d), "+
 			"so it can never bind", limits.PerSourceDownloads, limits.MaxConcurrent)
+	}
+	if limits.ChecksumConcurrent < 1 {
+		add("fileserver.limits.checksum_concurrent must be at least 1")
+	}
+	if limits.ChecksumConcurrent > limits.MaxConcurrent {
+		add("fileserver.limits.checksum_concurrent (%d) exceeds max_concurrent (%d)",
+			limits.ChecksumConcurrent, limits.MaxConcurrent)
+	}
+	if limits.VersionRecords < 1 {
+		add("fileserver.limits.version_records must be at least 1")
 	}
 	if limits.MaxSessions < 1 {
 		add("fileserver.limits.max_sessions must be at least 1")

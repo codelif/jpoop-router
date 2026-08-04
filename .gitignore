@@ -20,6 +20,7 @@ web/ui/node_modules/
 
 # Local tooling
 /bin/
+/.wrangler/
 .envrc
 
 # The relay host's settings: paths to a tunnel token and a key on someone's

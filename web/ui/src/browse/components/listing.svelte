@@ -36,6 +36,7 @@
     /** The keyboard is on the ".." row, which is not one of the entries. */
     parentSelected = false,
     onOpen,
+    onDownload,
     onUp,
     onSort,
     onShowAll,
@@ -126,6 +127,7 @@
           selected={index === selected}
           href={downloadURL(host, childOf(path, entry.name))}
           onOpen={() => onOpen(entry)}
+          onDownload={(event) => onDownload(event, entry)}
         />
       {/each}
 

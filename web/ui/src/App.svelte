@@ -16,14 +16,7 @@
 
   import Login from './views/Login.svelte';
   import Overview from './views/Overview.svelte';
-  import Clients from './views/Clients.svelte';
-  import Uplink from './views/Uplink.svelte';
-  import Credentials from './views/Credentials.svelte';
-  import Usage from './views/Usage.svelte';
-  import Events from './views/Events.svelte';
-  import Control from './views/Control.svelte';
-  import Maintenance from './views/Maintenance.svelte';
-  import Account from './views/Account.svelte';
+  import { loadAdminView } from './admin-views.js';
 
   // Ordered the way an operator reads the router: what it is doing, who is on
   // it, what it connects through, then the things you only open on purpose.
@@ -40,18 +33,50 @@
   ];
   const TITLES = Object.fromEntries(SECTIONS.map((s) => [s.id, s.label]));
 
+  const initialView = readHash();
+
   let authenticated = $state(false);
   let ready = $state(false);
   let snapshot = $state(null);
   let connection = $state('connecting');
-  let view = $state(readHash());
+  let view = $state(initialView);
+  let displayedView = $state(initialView === 'overview' ? 'overview' : null);
+  let DisplayedComponent = $state(initialView === 'overview' ? Overview : null);
   let navOpen = $state(false);
   let paletteOpen = $state(false);
   let stream = null;
+  let loadRequest = 0;
 
   function readHash() {
     const hash = location.hash.replace('#', '');
     return SECTIONS.some((s) => s.id === hash) ? hash : 'overview';
+  }
+
+  async function selectView(next) {
+    const request = ++loadRequest;
+    view = next;
+
+    if (next === 'overview') {
+      displayedView = 'overview';
+      DisplayedComponent = Overview;
+      return;
+    }
+
+    try {
+      const component = await loadAdminView(next);
+      if (request !== loadRequest) return;
+      displayedView = next;
+      DisplayedComponent = component;
+    } catch (error) {
+      if (request !== loadRequest) return;
+      toast.error(error?.message ?? `Could not load ${TITLES[next]}`);
+
+      const fallback = displayedView ?? 'overview';
+      view = fallback;
+      displayedView = fallback;
+      if (fallback === 'overview') DisplayedComponent = Overview;
+      history.replaceState(null, '', `#${fallback}`);
+    }
   }
 
   // pushState with a popstate listener: the previous version replaced state and
@@ -59,9 +84,13 @@
   function navigate(next) {
     navOpen = false;
     if (next === view) return;
-    view = next;
     history.pushState(null, '', `#${next}`);
+    selectView(next);
   }
+
+  // Start a deep-link import before session restoration or stream setup. The
+  // requested route remains the stream target while its component is loading.
+  if (initialView !== 'overview') selectView(initialView);
 
   /**
    * Probes the session, then lets the stream paint the page.
@@ -155,7 +184,7 @@
   });
 </script>
 
-<svelte:window onpopstate={() => (view = readHash())} />
+<svelte:window onpopstate={() => selectView(readHash())} />
 
 <!-- Dark is the instrument's resting state, so it is the default and daylight
      is the override. disableTransitions stays off: suppressing them means
@@ -259,24 +288,16 @@
       <main id="view" tabindex="-1" class="min-w-0 flex-1 px-4 py-5 pb-10 sm:px-6">
         {#if !snapshot}
           <p class="silk">waiting for the router</p>
-        {:else if view === 'overview'}
+        {:else if !DisplayedComponent}
+          <p class="silk">loading this view</p>
+        {:else if displayedView === 'overview'}
           <Overview {snapshot} {act} onNavigate={navigate} />
-        {:else if view === 'clients'}
-          <Clients {snapshot} {act} />
-        {:else if view === 'uplink'}
-          <Uplink {snapshot} {act} />
-        {:else if view === 'credentials'}
-          <Credentials {snapshot} {act} />
-        {:else if view === 'usage'}
-          <Usage {snapshot} {act} />
-        {:else if view === 'events'}
-          <Events {snapshot} {act} />
-        {:else if view === 'control'}
-          <Control {snapshot} {act} />
-        {:else if view === 'maintenance'}
-          <Maintenance {act} />
-        {:else if view === 'account'}
-          <Account {snapshot} {act} onSignOut={signOut} />
+        {:else if displayedView === 'maintenance'}
+          <DisplayedComponent {act} />
+        {:else if displayedView === 'account'}
+          <DisplayedComponent {snapshot} {act} onSignOut={signOut} />
+        {:else}
+          <DisplayedComponent {snapshot} {act} />
         {/if}
       </main>
 

@@ -209,6 +209,31 @@ Every byte matters differently depending on where it goes.
 So `fileserver.limits.daily_budget` counts only the relayed path, and refusing a
 LAN download would protect a quota nobody is spending.
 
+### VPS public-chunk cache
+
+Only `fileserver2` chunks are public-cache eligible. A download first obtains a
+signed manifest from the normal router origin. Each public chunk request then
+uses the exact `/api/browse/chunk/public` Cloudflare route; private
+visitor-credential downloads continue to the catch-all and can never enter the
+VPS cache. The cache verifies the signed capability on both hits and misses and
+accepts a miss response only when the router explicitly marks it public.
+
+The VPS stores at most 20,000,000,000 bytes and evicts least-recently-used
+objects. There is no TTL: names include the file digest and encoding profile,
+so changed files become different immutable objects. Capability expiry still
+applies to every request. Old objects disappear under LRU pressure or with
+`PURGE=1 deploy/vps/uninstall.sh`.
+
+Origin accounting records only misses, because a hit does not reach the router.
+For hit/miss accounting, filter Cloudflare HTTP request logs to the exact public
+path for successful cache requests and compare that with the router's relayed
+chunk count/bytes over the same interval. Successful origin chunks are fills;
+the remainder are hits. Concurrent requests for one missing object are
+coalesced into one fill, so report both requests and fills rather than treating
+bandwidth saved as a raw request ratio. `deploy/vps/status.sh` reports current
+object/byte occupancy from the on-disk index when `jq` is available; the cache
+does not claim a persistent hit counter it does not have.
+
 The two are told apart **by source address**, never by `Host` or a forwarding
 header: the budget is the only thing between an open file browser and a month's
 allowance, and must not be steerable by a client. The rule is not simply
@@ -233,6 +258,7 @@ The dashboard's Usage view shows both columns side by side.
 | Listing cache | 10 s server-side, so clicking into a folder and back is free |
 | Session pool | an SMB session is four round trips to set up; it is reused across requests |
 | `Range` support | an interrupted 350 MB download resumes instead of restarting |
+| VPS public cache | repeated public chunks avoid the metered router uplink; private chunks bypass it |
 | Client-side sort and filter | reordering rows never re-asks the router |
 | `content-visibility` on rows | a 2,000-entry directory paints in roughly constant time, with no virtualisation code to keep in step with sorting |
 | Pagination | one pathological directory cannot become a multi-megabyte response |

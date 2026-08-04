@@ -1,0 +1,10 @@
+# The public web server proxies only /api/browse/chunk/public here.
+listen = "127.0.0.1:24444"
+cache_dir = "/var/cache/pi-router-cache"
+capacity_bytes = 20000000000
+
+# The origin is the existing reverse forward. TLS still verifies the router's
+# certificate with its copied public CA and original server name.
+origin_url = "https://127.0.0.1:24443/api/browse/chunk/origin"
+origin_ca_file = "/etc/pi-router-cache/origin-ca.crt"
+origin_server_name = "192.168.50.1"

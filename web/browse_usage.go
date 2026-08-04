@@ -32,6 +32,7 @@ type usageMeter struct {
 	// not hand the day a second allowance.
 	relayedToday int64
 	day          string
+	seeded       bool
 
 	budget int64
 	client *ipc.Client
@@ -64,6 +65,7 @@ func (m *usageMeter) Seed(total int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.rollDayLocked()
+	m.seeded = true
 	if total > m.relayedToday {
 		m.relayedToday = total
 	}
@@ -125,13 +127,15 @@ func (m *usageMeter) rollDayLocked() {
 	}
 	m.day = today
 	m.relayedToday = 0
+	m.seeded = false
 }
 
 // Flush writes pending totals to the daemon and reconciles the running total
 // with what was recorded.
 func (m *usageMeter) Flush(ctx context.Context) error {
 	m.mu.Lock()
-	if len(m.pending) == 0 {
+	m.rollDayLocked()
+	if len(m.pending) == 0 && m.seeded {
 		m.mu.Unlock()
 		return nil
 	}
@@ -175,8 +179,11 @@ func (m *usageMeter) Flush(ctx context.Context) error {
 	}
 
 	m.mu.Lock()
-	if day == m.day && result.RelayedToday > m.relayedToday {
-		m.relayedToday = result.RelayedToday
+	if day == m.day {
+		m.seeded = true
+		if result.RelayedToday > m.relayedToday {
+			m.relayedToday = result.RelayedToday
+		}
 	}
 	m.mu.Unlock()
 	return nil

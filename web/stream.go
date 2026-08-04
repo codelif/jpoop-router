@@ -28,6 +28,30 @@ import (
 // tick instead of nine hundred.
 const historyDepth = 900
 
+const (
+	lanStreamInterval   = time.Second
+	relayStreamInterval = 5 * time.Second
+)
+
+type streamFormat struct {
+	v2              bool
+	compactOverview bool
+}
+
+func streamInterval(relayed bool) time.Duration {
+	if relayed {
+		return relayStreamInterval
+	}
+	return lanStreamInterval
+}
+
+func streamFrameDelay(last, now time.Time, interval time.Duration) time.Duration {
+	if last.IsZero() || now.Sub(last) >= interval {
+		return 0
+	}
+	return last.Add(interval).Sub(now)
+}
+
 // Hub keeps the current state of the router and lets every connected dashboard
 // take from it whatever it does not already have.
 //
@@ -260,7 +284,7 @@ func (h *Hub) Subscribe() (<-chan struct{}, func()) {
 // rather than replaced, so it travels as the points after the cursor — or, if
 // the connection has fallen further behind than the series reaches, as the
 // whole series in columnar form.
-func (h *Hub) frame(want []string, held map[string]bool, cur cursor) (payload []byte, next cursor, full bool, ok bool) {
+func (h *Hub) frame(want []string, held map[string]bool, cur cursor, format streamFormat) (payload []byte, next cursor, full bool, ok bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
@@ -287,7 +311,22 @@ func (h *Hub) frame(want []string, held map[string]bool, cur cursor) (payload []
 		if !resync && held[name] && current.changedSeq <= cur.seq {
 			continue
 		}
-		body[name] = current.raw
+		encoded := current.raw
+		if format.v2 && format.compactOverview {
+			var err error
+			switch name {
+			case secUplink:
+				encoded, err = only(encoded, "ssid", "signal_dbm", "channel")
+			case secEvents:
+				// Overview renders only these rows and fields. The Events view
+				// fetches the complete log through its dedicated endpoint.
+				encoded, err = projectOverviewEvents(encoded)
+			}
+			if err != nil {
+				return nil, cur, false, false
+			}
+		}
+		body[name] = encoded
 	}
 	full = resync
 
@@ -305,7 +344,11 @@ func (h *Hub) frame(want []string, held map[string]bool, cur cursor) (payload []
 			body["history_c"] = encoded
 			full = true
 		} else if points := pointsAfter(h.points, since); len(points) > 0 {
-			encoded, err := json.Marshal(points)
+			var value any = points
+			if format.v2 {
+				value = encodeHistoryPatch(points)
+			}
+			encoded, err := json.Marshal(value)
 			if err != nil {
 				return nil, cur, false, false
 			}
@@ -318,12 +361,24 @@ func (h *Hub) frame(want []string, held map[string]bool, cur cursor) (payload []
 		return nil, next, false, false
 	}
 
-	body["seq"] = json.RawMessage(strconv.FormatUint(h.seq, 10))
+	if !format.v2 {
+		body["seq"] = json.RawMessage(strconv.FormatUint(h.seq, 10))
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, cur, false, false
 	}
 	return payload, next, full, true
+}
+
+func encodeHistoryPatch(points []health.Point) [][5]int64 {
+	encoded := make([][5]int64, len(points))
+	for i, point := range points {
+		encoded[i] = [5]int64{
+			point.At, point.RxBps, point.TxBps, int64(point.SignalDBm), point.TemperatureMC,
+		}
+	}
+	return encoded
 }
 
 // pointsAfter returns the tail of a series newer than at.
@@ -355,6 +410,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, sess sessi
 	want := sectionsFor(view)
 	held := heldSections(r.URL.Query().Get("have"))
 	cur := parseCursor(resumeToken(r))
+	format := streamFormat{
+		v2:              r.URL.Query().Get("v") == "2",
+		compactOverview: view == "overview" || view == "",
+	}
 
 	// A connection that claims no cursor holds nothing, whatever it says.
 	if cur.boot == 0 {
@@ -392,6 +451,15 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, sess sessi
 
 	updates, unsubscribe := s.hub.Subscribe()
 	defer unsubscribe()
+	interval := streamInterval(s.source.relayed(r))
+	frameTimer := time.NewTimer(interval)
+	if !frameTimer.Stop() {
+		<-frameTimer.C
+	}
+	defer frameTimer.Stop()
+	var frameDue <-chan time.Time
+	var lastFrame time.Time
+	pendingFrame := false
 
 	// Comment lines keep the connection alive through proxies that time out
 	// idle streams, and let the browser notice a dead connection promptly.
@@ -401,6 +469,45 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, sess sessi
 	defer sessionCheck.Stop()
 
 	ctx := r.Context()
+	sendFrame := func() bool {
+		pendingFrame = false
+		frameDue = nil
+		payload, next, full, ok := s.hub.frame(want, held, cur, format)
+		if !ok {
+			if s.hub.stateEmpty() {
+				s.hub.Poke()
+			}
+			return true
+		}
+		name := "patch"
+		if full {
+			name = "snapshot"
+		}
+		if err := s.writeFrame(out, name, next, payload, compressed); err != nil {
+			return false
+		}
+		flusher.Flush()
+		lastFrame = time.Now()
+		cur = next
+		for _, section := range want {
+			held[section] = true
+		}
+		return true
+	}
+	queueFrame := func() bool {
+		pendingFrame = true
+		if frameDue != nil {
+			return true
+		}
+		delay := streamFrameDelay(lastFrame, time.Now(), interval)
+		if delay == 0 {
+			return sendFrame()
+		}
+		frameTimer.Reset(delay)
+		frameDue = frameTimer.C
+		return true
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -410,24 +517,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, sess sessi
 			if !open {
 				return
 			}
-			payload, next, full, ok := s.hub.frame(want, held, cur)
-			if !ok {
-				if s.hub.stateEmpty() {
-					s.hub.Poke()
-				}
-				continue
-			}
-			name := "patch"
-			if full {
-				name = "snapshot"
-			}
-			if err := s.writeFrame(out, name, next, payload, compressed); err != nil {
+			if !queueFrame() {
 				return
 			}
-			flusher.Flush()
-			cur = next
-			for _, section := range want {
-				held[section] = true
+
+		case <-frameDue:
+			if pendingFrame && !sendFrame() {
+				return
 			}
 
 		case <-sessionCheck.C:

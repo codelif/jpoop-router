@@ -9,16 +9,40 @@
 @import 'tailwindcss';
 @import 'tw-animate-css';
 @import './theme.css';
+@import './plex-sans.css';
 
-/* Plex, self-hosted: `font-src 'self'` permits no CDN, and assetsInlineLimit is
-   0 so these emit as files rather than data: URIs. Latin only — the console has
-   one operator and one language, and the browser fetches a subset only when a
-   glyph in its range is actually used. The dashboard takes all three mono
-   weights: 400 for readouts, 500 for the large tiles, 600 for silkscreen. */
-@import '@fontsource-variable/ibm-plex-sans/standard.css';
-@import '@fontsource/ibm-plex-mono/latin-400.css';
-@import '@fontsource/ibm-plex-mono/latin-500.css';
-@import '@fontsource/ibm-plex-mono/latin-600.css';
+/* The dashboard takes all three mono weights: 400 for readouts, 500 for large
+   tiles, and 600 for silkscreen. Relayed browsers try the pinned CDN first;
+   LAN CSP blocks it and uses the bundled copy. */
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src:
+    url('https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.3.0/files/ibm-plex-mono-latin-400-normal.woff2') format('woff2'),
+    url('@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 500;
+  src:
+    url('https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.3.0/files/ibm-plex-mono-latin-500-normal.woff2') format('woff2'),
+    url('@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-500-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 600;
+  src:
+    url('https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.3.0/files/ibm-plex-mono-latin-600-normal.woff2') format('woff2'),
+    url('@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-600-normal.woff2') format('woff2');
+}
 
 /* The mobile sidebar's width. The registry sets this through a style
    attribute, which `style-src 'self'` blocks. Keep in step with

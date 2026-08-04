@@ -133,6 +133,30 @@ func split(raw json.RawMessage) (map[string]json.RawMessage, []health.Point, err
 	return sections, points, nil
 }
 
+type overviewEvent struct {
+	ID        int64  `json:"id"`
+	CreatedAt int64  `json:"created_at"`
+	Level     string `json:"level"`
+	Message   string `json:"message"`
+}
+
+func projectOverviewEvents(raw json.RawMessage) (json.RawMessage, error) {
+	var events []store.Event
+	if err := json.Unmarshal(raw, &events); err != nil {
+		return nil, err
+	}
+	if len(events) > 6 {
+		events = events[:6]
+	}
+	projected := make([]overviewEvent, 0, len(events))
+	for _, event := range events {
+		projected = append(projected, overviewEvent{
+			ID: event.ID, CreatedAt: event.CreatedAt, Level: event.Level, Message: event.Message,
+		})
+	}
+	return json.Marshal(projected)
+}
+
 // splitClients separates a device table into what it is, what it is doing, and
 // what it has done today.
 func splitClients(clients []store.Client) (identity, rates, usage json.RawMessage, err error) {
@@ -180,6 +204,20 @@ func without(raw json.RawMessage, keys ...string) (json.RawMessage, error) {
 		delete(object, key)
 	}
 	return json.Marshal(object)
+}
+
+func only(raw json.RawMessage, keys ...string) (json.RawMessage, error) {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return nil, err
+	}
+	projected := make(map[string]json.RawMessage, len(keys))
+	for _, key := range keys {
+		if value, ok := object[key]; ok {
+			projected[key] = value
+		}
+	}
+	return json.Marshal(projected)
 }
 
 // columnar is the history series encoded as parallel arrays.

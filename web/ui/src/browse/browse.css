@@ -25,21 +25,36 @@
 @source '../lib/components/ui/sonner';
 
 @import '../theme.css';
+@import '../plex-sans.css';
 
 /*
- * Plex, self-hosted: `font-src 'self'` permits no CDN. Imported here rather
- * than in theme.css because the two pages need different weights, and on this
- * page the fonts outweigh the JavaScript and the CSS put together — the sans
- * latin subset alone is larger than the whole bundle.
+ * Plex is declared here because the two pages need different mono weights, and
+ * on this page the fonts outweigh the JavaScript and CSS put together.
  *
  * Mono 400 for `.readout`, mono 600 for `.silk` and the column headings. Not
  * 500: the only things that ask for it are `readout-lg` and `readout-xl`,
  * which are dashboard tiles, and a weight nothing renders is 15 kB across a
  * metered uplink for nothing.
  */
-@import '@fontsource-variable/ibm-plex-sans/standard.css';
-@import '@fontsource/ibm-plex-mono/latin-400.css';
-@import '@fontsource/ibm-plex-mono/latin-600.css';
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src:
+    url('https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.3.0/files/ibm-plex-mono-latin-400-normal.woff2') format('woff2'),
+    url('@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 600;
+  src:
+    url('https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.3.0/files/ibm-plex-mono-latin-600-normal.woff2') format('woff2'),
+    url('@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-600-normal.woff2') format('woff2');
+}
 
 /*
  * The listing.
@@ -340,4 +355,75 @@
   left: 0;
   width: 2px;
   background: var(--protected);
+}
+
+.download-tray {
+  position: fixed;
+  z-index: 40;
+  right: 0.75rem;
+  bottom: calc(0.75rem + env(safe-area-inset-bottom));
+  display: grid;
+  gap: 0.5rem;
+  width: min(22rem, calc(100vw - 1.5rem));
+  max-height: min(70vh, 32rem);
+  overflow-y: auto;
+}
+
+.download-item {
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--etch);
+  border-radius: var(--radius);
+  background: color-mix(in oklab, var(--panel) 94%, transparent);
+  box-shadow: 0 0.5rem 1.5rem rgb(0 0 0 / 20%);
+  backdrop-filter: blur(12px);
+}
+
+.download-detail {
+  margin-top: 0.125rem;
+  overflow-wrap: anywhere;
+  color: var(--ink-faint);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.download-action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 2px;
+  color: var(--ink-faint);
+}
+
+.download-action:hover {
+  color: var(--ink);
+  background: var(--raised);
+}
+
+.download-progress {
+  display: block;
+  width: 100%;
+  height: 0.25rem;
+  margin-top: 0.5rem;
+  overflow: hidden;
+  border: 0;
+  border-radius: 999px;
+  background: var(--raised);
+  accent-color: var(--protected);
+}
+
+.download-progress::-webkit-progress-bar {
+  background: var(--raised);
+}
+
+.download-progress::-webkit-progress-value {
+  background: var(--protected);
+  transition: width 160ms linear;
+}
+
+.download-progress::-moz-progress-bar {
+  background: var(--protected);
+  transition: width 160ms linear;
 }

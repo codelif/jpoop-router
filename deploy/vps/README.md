@@ -7,7 +7,9 @@ session outward and publishes its console on a relay host's loopback, where a
 tunnel connector picks it up.
 
 This directory is that relay host's half. One installer, driven by values that
-must agree with `[remote.relay]` in the router's `site.toml`.
+must agree with `[remote.relay]` in the router's `site.toml`. It can also run a
+loopback-only cache for public file-browser chunks; existing configurations
+remain relay-only because an omitted `CACHE` means `none`.
 
 ```
         internet ── Cloudflare edge
@@ -23,6 +25,8 @@ must agree with `[remote.relay]` in the router's `site.toml`.
         │        │                                   │
         │        ▼                                   │
         │   127.0.0.1:24443 ── sshd ──────────────┐  │
+        │   127.0.0.1:24444 ◄── routercache       │  │
+        │          │ miss: verified TLS to :24443 │  │
         └─────────────────────────────────────────┼──┘
                                                   │  reverse forward,
                                                   │  opened by the router
@@ -36,8 +40,10 @@ must agree with `[remote.relay]` in the router's `site.toml`.
 ```bash
 cp relay.example.env relay.env
 $EDITOR relay.env
+# If CACHE=enabled, build routercache for the VPS and stage it at CACHE_BINARY.
+# Set CACHE_BINARY_SHA256 to the digest produced by the trusted build.
 sudo ./install.sh relay.env
-sudo ./status.sh
+sudo ./status.sh relay.env
 ```
 
 Then on the router, set `[remote]` in `site.toml` to match and run
@@ -63,6 +69,38 @@ The alternative is an ingress rule pointing at `https://127.0.0.1:24443` with
 `originServerName` set to the router's address, which needs no redirect at
 all. It is a fine choice — it just moves a value this installer can verify
 into a dashboard field it cannot. Set `CONNECTOR=none` if you prefer it.
+
+## Public chunk cache
+
+The request split is exact. In the Cloudflare Tunnel public-hostname routes,
+add this rule immediately above the existing catch-all and leave that catch-all
+unchanged:
+
+| Field | Value |
+|---|---|
+| Hostname | `CACHE_PUBLIC_HOSTNAME`, or the current console hostname when empty |
+| Path | `^/api/browse/chunk/public$` |
+| Service | `http://127.0.0.1:24444` (or `CACHE_PORT`) |
+
+Also add a Cloudflare Cache Rule that sets cache eligibility to **Bypass cache**
+for that exact path. Cloudflare is transport only; `routercache` is the one
+cache and revalidates every signed capability. The manifest, chunk signing key,
+private chunks, `/admin`, and every other request continue through the existing
+catch-all HTTPS origin. On a miss, the cache uses
+`https://127.0.0.1:24443/api/browse/chunk/origin` with the copied router CA and
+`ORIGIN_ADDR` as verified TLS server name.
+
+The Cloudflare-to-cache hop is plaintext only because both ends are on the same
+host and systemd restricts the service to loopback. Only chunks explicitly
+marked public can enter it; private visitor-authenticated chunks never do. The
+default capacity is 20,000,000,000 bytes. Objects are content-addressed and
+evicted least-recently-used; they have no TTL. An expired capability cannot be
+replayed, but an immutable object can remain until LRU eviction or purge.
+
+Run `status.sh` before adding the route. The installer restarts only the cache
+when cache inputs differ, checks both health endpoints, and restores the
+immediately previous binary, config, CA, and unit if restart or verification
+fails. A repeated install with identical inputs does not restart it.
 
 ## Why the ssh policy exists
 
@@ -135,15 +173,27 @@ add a key to itself.
 | `/etc/systemd/system/cloudflared.service` | the connector |
 | `/etc/cloudflared/tunnel-token` | the tunnel's credential, `0640` |
 | `/etc/cloudflared/router-ca.crt` | the router's CA, so the origin is verified |
+| `/usr/local/lib/pi-router-cache/routercache` | staged cache binary, `0755 root:root` |
+| `/etc/pi-router-cache/cache.toml` | generated fixed cache configuration |
+| `/etc/pi-router-cache/origin-ca.crt` | the same public router CA |
+| `/etc/systemd/system/pi-router-cache.service` | hardened cache unit |
+| `/var/cache/pi-router-cache` | private 20 GB LRU storage |
 
 Anything the installer displaced is kept alongside it as `.pi-router-orig`.
 
 ## Removing it
 
 ```bash
-sudo ./uninstall.sh              # units, rules, and the ssh policy
-sudo PURGE=1 ./uninstall.sh      # also the account and the tunnel token
+# First remove ^/api/browse/chunk/public$ from Cloudflare. The catch-all stays.
+sudo CACHE_PATH_RULE_REMOVED=1 ./uninstall.sh relay.env
+sudo CACHE_PATH_RULE_REMOVED=1 PURGE=1 ./uninstall.sh relay.env
 ```
+
+Without `PURGE=1`, uninstall preserves cache objects and accounts. Purge removes
+the cache storage and an installer-created cache account, but never a
+preexisting cache account. The acknowledgement is deliberately mandatory when
+cache files are present: removing the Cloudflare path rule must happen before
+the local cache is stopped.
 
 Stop `pi-router-relay.service` on the router too, or set `remote.mode = "none"`
 there — otherwise it goes on retrying a forward that nothing will accept.

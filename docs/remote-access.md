@@ -36,6 +36,24 @@ Each hop is somewhere a failure can hide, and each one is a line in
 `deploy/vps/status.sh` in this order, so the first failing check is the first
 thing that is wrong.
 
+### Exact cache split
+
+When the VPS cache is enabled, Cloudflare has one route above that path:
+
+```text
+^/api/browse/chunk/public$  -> http://127.0.0.1:24444
+everything else            -> the current catch-all HTTPS origin
+```
+
+The expression is anchored deliberately. Query parameters carry the chunk
+identity and capability but do not change the matched path. The manifest,
+`/api/browse/chunk-key`, private chunks, and all console requests stay on the
+catch-all. The cache obtains the signing key and cache misses through verified
+TLS on the reverse forward; its fixed miss endpoint is
+`https://127.0.0.1:24443/api/browse/chunk/origin`, with `ORIGIN_ADDR` as SNI.
+Set Cloudflare edge cache eligibility to **Bypass cache** for the exact public
+path, so capability enforcement and LRU ownership remain on the VPS.
+
 ## Configuring the router
 
 ```toml
@@ -198,6 +216,13 @@ relay host cannot read, terminating on the router. A compromised relay host
 can deny access, and can present its own certificate to a browser that ignores
 the warning — but it cannot read a session, and it has no route into the LAN
 beyond the one port it already reaches.
+
+The optional cache changes that trust boundary only for public file chunks.
+Cloudflared speaks plaintext to a loopback-only listener, while cache misses
+still use the copied CA and verified router TLS. The cache account cannot read
+the tunnel token, has no capabilities or swap, and can write only its private
+cache directory. It rejects private capabilities even if Cloudflare is
+misrouted to it.
 
 ## Checking it
 

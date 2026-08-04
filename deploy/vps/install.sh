@@ -14,6 +14,8 @@ set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 templates="$here/templates"
+# shellcheck source=cache-user-guard.sh
+. "$here/cache-user-guard.sh"
 
 # --- output -----------------------------------------------------------------
 
@@ -25,12 +27,17 @@ else
 fi
 
 changed=0
+relay_changed=0
+cache_changed=0
+cache_user_created=0
 changes=()
 
 step()    { printf '%s==>%s %s\n' "$bold" "$reset" "$*"; }
 same()    { printf '    %sunchanged%s  %s\n' "$dim" "$reset" "$*"; }
 change()  { printf '    %schanged%s    %s\n' "$green" "$reset" "$*"
-            changed=1; changes+=("$*"); }
+            changed=1; relay_changed=1; changes+=("$*"); }
+cache_change() { printf '    %schanged%s    %s\n' "$green" "$reset" "$*"
+                 changed=1; cache_changed=1; changes+=("$*"); }
 warn()    { printf '    %swarning%s    %s\n' "$yellow" "$reset" "$*" >&2; }
 note()    { printf '    %s%s%s\n' "$dim" "$*" "$reset"; }
 fail()    { printf '%serror:%s %s\n' "$red" "$reset" "$*" >&2; exit 1; }
@@ -53,6 +60,13 @@ set -a; . "$env_file"; set +a
 : "${ORIGIN_PORT:=443}"
 : "${ORIGIN_CA:=}"
 : "${RELAY_PUBKEY:=}"
+: "${CACHE:=none}"
+: "${CACHE_BINARY:=}"
+: "${CACHE_BINARY_SHA256:=}"
+: "${CACHE_USER:=pi-router-cache}"
+: "${CACHE_PORT:=24444}"
+: "${CACHE_CAPACITY_BYTES:=20000000000}"
+: "${CACHE_PUBLIC_HOSTNAME:=}"
 
 [ "$(id -u)" = 0 ] || fail "run as root"
 [ -n "$RELAY_PUBKEY" ] || fail "RELAY_PUBKEY is not set"
@@ -61,6 +75,34 @@ case "$CONNECTOR" in
 cloudflared | none) ;;
 *) fail "CONNECTOR must be \"cloudflared\" or \"none\", not \"$CONNECTOR\"" ;;
 esac
+case "$CACHE" in
+enabled | none) ;;
+*) fail "CACHE must be \"enabled\" or \"none\", not \"$CACHE\"" ;;
+esac
+
+if [ "$CACHE" = enabled ]; then
+	[[ $CACHE_USER =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "CACHE_USER is not a valid system account name"
+	[ "$CACHE_USER" != "$RELAY_USER" ] || fail "CACHE_USER must differ from RELAY_USER"
+	[ "$CACHE_USER" != "$CONNECTOR_USER" ] || fail "CACHE_USER must differ from CONNECTOR_USER"
+	[[ $CACHE_PORT =~ ^[0-9]+$ ]] && [ "$CACHE_PORT" -ge 1 ] && [ "$CACHE_PORT" -le 65535 ] || \
+		fail "CACHE_PORT must be between 1 and 65535"
+	[ "$CACHE_PORT" != "$RELAY_PORT" ] || fail "CACHE_PORT must differ from RELAY_PORT"
+	[[ $CACHE_CAPACITY_BYTES =~ ^[1-9][0-9]*$ ]] || fail "CACHE_CAPACITY_BYTES must be positive"
+	[[ $ORIGIN_ADDR =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || \
+		fail "ORIGIN_ADDR cannot be used as a TLS server name"
+	if [ -n "$CACHE_PUBLIC_HOSTNAME" ]; then
+		[[ $CACHE_PUBLIC_HOSTNAME =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || \
+			fail "CACHE_PUBLIC_HOSTNAME is not a hostname"
+	fi
+	[ -f "$CACHE_BINARY" ] && [ -r "$CACHE_BINARY" ] || \
+		fail "CACHE_BINARY is not a readable regular file: $CACHE_BINARY"
+	command -v sha256sum >/dev/null || fail "sha256sum is required when CACHE=enabled"
+	command -v curl >/dev/null || fail "curl is required when CACHE=enabled"
+	existing_cache_unit=/etc/systemd/system/pi-router-cache.service
+	if ! check_cache_service_user "$existing_cache_unit" "$CACHE_USER"; then
+		fail "existing pi-router-cache.service uses a different or ambiguous User; uninstall it before changing CACHE_USER"
+	fi
+fi
 
 command -v nft >/dev/null || fail "nftables is not installed"
 command -v sshd >/dev/null || command -v /usr/sbin/sshd >/dev/null || \
@@ -91,6 +133,7 @@ render() {
 	    -e "s|@CLOUDFLARED_METRICS@|$CLOUDFLARED_METRICS|g" \
 	    -e "s|@ORIGIN_ADDR@|$ORIGIN_ADDR|g" \
 	    -e "s|@ORIGIN_PORT@|$ORIGIN_PORT|g" \
+	    -e "s|@CACHE_USER@|$CACHE_USER|g" \
 	    "$1"
 }
 
@@ -120,6 +163,28 @@ install_file() {
 	return 0
 }
 
+# Cache artifacts are replaced with rename(2), not written in place. Metadata
+# differences count as input changes because a service that cannot read its
+# fixed configuration will fail at its next unrelated restart.
+cache_install_file() {
+	local destination=$1 mode=$2 owner=$3 source=$4 label=${5:-$1}
+	local metadata temporary
+	metadata="$mode $owner"
+	if [ -f "$destination" ] && cmp -s "$source" "$destination" && \
+	   [ "$(stat -c '%a %U:%G' "$destination")" = "$metadata" ]; then
+		same "$label"
+		return 1
+	fi
+	if [ -e "$destination" ] && [ ! -e "$destination.pi-router-orig" ]; then
+		cp -a -- "$destination" "$destination.pi-router-orig"
+		warn "kept the previous $destination as $destination.pi-router-orig"
+	fi
+	temporary=$(mktemp "${destination%/*}/.pi-router-cache.XXXXXX")
+	install -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$source" "$temporary"
+	mv -fT -- "$temporary" "$destination"
+	cache_change "$label"
+}
+
 # --- accounts ---------------------------------------------------------------
 
 step "accounts"
@@ -143,6 +208,29 @@ if [ "$CONNECTOR" = cloudflared ]; then
 			--home-dir /nonexistent --no-create-home \
 			--comment "Cloudflare tunnel connector" "$CONNECTOR_USER"
 		change "created user $CONNECTOR_USER"
+	fi
+fi
+
+if [ "$CACHE" = enabled ]; then
+	if id -u "$CACHE_USER" >/dev/null 2>&1; then
+		cache_shell=$(getent passwd "$CACHE_USER" | cut -d: -f7)
+		case "$cache_shell" in
+		*/nologin | */false) same "user $CACHE_USER" ;;
+		*) fail "existing CACHE_USER $CACHE_USER has a login shell ($cache_shell)" ;;
+		esac
+		[ "$(id -u "$CACHE_USER")" != 0 ] || fail "CACHE_USER must not be uid 0"
+		getent group "$CACHE_USER" >/dev/null || \
+			fail "existing CACHE_USER requires a same-named group"
+	else
+		useradd --system --user-group --shell /usr/sbin/nologin \
+			--home-dir /nonexistent --no-create-home \
+			--comment "pi-router public chunk cache" "$CACHE_USER"
+		cache_user_created=1
+		cache_change "created user $CACHE_USER"
+	fi
+	if connector_gid=$(getent group "$CONNECTOR_USER" | cut -d: -f3); then
+		[[ " $(id -G "$CACHE_USER") " != *" $connector_gid "* ]] || \
+			fail "CACHE_USER must not belong to the connector token's group"
 	fi
 fi
 
@@ -261,6 +349,149 @@ if [ "$CONNECTOR" = cloudflared ]; then
 		"$(render "$templates/cloudflared.service")" "cloudflared.service" || true
 fi
 
+if [ "$CACHE" = enabled ] && [ -e /etc/cloudflared/tunnel-token ]; then
+	command -v setpriv >/dev/null || fail "setpriv is required to verify cache-user isolation"
+	if setpriv --reuid "$(id -u "$CACHE_USER")" --regid "$(id -g "$CACHE_USER")" \
+		--init-groups test -r /etc/cloudflared/tunnel-token; then
+		fail "CACHE_USER can read /etc/cloudflared/tunnel-token; remove its connector-group access"
+	fi
+fi
+
+# --- the public chunk cache -------------------------------------------------
+
+if [ "$CACHE" = enabled ]; then
+	step "public chunk cache"
+
+	cache_work=$(mktemp -d /var/tmp/pi-router-cache.install.XXXXXX)
+	cache_rollback=$(mktemp -d /var/tmp/pi-router-cache.rollback.XXXXXX)
+	cache_transaction_active=0
+	cleanup_cache_work() {
+		if [ "$cache_transaction_active" = 1 ] && declare -F rollback_cache >/dev/null; then
+			cache_transaction_active=0
+			rollback_cache
+		fi
+		rm -rf -- "$cache_work" "$cache_rollback"
+	}
+	trap cleanup_cache_work EXIT
+
+	install -m 0755 "$CACHE_BINARY" "$cache_work/routercache"
+	expected_checksum=${CACHE_BINARY_SHA256,,}
+	if [ -z "$expected_checksum" ] && [ -r "$CACHE_BINARY.sha256" ]; then
+		expected_checksum=$(awk 'NR == 1 { print tolower($1) }' "$CACHE_BINARY.sha256")
+		note "using $CACHE_BINARY.sha256"
+	fi
+	if [ -n "$expected_checksum" ]; then
+		[[ $expected_checksum =~ ^[0-9a-f]{64}$ ]] || fail "CACHE_BINARY_SHA256 is not a SHA-256 digest"
+		actual_checksum=$(sha256sum "$cache_work/routercache" | awk '{print $1}')
+		[ "$actual_checksum" = "$expected_checksum" ] || fail "CACHE_BINARY checksum does not match"
+	else
+		warn "CACHE_BINARY has no independent SHA-256; set CACHE_BINARY_SHA256"
+	fi
+
+	if command -v readelf >/dev/null; then
+		machine=$(readelf -h "$cache_work/routercache" 2>/dev/null | awk -F: '/Machine:/ { sub(/^[[:space:]]+/, "", $2); print $2 }')
+		case "$(uname -m):$machine" in
+		x86_64:*X86-64* | aarch64:*AArch64* | arm64:*AArch64* | armv7*:*ARM*) ;;
+		*) fail "CACHE_BINARY architecture ($machine) does not match $(uname -m)" ;;
+		esac
+	fi
+
+	if [ "$CONNECTOR" = cloudflared ] && [ -f /etc/cloudflared/router-ca.crt ]; then
+		cache_ca_source=/etc/cloudflared/router-ca.crt
+	elif [ -n "$ORIGIN_CA" ] && [ -f "$ORIGIN_CA" ]; then
+		cache_ca_source=$ORIGIN_CA
+	elif [ -f /etc/cloudflared/router-ca.crt ]; then
+		cache_ca_source=/etc/cloudflared/router-ca.crt
+	elif [ -f /etc/pi-router-cache/origin-ca.crt ]; then
+		cache_ca_source=/etc/pi-router-cache/origin-ca.crt
+	else
+		fail "CACHE=enabled requires ORIGIN_CA or an installed router-ca.crt"
+	fi
+	install -m 0644 "$cache_ca_source" "$cache_work/origin-ca.crt"
+
+	cat >"$cache_work/check.toml" <<CHECK_CONFIG
+listen = "127.0.0.1:$CACHE_PORT"
+cache_dir = "/var/cache/pi-router-cache"
+capacity_bytes = $CACHE_CAPACITY_BYTES
+origin_url = "https://127.0.0.1:$RELAY_PORT/api/browse/chunk/origin"
+origin_ca_file = "$cache_work/origin-ca.crt"
+origin_server_name = "$ORIGIN_ADDR"
+CHECK_CONFIG
+	"$cache_work/routercache" --config "$cache_work/check.toml" --check-config >/dev/null || \
+		fail "staged CACHE_BINARY or generated configuration did not validate"
+
+	cat >"$cache_work/cache.toml" <<CACHE_CONFIG
+# Generated by deploy/vps/install.sh. Local edits are overwritten.
+listen = "127.0.0.1:$CACHE_PORT"
+cache_dir = "/var/cache/pi-router-cache"
+capacity_bytes = $CACHE_CAPACITY_BYTES
+origin_url = "https://127.0.0.1:$RELAY_PORT/api/browse/chunk/origin"
+origin_ca_file = "/etc/pi-router-cache/origin-ca.crt"
+origin_server_name = "$ORIGIN_ADDR"
+CACHE_CONFIG
+	render "$templates/pi-router-cache.service" >"$cache_work/pi-router-cache.service"
+
+	cache_paths=(
+		/usr/local/lib/pi-router-cache/routercache
+		/etc/pi-router-cache/cache.toml
+		/etc/pi-router-cache/origin-ca.crt
+		/etc/systemd/system/pi-router-cache.service
+	)
+	cache_was_active=0
+	cache_was_enabled=0
+	systemctl is-active --quiet pi-router-cache.service && cache_was_active=1 || true
+	systemctl is-enabled --quiet pi-router-cache.service && cache_was_enabled=1 || true
+	for index in "${!cache_paths[@]}"; do
+		path=${cache_paths[$index]}
+		if [ -e "$path" ]; then
+			cp -a -- "$path" "$cache_rollback/$index"
+			touch "$cache_rollback/$index.present"
+		fi
+	done
+
+	rollback_cache() {
+		warn "cache verification failed; restoring the immediately previous cache deployment"
+		systemctl stop pi-router-cache.service >/dev/null 2>&1 || true
+		for index in "${!cache_paths[@]}"; do
+			path=${cache_paths[$index]}
+			if [ -e "$cache_rollback/$index.present" ]; then
+				temporary=$(mktemp "${path%/*}/.pi-router-cache.rollback.XXXXXX")
+				rm -f -- "$temporary"
+				cp -a -- "$cache_rollback/$index" "$temporary"
+				mv -fT -- "$temporary" "$path"
+			else
+				rm -f -- "$path"
+			fi
+		done
+		systemctl daemon-reload
+		if [ "$cache_was_enabled" = 1 ]; then
+			systemctl enable pi-router-cache.service >/dev/null 2>&1 || true
+		else
+			systemctl disable pi-router-cache.service >/dev/null 2>&1 || true
+		fi
+		if [ "$cache_was_active" = 1 ]; then
+			systemctl start pi-router-cache.service >/dev/null 2>&1 || \
+				warn "the previous cache deployment could not be restarted"
+		fi
+	}
+
+	install -d -m 0755 -o root -g root /usr/local/lib/pi-router-cache
+	install -d -m 0750 -o root -g "$CACHE_USER" /etc/pi-router-cache
+	install -d -m 0700 -o "$CACHE_USER" -g "$CACHE_USER" /var/cache/pi-router-cache
+	if [ "$cache_user_created" = 1 ]; then
+		install -m 0600 -o root -g root /dev/null /etc/pi-router-cache/.user-created
+	fi
+	cache_transaction_active=1
+	cache_install_file /usr/local/lib/pi-router-cache/routercache 755 root:root \
+		"$cache_work/routercache" "cache binary" || true
+	cache_install_file /etc/pi-router-cache/cache.toml 640 "root:$CACHE_USER" \
+		"$cache_work/cache.toml" "cache configuration" || true
+	cache_install_file /etc/pi-router-cache/origin-ca.crt 644 root:root \
+		"$cache_work/origin-ca.crt" "cache origin CA" || true
+	cache_install_file /etc/systemd/system/pi-router-cache.service 644 root:root \
+		"$cache_work/pi-router-cache.service" "pi-router-cache.service" || true
+fi
+
 # --- documentation ----------------------------------------------------------
 
 # Both units point at this path in their Documentation=, so it is worth
@@ -291,7 +522,7 @@ done
 
 # Restart only what changed, and only after everything is written: restarting
 # the connector mid-install would take remote access down for no reason.
-if [ "$changed" = 1 ]; then
+if [ "$relay_changed" = 1 ]; then
 	for service in "${services[@]}"; do
 		systemctl restart "$service"
 	done
@@ -303,6 +534,44 @@ else
 			change "started $service"
 		}
 	done
+fi
+
+if [ "$CACHE" = enabled ]; then
+	if ! systemctl is-enabled --quiet pi-router-cache.service; then
+		systemctl enable pi-router-cache.service >/dev/null
+		cache_change "enabled pi-router-cache.service"
+	fi
+
+	cache_start_error=''
+	if [ "$cache_changed" = 1 ]; then
+		systemctl restart pi-router-cache.service || cache_start_error="restart failed"
+	elif ! systemctl is-active --quiet pi-router-cache.service; then
+		systemctl start pi-router-cache.service || cache_start_error="start failed"
+		[ -n "$cache_start_error" ] || cache_change "started pi-router-cache.service"
+	fi
+
+	cache_ready=0
+	if [ -z "$cache_start_error" ]; then
+		for _ in {1..10}; do
+			if curl --fail --silent --show-error --max-time 2 \
+				"http://127.0.0.1:$CACHE_PORT/healthz" >/dev/null 2>&1 && \
+			   curl --fail --silent --show-error --max-time 2 \
+				"http://127.0.0.1:$CACHE_PORT/readyz" >/dev/null 2>&1; then
+				cache_ready=1
+				break
+			fi
+			sleep 1
+		done
+	fi
+	if [ -n "$cache_start_error" ] || [ "$cache_ready" != 1 ]; then
+		cache_transaction_active=0
+		rollback_cache
+		fail "pi-router-cache failed restart, health, or readiness verification"
+	fi
+	[ "$cache_changed" != 1 ] || cache_change "restarted and verified pi-router-cache.service"
+	cache_transaction_active=0
+	rm -rf -- "$cache_work" "$cache_rollback"
+	trap - EXIT
 fi
 
 # --- a previous deployment --------------------------------------------------
@@ -346,9 +615,15 @@ step "the forward"
 # asking is whether the port carries traffic, so ask that.
 carries_traffic() {
 	command -v curl >/dev/null || return 0   # cannot tell; assume it does
-	local code
-	code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 8 \
-		"https://127.0.0.1:$RELAY_PORT/api/health" 2>/dev/null || true)
+	local code ca_args=()
+	if [ -f /etc/cloudflared/router-ca.crt ]; then
+		ca_args=(--cacert /etc/cloudflared/router-ca.crt)
+	elif [ -f /etc/pi-router-cache/origin-ca.crt ]; then
+		ca_args=(--cacert /etc/pi-router-cache/origin-ca.crt)
+	fi
+	code=$(curl --silent --show-error "${ca_args[@]}" -o /dev/null -w '%{http_code}' --max-time 8 \
+		--resolve "$ORIGIN_ADDR:$RELAY_PORT:127.0.0.1" \
+		"https://$ORIGIN_ADDR:$RELAY_PORT/api/health" 2>/dev/null || true)
 	[ -n "$code" ] && [ "$code" != 000 ]
 }
 
@@ -397,6 +672,7 @@ cat <<REPORT
   relay account   $RELAY_USER, key restricted to 127.0.0.1:$RELAY_PORT
   origin          $ORIGIN_ADDR:$ORIGIN_PORT redirected for uid $(id -u "$CONNECTOR_USER" 2>/dev/null || echo '?')
   connector       $CONNECTOR
+  cache           $CACHE${CACHE_PUBLIC_HOSTNAME:+ for $CACHE_PUBLIC_HOSTNAME}
 
 Check it end to end with ./status.sh, and from the router with:
 

@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -21,6 +22,7 @@ func testAssets() fstest.MapFS {
 		"assets/index-abc123.js.br": {Data: []byte("brotli-browse-js")},
 		"assets/index-abc123.js.gz": {Data: []byte("gzip-browse-js")},
 		"assets/plain-def456.css":   {Data: []byte("body{}")},
+		"download-worker.js":        {Data: []byte("self.addEventListener('fetch',()=>{})")},
 	}
 }
 
@@ -173,8 +175,35 @@ func TestStaticCachesHashedAssetsHard(t *testing.T) {
 	// The shell names the current bundle, so it must never be cached hard: a
 	// stale one would load a bundle that no longer exists.
 	shell := get(t, handler, "/", "br")
-	if cache := shell.Header().Get("Cache-Control"); strings.Contains(cache, "immutable") {
-		t.Fatalf("the shell was cached immutably: %q", cache)
+	if cache := shell.Header().Get("Cache-Control"); cache != "no-cache" {
+		t.Fatalf("shell Cache-Control = %q, want no-cache", cache)
+	}
+}
+
+func TestShellETagsAreRepresentationSpecificAndRevalidate(t *testing.T) {
+	handler := newStaticServer(t)
+	identity := get(t, handler, "/", "identity")
+	brotliResponse := get(t, handler, "/", "br")
+	if identity.Header().Get("ETag") == "" || brotliResponse.Header().Get("ETag") == "" {
+		t.Fatal("a shell representation has no ETag")
+	}
+	if identity.Header().Get("ETag") == brotliResponse.Header().Get("ETag") {
+		t.Fatal("shell representations share an ETag")
+	}
+	if vary := identity.Header().Get("Vary"); !strings.Contains(vary, "Accept-Encoding") {
+		t.Fatalf("identity Vary = %q", vary)
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.Header.Set("Accept-Encoding", "br")
+	request.Header.Set("If-None-Match", brotliResponse.Header().Get("ETag"))
+	revalidated := httptest.NewRecorder()
+	handler.ServeHTTP(revalidated, request)
+	if revalidated.Code != http.StatusNotModified || revalidated.Body.Len() != 0 {
+		t.Fatalf("revalidation = %d with %d bytes", revalidated.Code, revalidated.Body.Len())
+	}
+	if revalidated.Header().Get("Content-Encoding") != "br" {
+		t.Fatalf("304 Content-Encoding = %q", revalidated.Header().Get("Content-Encoding"))
 	}
 }
 
@@ -189,5 +218,85 @@ func TestStaticStillJSONsUnknownAPIPaths(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Header().Get("Content-Type"), "json") {
 		t.Fatalf("Content-Type = %q, want JSON", recorder.Header().Get("Content-Type"))
+	}
+}
+
+func TestStaticServesDownloadWorkerWithNarrowUncachedScope(t *testing.T) {
+	handler := newStaticServer(t)
+	recorder := get(t, handler, "/download-worker.js", "")
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	if contentType := recorder.Header().Get("Content-Type"); !strings.Contains(contentType, "javascript") {
+		t.Fatalf("Content-Type = %q, want JavaScript", contentType)
+	}
+	if cache := recorder.Header().Get("Cache-Control"); !strings.Contains(cache, "no-store") {
+		t.Fatalf("Cache-Control = %q, want no-store", cache)
+	}
+	if scope := recorder.Header().Get("Service-Worker-Allowed"); scope != "/_download/" {
+		t.Fatalf("Service-Worker-Allowed = %q, want /_download/", scope)
+	}
+}
+
+func TestMissingDownloadWorkerDoesNotFallThroughToHTML(t *testing.T) {
+	assets := testAssets()
+	delete(assets, "download-worker.js")
+	server := &Server{log: discardLogger(), browser: &Browser{}}
+	recorder := get(t, server.staticHandler(assets), "/download-worker.js", "")
+
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", recorder.Code)
+	}
+	if strings.Contains(recorder.Body.String(), "<!doctype html>") {
+		t.Fatalf("missing worker fell through to HTML: %q", recorder.Body.String())
+	}
+}
+
+func TestSecurityHeadersAllowOnlySelfWorkers(t *testing.T) {
+	server := &Server{}
+	handler := server.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	recorder := get(t, handler, "/", "")
+
+	policy := recorder.Header().Get("Content-Security-Policy")
+	if !strings.Contains(policy, "worker-src 'self'") {
+		t.Fatalf("Content-Security-Policy = %q, want worker-src 'self'", policy)
+	}
+}
+
+func TestSecurityHeadersAllowFontCDNOnlyForSocketClassifiedRelay(t *testing.T) {
+	server := &Server{source: sourceClassifier{
+		lan:  netip.MustParsePrefix("192.168.50.0/24"),
+		self: netip.MustParseAddr("192.168.50.1"),
+	}}
+	handler := server.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	request := httptest.NewRequest(http.MethodGet, "https://router.jpoop.in/", nil)
+	request.RemoteAddr = "192.168.50.42:5000"
+	request.Header.Set("X-Forwarded-For", "127.0.0.1")
+	lan := httptest.NewRecorder()
+	handler.ServeHTTP(lan, request)
+	if policy := lan.Header().Get("Content-Security-Policy"); strings.Contains(policy, "cdn.jsdelivr.net") {
+		t.Fatalf("LAN policy allows the CDN: %q", policy)
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "https://192.168.50.1/", nil)
+	request.RemoteAddr = "192.168.50.1:5000"
+	request.Header.Set("X-Forwarded-For", "192.168.50.42")
+	relayed := httptest.NewRecorder()
+	handler.ServeHTTP(relayed, request)
+	policy := relayed.Header().Get("Content-Security-Policy")
+	if !strings.Contains(policy, "font-src 'self' https://cdn.jsdelivr.net") {
+		t.Fatalf("relay policy = %q", policy)
+	}
+	if strings.Count(policy, "https://cdn.jsdelivr.net") != 1 {
+		t.Fatalf("CDN escaped font-src: %q", policy)
+	}
+	if referrer := relayed.Header().Get("Referrer-Policy"); referrer != "no-referrer" {
+		t.Fatalf("Referrer-Policy = %q", referrer)
 	}
 }

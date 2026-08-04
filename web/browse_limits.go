@@ -26,10 +26,41 @@ type listingCache struct {
 }
 
 type cacheEntry struct {
-	key     string
-	body    []byte
-	etag    string
-	expires time.Time
+	key      string
+	response listingResponse
+	expires  time.Time
+}
+
+type listingRepresentation struct {
+	body []byte
+	etag string
+}
+
+type listingResponse struct {
+	representations map[string]listingRepresentation
+	public          bool
+}
+
+func newListingResponse(body []byte, public bool) listingResponse {
+	response := listingResponse{
+		representations: map[string]listingRepresentation{
+			"identity": {body: body, etag: strongETag(body)},
+		},
+		public: public,
+	}
+	if !public {
+		return response
+	}
+	for _, encoding := range []string{"br", "gzip"} {
+		compressed, err := encodeBody(encoding, body)
+		if err == nil && len(compressed) < len(body) {
+			response.representations[encoding] = listingRepresentation{
+				body: compressed,
+				etag: strongETag(compressed),
+			}
+		}
+	}
+	return response
 }
 
 func newListingCache(ttl time.Duration, limit int) *listingCache {
@@ -48,35 +79,36 @@ func newListingCache(ttl time.Duration, limit int) *listingCache {
 	}
 }
 
-// Get returns a cached body and its ETag.
-func (c *listingCache) Get(key string) ([]byte, string, bool) {
+// Get returns a cached set of response representations.
+func (c *listingCache) Get(key string) (listingResponse, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	element, ok := c.entries[key]
 	if !ok {
-		return nil, "", false
+		return listingResponse{}, false
 	}
 	entry := element.Value.(*cacheEntry)
 	if c.now().After(entry.expires) {
 		c.order.Remove(element)
 		delete(c.entries, key)
-		return nil, "", false
+		return listingResponse{}, false
 	}
 	c.order.MoveToFront(element)
-	return entry.body, entry.etag, true
+	return entry.response, true
 }
 
-// Put stores a body under a key.
-func (c *listingCache) Put(key string, body []byte, etag string) {
+// Put stores a body and builds public compressed representations once.
+func (c *listingCache) Put(key string, body []byte, public bool) listingResponse {
+	response := newListingResponse(body, public)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if element, ok := c.entries[key]; ok {
 		entry := element.Value.(*cacheEntry)
-		entry.body, entry.etag, entry.expires = body, etag, c.now().Add(c.ttl)
+		entry.response, entry.expires = response, c.now().Add(c.ttl)
 		c.order.MoveToFront(element)
-		return
+		return response
 	}
 	for c.order.Len() >= c.limit {
 		oldest := c.order.Back()
@@ -86,8 +118,9 @@ func (c *listingCache) Put(key string, body []byte, etag string) {
 		c.order.Remove(oldest)
 		delete(c.entries, oldest.Value.(*cacheEntry).key)
 	}
-	entry := &cacheEntry{key: key, body: body, etag: etag, expires: c.now().Add(c.ttl)}
+	entry := &cacheEntry{key: key, response: response, expires: c.now().Add(c.ttl)}
 	c.entries[key] = c.order.PushFront(entry)
+	return response
 }
 
 // --- request rate ----------------------------------------------------------
@@ -114,6 +147,51 @@ type rateBucket struct {
 	// in the first second of it.
 	tokens float64
 	seen   time.Time
+}
+
+// manifestRate separately bounds expensive full-file manifest hashing. It
+// refuses only sustained preparation bursts; chunk serving has its own limits.
+type manifestRate struct {
+	mu        sync.Mutex
+	buckets   map[string]*rateBucket
+	perMinute int
+	now       func() time.Time
+}
+
+func newManifestRate(perMinute int) *manifestRate {
+	if perMinute <= 0 {
+		perMinute = 30
+	}
+	return &manifestRate{buckets: make(map[string]*rateBucket), perMinute: perMinute, now: time.Now}
+}
+
+func (r *manifestRate) Allow(source string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	burst := float64(min(r.perMinute, 4))
+	bucket := r.buckets[source]
+	if bucket == nil {
+		if len(r.buckets) >= 4096 {
+			for key, existing := range r.buckets {
+				if now.Sub(existing.seen) > 5*time.Minute {
+					delete(r.buckets, key)
+				}
+			}
+		}
+		if len(r.buckets) >= 4096 {
+			return false
+		}
+		bucket = &rateBucket{tokens: burst, seen: now}
+		r.buckets[source] = bucket
+	}
+	bucket.tokens = min(burst, bucket.tokens+now.Sub(bucket.seen).Seconds()*burst/60)
+	bucket.seen = now
+	if bucket.tokens < 1 {
+		return false
+	}
+	bucket.tokens--
+	return true
 }
 
 func newBrowseRate(perMinute int, maxDelay time.Duration) *browseRate {

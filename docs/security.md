@@ -181,6 +181,29 @@ What follows from it, and what does not:
 If the intent ever changes, the fix is `auth = "user"` on that host — every
 visitor then supplies their own credentials — not a tightening of the limits.
 
+### The VPS cache holds public chunks in plaintext
+
+With `CACHE=enabled`, cloudflared forwards only the anchored
+`^/api/browse/chunk/public$` path to a plaintext loopback listener. This is
+acceptable only because those bytes are already public to anyone with a valid
+short-lived capability and both processes are on one VPS. It is not acceptable
+for private chunks: their route remains the current catch-all origin, and the
+cache independently rejects capabilities not marked public.
+
+The cache does not trust Cloudflare's routing decision. It verifies the
+router-signed capability on hits and misses, follows no origin redirects, and
+caches only a verified response explicitly labelled public with matching
+digest, chunk, profile, and length. Misses cross the SSH reverse forward under
+TLS verified with the same copied public CA and `ORIGIN_ADDR` server name.
+Cloudflare edge caching is bypassed for this path so these checks cannot be
+skipped by an edge object.
+
+The service has a separate no-login account, cannot read `/etc/cloudflared` or
+its tunnel token, can connect and bind only on loopback, has no capabilities or
+swap, and writes only `/var/cache/pi-router-cache`. The 20 GB store has LRU
+eviction and no TTL because objects are immutable; purge it when public access
+is withdrawn or the trust decision changes.
+
 ### A visitor's own file-server credentials pass through this router
 
 Browsing `fileserver` means typing a campus password into a page served by a

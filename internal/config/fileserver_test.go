@@ -57,6 +57,9 @@ func TestFileserverDefaults(t *testing.T) {
 	if limits.MaxConcurrent != 8 || limits.PerSourceDownloads != 3 {
 		t.Errorf("concurrency defaults = %d/%d", limits.MaxConcurrent, limits.PerSourceDownloads)
 	}
+	if limits.ChecksumConcurrent != 2 || limits.VersionRecords != 512 {
+		t.Errorf("chunk protocol defaults = %d/%d", limits.ChecksumConcurrent, limits.VersionRecords)
+	}
 	if limits.ListCacheTTL.Duration != 10*time.Second {
 		t.Errorf("list cache ttl = %s", limits.ListCacheTTL.Duration)
 	}

@@ -1,0 +1,56 @@
+# Installed by deploy/vps/install.sh. Local edits are overwritten.
+
+[Unit]
+Description=pi-router public chunk cache
+Documentation=file:///usr/share/doc/pi-router/remote-access.md
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@CACHE_USER@
+Group=@CACHE_USER@
+ExecStartPre=/usr/local/lib/pi-router-cache/routercache --config /etc/pi-router-cache/cache.toml --check-config
+ExecStart=/usr/local/lib/pi-router-cache/routercache --config /etc/pi-router-cache/cache.toml
+Restart=always
+RestartSec=5s
+TimeoutStopSec=15s
+
+CacheDirectory=pi-router-cache
+CacheDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+IPAddressDeny=any
+IPAddressAllow=localhost
+InaccessiblePaths=-/etc/cloudflared
+ReadWritePaths=/var/cache/pi-router-cache
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

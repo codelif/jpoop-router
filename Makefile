@@ -20,6 +20,8 @@ VERSION  ?= $(patsubst v%,%,$(if $(DESCRIBE),$(DESCRIBE),0.0.0+git$(COMMIT)))$(D
 
 GOARCH ?= arm64
 GOOS   ?= linux
+VPS_GOARCH ?= amd64
+VPS_GOOS   ?= linux
 
 BUILD_DIR := build
 DIST_DIR  := dist
@@ -69,7 +71,9 @@ help: ## Show this help
 .PHONY: ui
 ui: $(UI_DIST) ## Build the dashboard
 
-$(UI_DIST): $(UI_DIR)/package.json $(shell find $(UI_DIR)/src -type f 2>/dev/null)
+$(UI_DIST): $(UI_DIR)/package.json $(UI_DIR)/package-lock.json \
+	$(UI_DIR)/vite.config.js $(UI_DIR)/index.html $(UI_DIR)/admin.html \
+	$(shell find $(UI_DIR)/src -type f 2>/dev/null)
 	cd $(UI_DIR) && npm ci --no-audit --no-fund && npm run build
 	@touch $(UI_DIST)
 
@@ -90,11 +94,21 @@ build-host: ui ## Build for the local machine, for development
 		go build -ldflags '$(LDFLAGS)' -o $(BUILD_DIR)/$$binary ./cmd/$$binary; \
 	done
 
+.PHONY: vps-cache
+vps-cache: ## Build the standalone VPS cache
+	@mkdir -p $(BUILD_DIR)
+	GOOS=$(VPS_GOOS) GOARCH=$(VPS_GOARCH) go build -trimpath -ldflags '$(LDFLAGS)' \
+		-o $(BUILD_DIR)/routercache ./cmd/routercache
+
 # --- quality ----------------------------------------------------------------
 
 .PHONY: test
 test: ## Run the Go test suite
 	go test ./...
+
+.PHONY: test-ui
+test-ui: ## Run the UI unit and static checks
+	cd $(UI_DIR) && npm test && npm run check
 
 .PHONY: test-race
 test-race: ## Run tests with the race detector
@@ -119,7 +133,7 @@ vuln: ## Check dependencies for known vulnerabilities
 	govulncheck ./...
 
 .PHONY: check
-check: lint test ## Everything CI runs
+check: lint test test-ui ui ## Everything CI runs
 
 # --- packaging --------------------------------------------------------------
 

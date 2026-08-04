@@ -90,13 +90,16 @@ export function clockTime(timestamp) {
 
 export function dateTime(timestamp) {
   if (!timestamp) return 'never';
-  return new Date(Number(timestamp) * 1000).toLocaleString([], {
+  const date = new Date(Number(timestamp) * 1000);
+  const options = {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
-  });
+  };
+  if (date.getFullYear() !== new Date().getFullYear()) options.year = 'numeric';
+  return date.toLocaleString([], options);
 }
 
 export function temperature(milliCelsius) {

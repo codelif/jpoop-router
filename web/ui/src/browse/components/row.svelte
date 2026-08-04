@@ -16,7 +16,7 @@
   import ChevronIcon from '@lucide/svelte/icons/chevron-right';
   import { bytes, dateTime, since } from '$lib/format.js';
 
-  let { entry, href = '', denied = false, selected = false, onOpen } = $props();
+  let { entry, href = '', denied = false, selected = false, onOpen, onDownload } = $props();
 
   // A plain link for a file, so the browser owns the transfer: it can resume an
   // interrupted 350 MB download instead of restarting, show its own progress,
@@ -49,7 +49,13 @@
     <FileIcon name={entry.name} dir={entry.dir} {denied} />
 
     {#if isLink}
-      <a class="row-hit truncate" {href} title={entry.name} download={entry.name}>{entry.name}</a>
+      <a
+        class="row-hit truncate"
+        {href}
+        title={entry.name}
+        download={entry.name}
+        onclick={onDownload}
+      >{entry.name}</a>
     {:else}
       <button type="button" class="row-hit truncate" title={entry.name} onclick={onOpen}>
         {entry.name}

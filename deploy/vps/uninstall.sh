@@ -19,15 +19,32 @@ fi
 
 : "${RELAY_USER:=pi-router-relay}"
 : "${CONNECTOR:=cloudflared}"
+: "${CACHE:=none}"
+: "${CACHE_USER:=pi-router-cache}"
+: "${CACHE_PATH_RULE_REMOVED:=0}"
 : "${PURGE:=0}"
 
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 
 say() { printf '  %s\n' "$*"; }
 
+# Cloudflare owns this rule outside the host. Stopping the cache first would
+# turn the exact public chunk path into an outage while the catch-all remains
+# healthy, so require an explicit acknowledgement before touching any service.
+if [ "$CACHE" = enabled ] || [ -e /etc/systemd/system/pi-router-cache.service ] || \
+   [ -e /usr/local/lib/pi-router-cache/routercache ]; then
+	if [ "$CACHE_PATH_RULE_REMOVED" != 1 ]; then
+		say "WARNING: remove the Cloudflare path rule ^/api/browse/chunk/public$ first."
+		say "Leave the existing catch-all origin in place, then rerun with:"
+		say "  sudo CACHE_PATH_RULE_REMOVED=1 ./uninstall.sh ${1:-relay.env}"
+		exit 1
+	fi
+	say "Cloudflare cache path rule removal acknowledged"
+fi
+
 # --- services ---------------------------------------------------------------
 
-for service in cloudflared.service pi-router-origin-relay.service; do
+for service in pi-router-cache.service cloudflared.service pi-router-origin-relay.service; do
 	if systemctl is-enabled "$service" >/dev/null 2>&1 ||
 	   systemctl is-active "$service" >/dev/null 2>&1; then
 		systemctl disable --now "$service" >/dev/null 2>&1 || true
@@ -61,6 +78,13 @@ restore /etc/ssh/sshd_config.d/50-pi-router-relay.conf
 restore /etc/ssh/pi-router-relay.keys
 restore /etc/systemd/system/pi-router-origin-relay.service
 [ "$CONNECTOR" = cloudflared ] && restore /etc/systemd/system/cloudflared.service
+cache_user_was_created=0
+[ -f /etc/pi-router-cache/.user-created ] && cache_user_was_created=1
+restore /etc/systemd/system/pi-router-cache.service
+restore /usr/local/lib/pi-router-cache/routercache
+restore /etc/pi-router-cache/cache.toml
+restore /etc/pi-router-cache/origin-ca.crt
+rmdir /usr/local/lib/pi-router-cache 2>/dev/null || true
 
 rm -rf /etc/pi-router-relay
 rm -f /usr/share/doc/pi-router/remote-access.md
@@ -89,8 +113,18 @@ if [ "$PURGE" = 1 ]; then
 		userdel "$RELAY_USER" 2>/dev/null || true
 		say "removed the account $RELAY_USER"
 	fi
+	rm -rf /var/cache/pi-router-cache
+	say "purged /var/cache/pi-router-cache"
+	if [ "$cache_user_was_created" = 1 ] && id -u "$CACHE_USER" >/dev/null 2>&1; then
+		userdel "$CACHE_USER" 2>/dev/null || true
+		say "removed the installer-created account $CACHE_USER"
+	elif id -u "$CACHE_USER" >/dev/null 2>&1; then
+		say "kept the preexisting account $CACHE_USER"
+	fi
+	rm -f /etc/pi-router-cache/.user-created
+	rmdir /etc/pi-router-cache 2>/dev/null || true
 else
-	say "kept the account $RELAY_USER and /etc/cloudflared (PURGE=1 removes them)"
+	say "kept the accounts, /etc/cloudflared, and cache storage (PURGE=1 removes managed data)"
 fi
 
 echo

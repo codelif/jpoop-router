@@ -47,27 +47,35 @@ func (s *Server) routes(version string) (http.Handler, error) {
 		mux.HandleFunc("GET /api/browse/hosts", s.browser.handleBrowseHosts)
 		mux.HandleFunc("GET /api/browse/list", s.browser.handleBrowseList)
 		mux.HandleFunc("GET /api/browse/file", s.browser.handleBrowseFile)
+		mux.HandleFunc("POST /api/browse/download-manifest", s.browser.handleDownloadManifest)
+		mux.HandleFunc("GET /api/browse/chunk-key", s.browser.handleChunkKey)
+		mux.HandleFunc("GET /api/browse/chunk/public", s.browser.handlePublicChunk)
+		mux.HandleFunc("HEAD /api/browse/chunk/public", s.browser.handlePublicChunk)
+		mux.HandleFunc("GET /api/browse/chunk/origin", s.browser.handlePublicChunk)
+		mux.HandleFunc("HEAD /api/browse/chunk/origin", s.browser.handlePublicChunk)
+		mux.HandleFunc("GET /api/browse/chunk/private", s.browser.handlePrivateChunk)
+		mux.HandleFunc("HEAD /api/browse/chunk/private", s.browser.handlePrivateChunk)
 		mux.HandleFunc("POST /api/browse/session", s.browser.handleBrowseSignIn)
 		mux.HandleFunc("DELETE /api/browse/session", s.browser.handleBrowseSignOut)
 
 		// What the browser is costing, for the dashboard. Authenticated,
 		// because the people using the browser have no business seeing how
 		// much of the day's allowance is left.
-		mux.Handle("GET /api/fileserver", s.authenticated(s.browser.handleFileserverStatus))
+		mux.Handle("GET /api/fileserver", s.authenticated(compressResponse("/api/fileserver", s.browser.handleFileserverStatus)))
 	}
 
 	// --- authenticated ---
 	mux.Handle("GET /api/session", s.authenticated(s.handleSessionProbe))
 	mux.Handle("GET /api/snapshot", s.authenticated(s.handleSnapshot))
 	mux.Handle("GET /api/events", s.authenticated(s.handleEvents))
-	mux.Handle("GET /api/usage", s.authenticated(s.handleUsage))
-	mux.Handle("GET /api/samples", s.authenticated(s.handleSamples))
+	mux.Handle("GET /api/usage", s.authenticated(compressResponse("/api/usage", s.handleUsage)))
+	mux.Handle("GET /api/samples", s.authenticated(compressResponse("/api/samples", s.handleSamples)))
 	mux.Handle("GET /api/clients", s.authenticated(s.handleClients))
 	mux.Handle("GET /api/sessions", s.authenticated(s.handleSessions))
-	mux.Handle("GET /api/uplink/scan", s.authenticated(s.handleScan))
-	mux.Handle("GET /api/usage.csv", s.authenticated(s.handleUsageCSV))
-	mux.Handle("GET /api/firmware", s.authenticated(s.handleFirmwareStatus))
-	mux.Handle("GET /api/backups", s.authenticated(s.handleBackups))
+	mux.Handle("GET /api/uplink/scan", s.authenticated(compressResponse("/api/uplink/scan", s.handleScan)))
+	mux.Handle("GET /api/usage.csv", s.authenticated(compressResponse("/api/usage.csv", s.handleUsageCSV)))
+	mux.Handle("GET /api/firmware", s.authenticated(compressResponse("/api/firmware", s.handleFirmwareStatus)))
+	mux.Handle("GET /api/backups", s.authenticated(compressResponse("/api/backups", s.handleBackups)))
 	mux.Handle("GET /api/stream", s.authenticated(s.handleStream))
 
 	mux.Handle("DELETE /api/session", s.authenticated(s.handleLogout))
@@ -97,7 +105,7 @@ func (s *Server) routes(version string) (http.Handler, error) {
 
 	var handler http.Handler = mux
 	handler = noStore(handler)
-	handler = securityHeaders(handler)
+	handler = s.securityHeaders(handler)
 	handler = recoverPanic(s.log, handler)
 	return handler, nil
 }
@@ -134,6 +142,21 @@ func (s *Server) staticHandler(assets fs.FS) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/")
+		isDownloadWorker := path == "download-worker.js"
+
+		// This stable name is security-sensitive: if a build ever omits it, do
+		// not answer with the browse SPA and ask the browser to execute HTML as a
+		// service worker. The response also prevents this root script from being
+		// registered with a scope broader than the virtual download namespace.
+		if isDownloadWorker {
+			if _, err := fs.Stat(assets, path); err != nil {
+				http.Error(w, "download worker unavailable", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store, max-age=0")
+			w.Header().Set("Service-Worker-Allowed", "/_download/")
+		}
 
 		// Never serve a shell as though it were an asset: "/admin.html" must
 		// not be a second, unversioned name for the dashboard, because a
@@ -189,67 +212,108 @@ var precompressed = []struct{ encoding, suffix string }{
 // Returns false when there is nothing precompressed to serve, leaving the
 // caller to send the file as it is.
 func servePrecompressed(w http.ResponseWriter, r *http.Request, assets fs.FS, path string) bool {
-	accepted := r.Header.Get("Accept-Encoding")
-	if accepted == "" {
+	identity, err := fs.Stat(assets, path)
+	if err != nil {
 		return false
 	}
 
+	available := map[string]bool{"identity": true}
 	for _, candidate := range precompressed {
-		if !acceptsEncoding(accepted, candidate.encoding) {
-			continue
+		if info, statErr := fs.Stat(assets, path+candidate.suffix); statErr == nil && info.Size() < identity.Size() {
+			available[candidate.encoding] = true
 		}
-		file, err := assets.Open(path + candidate.suffix)
-		if err != nil {
-			continue
-		}
-		defer file.Close()
-
-		seeker, ok := file.(io.ReadSeeker)
-		if !ok {
-			continue
-		}
-
-		header := w.Header()
-		// The compressed file has no useful extension of its own, so the type
-		// has to come from the name the client actually asked for.
-		if contentType := mime.TypeByExtension(pathpkg.Ext(path)); contentType != "" {
-			header.Set("Content-Type", contentType)
-		}
-		header.Set("Content-Encoding", candidate.encoding)
-		// Without this a cache that saw one client's compressed response could
-		// hand it to a client that cannot decode it.
-		header.Add("Vary", "Accept-Encoding")
-		// The stored length describes the compressed bytes, and ServeContent
-		// will set it from the file itself.
-		header.Del("Content-Length")
-
-		http.ServeContent(w, r, path+candidate.suffix, time.Time{}, seeker)
+	}
+	if available["br"] || available["gzip"] {
+		addVary(w.Header(), "Accept-Encoding")
+	}
+	encoding, acceptable := negotiateEncoding(r.Header.Get("Accept-Encoding"), available)
+	if !acceptable {
+		http.Error(w, "no acceptable response encoding", http.StatusNotAcceptable)
 		return true
 	}
-	return false
+	if encoding == "identity" {
+		return false
+	}
+
+	var suffix string
+	for _, candidate := range precompressed {
+		if candidate.encoding == encoding {
+			suffix = candidate.suffix
+			break
+		}
+	}
+	file, err := assets.Open(path + suffix)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+
+	seeker, ok := file.(io.ReadSeeker)
+	if !ok {
+		return false
+	}
+
+	header := w.Header()
+	// The compressed file has no useful extension of its own, so the type
+	// has to come from the name the client actually asked for.
+	if contentType := mime.TypeByExtension(pathpkg.Ext(path)); contentType != "" {
+		header.Set("Content-Type", contentType)
+	}
+	header.Set("Content-Encoding", encoding)
+	header.Del("Content-Length")
+
+	http.ServeContent(w, r, path+suffix, time.Time{}, seeker)
+	return true
 }
 
 func serveShell(w http.ResponseWriter, r *http.Request, assets fs.FS, name string) {
-	// The shells are small but they are the first request of every visit, and
-	// on a link this slow the round trip they save is worth more than the
-	// bytes.
-	if servePrecompressed(w, r, assets, name) {
-		return
-	}
-
-	file, err := assets.Open(name)
+	identity, err := fs.ReadFile(assets, name)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "that page is unavailable")
 		return
 	}
-	defer file.Close()
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if seeker, ok := file.(io.ReadSeeker); ok {
-		http.ServeContent(w, r, name, time.Time{}, seeker)
+	type shellRepresentation struct {
+		body []byte
+		etag string
+	}
+	representations := map[string]shellRepresentation{
+		"identity": {body: identity, etag: strongETag(identity)},
+	}
+	for _, candidate := range precompressed {
+		body, readErr := fs.ReadFile(assets, name+candidate.suffix)
+		if readErr == nil && len(body) < len(identity) {
+			representations[candidate.encoding] = shellRepresentation{body: body, etag: strongETag(body)}
+		}
+	}
+
+	header := w.Header()
+	header.Set("Cache-Control", "no-cache")
+	header.Set("Content-Type", "text/html; charset=utf-8")
+	if len(representations) > 1 {
+		addVary(header, "Accept-Encoding")
+	}
+	available := make(map[string]bool, len(representations))
+	for encoding := range representations {
+		available[encoding] = true
+	}
+	encoding, acceptable := negotiateEncoding(r.Header.Get("Accept-Encoding"), available)
+	if !acceptable {
+		http.Error(w, "no acceptable response encoding", http.StatusNotAcceptable)
 		return
 	}
-	io.Copy(w, file)
+	representation := representations[encoding]
+	header.Set("ETag", representation.etag)
+	if encoding != "identity" {
+		header.Set("Content-Encoding", encoding)
+	} else {
+		header.Del("Content-Encoding")
+	}
+	if match := r.Header.Get("If-None-Match"); match != "" && etagMatches(match, representation.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	writeBufferedResponse(w, r, http.StatusOK, representation.body)
 }
 
 // session is the authenticated context attached to a request.
@@ -314,6 +378,10 @@ func (s *Server) authenticated(next func(http.ResponseWriter, *http.Request, ses
 
 // checkOrigin verifies that a state-changing request came from our own page.
 func (s *Server) checkOrigin(r *http.Request) bool {
+	return checkRequestOrigin(r)
+}
+
+func checkRequestOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		// Some clients omit Origin on same-origin requests; fall back to
@@ -330,7 +398,11 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	return parsed.Host == r.Host
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return parsed.User == nil && parsed.Scheme == scheme && parsed.Host == r.Host
 }
 
 // constantTimeEqual compares two tokens without leaking their contents through
@@ -399,6 +471,11 @@ func decode(w http.ResponseWriter, r *http.Request, target any) bool {
 	// interpreted as a default.
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid", "malformed request body")
+		return false
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "invalid", "malformed request body")
 		return false
 	}

@@ -71,6 +71,17 @@ function expandHistory(columns) {
   });
 }
 
+function expandHistoryPatch(points) {
+  return points.map((point) => {
+    if (!Array.isArray(point)) return point;
+    const [at = 0, rx = 0, tx = 0, sig = 0, temp = 0] = point;
+    const expanded = { at, rx_bps: rx, tx_bps: tx };
+    if (sig) expanded.signal_dbm = sig;
+    if (temp) expanded.temperature_mc = temp;
+    return expanded;
+  });
+}
+
 /**
  * Folds one frame into the running state and returns a fresh top-level object.
  *
@@ -92,7 +103,9 @@ export function mergeStreamFrame(state, frame, counters) {
   if (frame.history_c) {
     next.history = expandHistory(frame.history_c);
   } else if (frame.history) {
-    next.history = [...(state.history ?? []), ...frame.history].slice(-HISTORY_DEPTH);
+    next.history = [...(state.history ?? []), ...expandHistoryPatch(frame.history)].slice(
+      -HISTORY_DEPTH,
+    );
   }
 
   // Throughput is sent once, in the newest history point, rather than again in
@@ -144,7 +157,7 @@ export function subscribe({ onSnapshot, onStatus, onUnauthenticated, view = () =
   const counters = { rates: {}, usage: {} };
 
   const url = () => {
-    const params = new URLSearchParams({ view: view() });
+    const params = new URLSearchParams({ view: view(), v: '2' });
     if (cursor) params.set('since', cursor);
     if (held.size) params.set('have', [...held].join(','));
     return `/api/stream?${params}`;

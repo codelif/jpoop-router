@@ -59,6 +59,47 @@ make vps-install VPS=relay      # apply deploy/vps/relay.env there
 make vps-status  VPS=relay      # check the whole path, hop by hop
 ```
 
+### Rolling out the VPS cache
+
+Keep the current Cloudflare catch-all origin in place throughout:
+
+1. Build `cmd/routercache` for the VPS architecture, copy it to the path in
+   `CACHE_BINARY`, and set `CACHE_BINARY_SHA256` from the trusted build output.
+2. Set `CACHE=enabled`, the dedicated user/port/capacity, and optional public
+   hostname in `deploy/vps/relay.env`.
+3. Run `sudo deploy/vps/install.sh deploy/vps/relay.env`. It validates the
+   checksum, architecture where `readelf` is available, and generated config
+   before replacement.
+4. Run `sudo deploy/vps/status.sh deploy/vps/relay.env`. Do not route traffic
+   until binary, unit, listener, `/healthz`, and `/readyz` all pass.
+5. In Cloudflare Tunnel, add `^/api/browse/chunk/public$` to
+   `http://127.0.0.1:24444` immediately above the unchanged catch-all. Add an
+   exact-path Cache Rule with cache eligibility **Bypass cache**.
+
+Only that public chunk path becomes plaintext on VPS loopback. Every other
+request follows the existing origin. The local store is a decimal 20 GB LRU
+with no TTL; capability checks still occur on every hit.
+
+Rollback reverses rollout order. Remove the Cloudflare exact-path rule first,
+confirm the catch-all serves requests, then stop or uninstall the cache. The
+installer itself keeps the previous cache binary/config/CA/unit in a transaction
+and restores it automatically if restart, health, or readiness fails.
+
+```bash
+# Preserve cached objects and accounts.
+sudo CACHE_PATH_RULE_REMOVED=1 deploy/vps/uninstall.sh deploy/vps/relay.env
+
+# Also delete cache storage and installer-created accounts/connector material.
+sudo CACHE_PATH_RULE_REMOVED=1 PURGE=1 \
+    deploy/vps/uninstall.sh deploy/vps/relay.env
+```
+
+`status.sh` reports object/byte occupancy from `index.json` when `jq` is
+installed. For hit/miss accounting over an interval, compare successful
+Cloudflare requests for the exact public path with router relayed origin chunk
+counts: origin chunks are fills/misses and the remainder are hits. Coalesced
+simultaneous requests share one fill, so retain request and fill totals.
+
 ## Deploying an update
 
 ```bash

@@ -107,6 +107,18 @@ if [ -f /etc/pi-router/tls.key ] && getent group pi-router-web >/dev/null 2>&1; 
 	chmod 0640 /etc/pi-router/tls.key || true
 fi
 
+# Chunk capabilities use a key separate from TLS. Keeping it stable lets the
+# VPS cache refresh trust after a service restart without sharing private key
+# material with that host.
+if [ ! -f /etc/pi-router/chunk_signing_key.pem ] && command -v openssl >/dev/null 2>&1; then
+	openssl genpkey -algorithm ED25519 \
+		-out /etc/pi-router/chunk_signing_key.pem >/dev/null 2>&1 || true
+fi
+if [ -f /etc/pi-router/chunk_signing_key.pem ] && getent group pi-router-web >/dev/null 2>&1; then
+	chown root:pi-router-web /etc/pi-router/chunk_signing_key.pem || true
+	chmod 0640 /etc/pi-router/chunk_signing_key.pem || true
+fi
+
 # The directory must be traversable for either account to open the one file it
 # has been granted. 0710 rather than 0711: traversal is a group privilege, so
 # an unrelated local account cannot even probe for names in here.

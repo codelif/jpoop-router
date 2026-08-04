@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { gzipSync, brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
@@ -11,6 +11,21 @@ import tailwindcss from '@tailwindcss/vite';
 const keepOutDir = () => ({
   name: 'keep-out-dir',
   closeBundle: () => writeFileSync('dist/.gitkeep', ''),
+});
+
+// Keep the development URL identical to the production entry. Vite otherwise
+// exposes non-HTML source entries under /src only.
+const stableWorkerDev = () => ({
+  name: 'stable-download-worker-dev',
+  apply: 'serve',
+  configureServer(server) {
+    server.middlewares.use((request, _response, next) => {
+      if (request.url?.split('?', 1)[0] === '/download-worker.js') {
+        request.url = '/src/browse/download-worker.js';
+      }
+      next();
+    });
+  },
 });
 
 /**
@@ -30,42 +45,47 @@ const keepOutDir = () => ({
  * Fonts are skipped — woff2 is already a compressed container, and running it
  * through gzip makes it fractionally larger.
  */
-const precompress = () => ({
-  name: 'precompress',
-  apply: 'build',
-  generateBundle(_options, bundle) {
-    for (const [name, chunk] of Object.entries(bundle)) {
-      if (!/\.(js|css|html|svg|json)$/.test(name)) continue;
-      const source = chunk.type === 'asset' ? chunk.source : chunk.code;
-      const raw = Buffer.from(source);
-      // Not worth a second file, and below roughly this size the framing
-      // overhead starts to compete with the saving.
-      if (raw.length < 1024) continue;
+const precompress = () => {
+  const files = new Set(['index.html', 'admin.html']);
 
-      this.emitFile({
-        type: 'asset',
-        fileName: name + '.gz',
-        source: gzipSync(raw, { level: 9 }),
-      });
-      this.emitFile({
-        type: 'asset',
-        fileName: name + '.br',
-        source: brotliCompressSync(raw, {
-          params: {
-            [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
-            [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.length,
-          },
-        }),
-      });
-    }
-  },
-});
+  return {
+    name: 'precompress',
+    apply: 'build',
+    generateBundle(_options, bundle) {
+      for (const name of Object.keys(bundle)) {
+        if (/\.(js|css|html|svg|json)$/.test(name)) files.add(name);
+      }
+    },
+    // Vite resolves preload placeholders after Rollup's generateBundle hook.
+    // Compress files on disk so encoded and identity responses are exact
+    // representations of the same final JavaScript.
+    closeBundle() {
+      for (const name of files) {
+        const raw = readFileSync(`dist/${name}`);
+        // Shells are first-request bytes and are always emitted; for other files
+        // the framing overhead below this size competes with the saving.
+        if (raw.length < 1024 && !name.endsWith('.html')) continue;
+
+        writeFileSync(`dist/${name}.gz`, gzipSync(raw, { level: 9 }));
+        writeFileSync(
+          `dist/${name}.br`,
+          brotliCompressSync(raw, {
+            params: {
+              [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
+              [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+            },
+          }),
+        );
+      }
+    },
+  };
+};
 
 // The console is served under a strict Content-Security-Policy with no
-// 'unsafe-inline' and no external origins. Several Vite defaults would violate
-// it, so they are turned off deliberately rather than by accident.
+// 'unsafe-inline'. The only external origin is the relayed font fallback path;
+// several Vite defaults would still violate the policy, so they are disabled.
 export default defineConfig({
-  plugins: [tailwindcss(), svelte(), precompress(), keepOutDir()],
+  plugins: [stableWorkerDev(), tailwindcss(), svelte(), precompress(), keepOutDir()],
   resolve: {
     alias: {
       $lib: fileURLToPath(new URL('./src/lib', import.meta.url)),
@@ -74,6 +94,7 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    manifest: true,
     // Vite's module-preload polyfill is injected as an inline <script>, which
     // 'script-src self' rejects. Every browser we care about supports module
     // preload natively.
@@ -98,11 +119,18 @@ export default defineConfig({
       input: {
         index: fileURLToPath(new URL('./index.html', import.meta.url)),
         admin: fileURLToPath(new URL('./admin.html', import.meta.url)),
+        downloadWorker: fileURLToPath(new URL('./src/browse/download-worker.js', import.meta.url)),
       },
       output: {
         // Hashed names let the server cache assets immutably while index.html
         // stays uncached, so a deploy never serves a stale bundle reference.
-        entryFileNames: 'assets/[name]-[hash].js',
+        entryFileNames: (chunk) => {
+          if (chunk.name === 'downloadWorker') return 'download-worker.js';
+          // The first precompressed admin entry was emitted before Vite replaced
+          // preload markers. Give the repaired representation a fresh immutable URL.
+          if (chunk.name === 'admin') return 'assets/admin-v2-[hash].js';
+          return 'assets/[name]-[hash].js';
+        },
         chunkFileNames: 'assets/[name]-[hash].js',
         assetFileNames: 'assets/[name]-[hash][extname]',
       },
