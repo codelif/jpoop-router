@@ -27,6 +27,11 @@ type Store struct {
 	db     *sql.DB
 	sealer *Sealer
 	now    func() time.Time
+
+	// pinned is the username of the credential the file browser reads with,
+	// which no operation here may disable or archive. Set once at startup from
+	// configuration; see PinCredential.
+	pinned string
 }
 
 // Options configures Open.
@@ -219,6 +224,30 @@ var migrations = []migration{
 			// configured for direct routing would come up tunnelled on its
 			// very first boot. Absence means "nobody has chosen", and the
 			// supervisor falls back to the configured mode.
+		},
+	},
+	{
+		version: 2,
+		name:    "fileserver",
+		stmts: []string{
+			// What the public file browser served, per day, split by whether
+			// it left the campus.
+			//
+			// The split is the whole point. A LAN client reading a campus file
+			// server through this router never touches the uplink: both legs
+			// are campus-internal and cost nothing. A visitor arriving through
+			// the relay pulls every byte back out over a metered link in the
+			// expensive direction. Summing them into one number would hide the
+			// only one worth budgeting against.
+			`CREATE TABLE fileserver_usage_daily (
+				day        TEXT    NOT NULL,
+				host       TEXT    NOT NULL,
+				relayed    INTEGER NOT NULL,
+				bytes      INTEGER NOT NULL DEFAULT 0,
+				requests   INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (day, host, relayed)
+			)`,
 		},
 	},
 }

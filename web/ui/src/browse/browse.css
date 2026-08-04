@@ -1,0 +1,40 @@
+/*
+ * The public file browser, at "/".
+ *
+ * Source detection is turned off and the directories are named one at a time.
+ * That is the whole reason this file exists separately from app.css: left to
+ * scan the project, Tailwind would emit every utility the ten dashboard views
+ * and the charting components use, and ship all of it to a visitor who is
+ * reading a list of files. Everything below is a directory this page actually
+ * renders from.
+ *
+ * Adding a component to the browser means adding its directory here, or its
+ * classes will be missing at runtime with nothing failing at build time.
+ */
+
+@import 'tailwindcss' source(none);
+
+@source '../browse';
+@source '../lib/utils.ts';
+@source '../lib/components/empty-state.svelte';
+@source '../lib/components/theme-toggle.svelte';
+@source '../lib/components/ui/button';
+@source '../lib/components/ui/input';
+@source '../lib/components/ui/skeleton';
+@source '../lib/components/ui/table';
+
+@import '../theme.css';
+
+/*
+ * A row that the browsing account cannot open.
+ *
+ * It stays marked for the rest of the visit rather than flashing a message and
+ * clearing, because the fact is not transient: the folder will still be closed
+ * on the next click, and a visitor who has forgotten which one it was will
+ * open it again. Dimmed rather than reddened — this is a boundary, not a
+ * fault, and most people meeting it have done nothing wrong.
+ */
+@utility row-denied {
+  color: var(--ink-faint);
+  cursor: not-allowed;
+}

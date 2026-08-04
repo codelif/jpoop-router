@@ -28,6 +28,11 @@ type Server struct {
 	http   *http.Server
 	hub    *Hub
 
+	// browser serves the public file browser, or is nil when the site has not
+	// enabled one — in which case "/" is the console again and none of the
+	// browse endpoints exist at all.
+	browser *Browser
+
 	// compressStream gzips the event stream. Resolved once here rather than
 	// read per connection, so the padding that goes with it cannot be left on
 	// while the compression it defends against is off.
@@ -55,6 +60,14 @@ func New(opts Options) (*Server, error) {
 		log:            logger,
 		hub:            NewHub(logger),
 		compressStream: opts.Config.Web.CompressStream == nil || *opts.Config.Web.CompressStream,
+	}
+
+	if opts.Config.Fileserver.Enabled {
+		browser, err := NewBrowser(opts.Config, opts.Client, logger)
+		if err != nil {
+			return nil, err
+		}
+		s.browser = browser
 	}
 
 	handler, err := s.routes(opts.Version)
@@ -95,6 +108,9 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	go s.hub.Run(ctx, s.client)
+	if s.browser != nil {
+		go s.browser.Run(ctx)
+	}
 
 	go func() {
 		<-ctx.Done()

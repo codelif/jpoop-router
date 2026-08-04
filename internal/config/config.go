@@ -35,6 +35,7 @@ type Config struct {
 	Egress     EgressConfig     `toml:"egress"`
 	Remote     RemoteConfig     `toml:"remote"`
 	Web        WebConfig        `toml:"web"`
+	Fileserver FileserverConfig `toml:"fileserver"`
 	Firmware   FirmwareConfig   `toml:"firmware"`
 	Time       TimeConfig       `toml:"time"`
 	Tuning     TuningConfig     `toml:"tuning"`
@@ -577,6 +578,8 @@ func (c *Config) applyDefaults() {
 	setDefaultInt(&rl.PerSourceBurst, 5)
 	setDefaultInt(&rl.GlobalBurst, 60)
 
+	c.applyFileserverDefaults()
+
 	setDefault((*string)(&c.Time.Mode), string(TimeNone))
 	setDefaultInt(&c.Time.ListenBase, 11123)
 	setDefault(&c.Time.Unit, "systemd-timesyncd.service")
@@ -930,6 +933,8 @@ func (c *Config) Validate() error {
 			add("%s %q must be an absolute path", name, path)
 		}
 	}
+
+	c.validateFileserver(add)
 
 	if len(problems) > 0 {
 		sort.Strings(problems)

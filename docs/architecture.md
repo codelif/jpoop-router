@@ -316,6 +316,37 @@ These run on mode changes and deploys, not on a loop. The benefit is that the
 resulting system is one an operator can inspect and repair with exactly the
 commands the code used.
 
+
+## The file browser
+
+The router's hostname serves a read-only browser of a campus SMB share, and the
+operator's console moved to `/admin`. Two things about it are structural rather
+than cosmetic.
+
+**It is a client, not a mount.** `internal/smb` speaks SMB2 in userspace.
+Mounting would need privileges both units deliberately drop — `routerd` and
+`routerweb` both filter out `@mount` — and shelling out to `smbclient` would
+put a fork on the request path, which the rest of this program avoids on
+principle. A userspace client needs neither, so the console can do this itself
+while staying exactly as unprivileged as it was.
+
+**It splits the bundle, not just the routes.** The public page and the
+dashboard are two compiled entries, so a visitor reading a file list never
+downloads the charting, the event-stream client, or the command palette. With
+brotli written at build time, the front page is about 50 kB over the wire
+against the dashboard's 140 kB. That ratio is the point: the dashboard is
+loaded by one person who is already invested, and the file browser by anyone,
+over a link that bills for it.
+
+The one place the privilege boundary bends is `fileserver.account`. The console
+cannot stream a file it cannot open, and proxying reads through the daemon
+would put someone's gigabyte download through a JSON control channel built for
+small objects. So the daemon hands the console one decrypted password — chosen
+by the daemon's own configuration, not by anything the console asks for. It is
+not the database key and not the administrator's verifier, and the method takes
+no parameters, so a compromised console cannot walk the credential pool with
+it. See [fileserver.md](fileserver.md).
+
 ## Reading order
 
 - `internal/config` — what a site is
@@ -325,3 +356,4 @@ commands the code used.
 - `docs/security.md` — the threat model and the known weaknesses
 - `docs/firmware-in-5ghz.md` — the firmware change and its evidence
 - `docs/remote-access.md` — how the console is reached from outside
+- `docs/fileserver.md` — the public file browser and what it costs

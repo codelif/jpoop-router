@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { writeFileSync } from 'node:fs';
+import { gzipSync, brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
@@ -12,11 +13,59 @@ const keepOutDir = () => ({
   closeBundle: () => writeFileSync('dist/.gitkeep', ''),
 });
 
+/**
+ * Writes .gz and .br beside every text asset, for the server to hand out
+ * instead of compressing per request.
+ *
+ * This is the largest single saving in the whole console. The file browser's
+ * JavaScript and CSS are around 190 kB as emitted and about 55 kB compressed,
+ * and every one of those bytes crosses a metered campus uplink in the
+ * expensive direction on its way to a visitor arriving through the relay.
+ *
+ * Precompressed at build time rather than compressed on demand: the router is
+ * a Raspberry Pi already spending its cycles on tunnel crypto, and these files
+ * never change between deploys, so compressing them once here costs nothing at
+ * runtime and gets to use the slowest, smallest settings.
+ *
+ * Fonts are skipped — woff2 is already a compressed container, and running it
+ * through gzip makes it fractionally larger.
+ */
+const precompress = () => ({
+  name: 'precompress',
+  apply: 'build',
+  generateBundle(_options, bundle) {
+    for (const [name, chunk] of Object.entries(bundle)) {
+      if (!/\.(js|css|html|svg|json)$/.test(name)) continue;
+      const source = chunk.type === 'asset' ? chunk.source : chunk.code;
+      const raw = Buffer.from(source);
+      // Not worth a second file, and below roughly this size the framing
+      // overhead starts to compete with the saving.
+      if (raw.length < 1024) continue;
+
+      this.emitFile({
+        type: 'asset',
+        fileName: name + '.gz',
+        source: gzipSync(raw, { level: 9 }),
+      });
+      this.emitFile({
+        type: 'asset',
+        fileName: name + '.br',
+        source: brotliCompressSync(raw, {
+          params: {
+            [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
+            [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+          },
+        }),
+      });
+    }
+  },
+});
+
 // The console is served under a strict Content-Security-Policy with no
 // 'unsafe-inline' and no external origins. Several Vite defaults would violate
 // it, so they are turned off deliberately rather than by accident.
 export default defineConfig({
-  plugins: [tailwindcss(), svelte(), keepOutDir()],
+  plugins: [tailwindcss(), svelte(), precompress(), keepOutDir()],
   resolve: {
     alias: {
       $lib: fileURLToPath(new URL('./src/lib', import.meta.url)),
@@ -32,10 +81,24 @@ export default defineConfig({
     // Inlined assets become data: URIs in CSS. Keeping everything as files
     // means the policy needs no data: exception for styles or fonts.
     assetsInlineLimit: 0,
-    cssCodeSplit: false,
+    // Two pages, two stylesheets. The file browser at "/" is read by people on
+    // phones over a campus link, and it must not download the dashboard's
+    // charting and layout rules to show them a list of files.
+    cssCodeSplit: true,
     target: 'es2022',
     reportCompressedSize: false,
     rollupOptions: {
+      // The public file browser and the operator's dashboard are separate
+      // applications that happen to share a design. Splitting them here is
+      // what makes "/" cheap: the dashboard's views, chart components, event
+      // stream, and command palette are reachable from admin.html alone, so
+      // Rollup leaves all of it out of the browser's bundle. Anything genuinely
+      // shared — the shadcn primitives, the formatters, the fetch wrapper —
+      // lands in a common chunk both pages load.
+      input: {
+        index: fileURLToPath(new URL('./index.html', import.meta.url)),
+        admin: fileURLToPath(new URL('./admin.html', import.meta.url)),
+      },
       output: {
         // Hashed names let the server cache assets immutably while index.html
         // stays uncached, so a deploy never serves a stale bundle reference.

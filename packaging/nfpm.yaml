@@ -62,6 +62,8 @@ contents:
     dst: /usr/share/doc/pi-router/site.example.toml
   - src: docs/architecture.md
     dst: /usr/share/doc/pi-router/architecture.md
+  - src: docs/fileserver.md
+    dst: /usr/share/doc/pi-router/fileserver.md
   - src: docs/firmware-in-5ghz.md
     dst: /usr/share/doc/pi-router/firmware-in-5ghz.md
   - src: docs/operations.md

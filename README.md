@@ -24,6 +24,9 @@ routerctl   operator     the CLI, and the operations the console cannot reach
   traffic, so clients keep working.
 - **Per-device and per-credential accounting**, measured in the kernel with
   nftables counters rather than sampled from userspace.
+- **A public file browser** on the router's own hostname: a read-only view of a
+  campus SMB share, with sizes and dates, resumable downloads, and a daily
+  budget on the only bytes that cost anything. The dashboard moved to `/admin`.
 - **A live dashboard**: one-second throughput, per-device rates, uplink signal
   history, credential quotas, and an audit log.
 - **Firmware management** with a confirmed-commit watchdog, for the case where
@@ -112,6 +115,12 @@ no forking on the hot path.
 an option — but they are encrypted with a key that is deliberately not part of
 any backup, which makes a leaked backup harmless.
 
+**The file browser holds one secret and borrows the rest.** It reads
+`\\fileserver2` for everyone with a single account the daemon hands it, and
+takes each visitor's own credentials for `\\fileserver` — held in memory, never
+written down, with swap forbidden to the process so that promise cannot break
+by accident.
+
 ## Documentation
 
 | | |
@@ -120,6 +129,7 @@ any backup, which makes a leaked backup harmless.
 | [security.md](docs/security.md) | threat model, fixes, and accepted weaknesses |
 | [operations.md](docs/operations.md) | day-to-day commands and recovery |
 | [remote-access.md](docs/remote-access.md) | reaching the console from outside the LAN |
+| [fileserver.md](docs/fileserver.md) | the public file browser at "/" |
 | [firmware-in-5ghz.md](docs/firmware-in-5ghz.md) | the BCM43455 firmware change and its evidence |
 | [migration.md](docs/migration.md) | moving from the Python implementation |
 

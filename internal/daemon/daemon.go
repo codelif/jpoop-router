@@ -93,6 +93,13 @@ func New(ctx context.Context, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 
+	// Tell the store which credential the public file browser reads with, so
+	// it can refuse to disable or archive it. Without this the browser stops
+	// working the first time somebody tidies the credentials view.
+	if opts.Config.Fileserver.Enabled && opts.Config.Fileserver.NeedsAccount() {
+		database.PinCredential(opts.Config.Fileserver.Account)
+	}
+
 	d := &Daemon{
 		cfg:         opts.Config,
 		secrets:     opts.Secrets,

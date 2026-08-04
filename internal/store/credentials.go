@@ -295,6 +295,9 @@ func (s *Store) SaveCredential(ctx context.Context, req SaveCredentialRequest, a
 			if enabled <= 1 {
 				return errors.New("at least one credential must remain enabled")
 			}
+			if err := s.checkPinnedTx(ctx, tx, existing.ID, "disabling"); err != nil {
+				return err
+			}
 		}
 
 		id = existing.ID
@@ -346,6 +349,9 @@ func (s *Store) SetCredentialEnabled(ctx context.Context, id int64, enabled bool
 			if count <= 1 {
 				return errors.New("at least one credential must remain enabled")
 			}
+			if err := s.checkPinnedTx(ctx, tx, id, "disabling"); err != nil {
+				return err
+			}
 		}
 		now := s.unix()
 		_, err = tx.ExecContext(ctx,
@@ -387,6 +393,9 @@ func (s *Store) ArchiveCredential(ctx context.Context, id int64, actor string) e
 			if count <= 1 {
 				return errors.New("at least one credential must remain enabled")
 			}
+		}
+		if err := s.checkPinnedTx(ctx, tx, id, "archiving"); err != nil {
+			return err
 		}
 		now := s.unix()
 		_, err = tx.ExecContext(ctx, `

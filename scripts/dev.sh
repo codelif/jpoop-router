@@ -71,6 +71,26 @@ listen = "127.0.0.1:$PORT"
 cert = "$DEV/etc/tls.crt"
 key = "$DEV/etc/tls.key"
 
+# The file browser against a fixed in-memory tree, so "/" works with no SMB
+# server on the network — including the folder that always denies, which is
+# otherwise awkward to arrange deliberately and impossible to arrange
+# off-campus. The user-authenticated host takes the password "devpassword".
+[fileserver]
+enabled = true
+driver = "memory"
+default = "fileserver2"
+account = "dev-account"
+
+[[fileserver.host]]
+id = "fileserver2"
+label = "fileserver2"
+auth = "router"
+
+[[fileserver.host]]
+id = "fileserver"
+label = "fileserver"
+auth = "user"
+
 [paths]
 state_dir = "$DEV/state"
 backup_dir = "$DEV/backup"
@@ -103,9 +123,13 @@ WEB_PID=$!
 
 cat <<EOF
 
-==> Console: https://127.0.0.1:$PORT
+==> File browser: https://127.0.0.1:$PORT/
+    Serving a fixed development tree. "Coursework/Faculty-only" always
+    denies; the "fileserver" host takes any username with "devpassword".
+
+==> Dashboard:    https://127.0.0.1:$PORT/admin
     The initial password is printed in the routerd output above.
-    Rebuild the dashboard alone with:  cd web/ui && npm run build
+    Rebuild both pages with:  cd web/ui && npm run build
 
     Ctrl-C to stop.
 

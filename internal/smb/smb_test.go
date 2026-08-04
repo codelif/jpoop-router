@@ -1,0 +1,331 @@
+package smb
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+)
+
+func TestCredentialNeverPrintsItsPassword(t *testing.T) {
+	// A visitor is told their password is held in memory and never written
+	// anywhere. Formatting verbs are the likeliest way for that to stop being
+	// true by accident, so they are covered explicitly.
+	cred := Credential{Username: "2401030223", Password: "hunter2-correct-horse", Domain: "CAMPUS"}
+
+	for _, format := range []string{"%v", "%s", "%+v", "%#v", "%q"} {
+		rendered := fmt.Sprintf(format, cred)
+		if strings.Contains(rendered, cred.Password) {
+			t.Fatalf("%s rendered the password: %s", format, rendered)
+		}
+		if !strings.Contains(rendered, "redacted") {
+			t.Fatalf("%s did not mark the redaction: %s", format, rendered)
+		}
+	}
+
+	// Inside a larger struct too, which is how it will usually be logged.
+	wrapper := struct {
+		Host string
+		Cred Credential
+	}{"fileserver", cred}
+	if rendered := fmt.Sprintf("%+v", wrapper); strings.Contains(rendered, cred.Password) {
+		t.Fatalf("a wrapping struct rendered the password: %s", rendered)
+	}
+}
+
+func TestCredentialFingerprint(t *testing.T) {
+	base := Credential{Username: "user", Password: "secret"}
+
+	if base.Fingerprint() != (Credential{Username: "user", Password: "secret"}).Fingerprint() {
+		t.Fatal("the same credential produced two fingerprints")
+	}
+	if strings.Contains(base.Fingerprint(), "secret") {
+		t.Fatal("the fingerprint leaks the password")
+	}
+
+	// A corrected password must not inherit the rejected attempt's pooled
+	// session or its cached listings.
+	changed := Credential{Username: "user", Password: "secret2"}
+	if base.Fingerprint() == changed.Fingerprint() {
+		t.Fatal("a changed password produced the same fingerprint")
+	}
+	// The separator matters: without it "ab"+"c" and "a"+"bc" would collide.
+	if (Credential{Username: "ab", Password: "c"}).Fingerprint() ==
+		(Credential{Username: "a", Password: "bc"}).Fingerprint() {
+		t.Fatal("the fingerprint does not separate its fields")
+	}
+}
+
+func TestHostAddr(t *testing.T) {
+	cases := []struct{ address, want string }{
+		{"172.16.70.4", "172.16.70.4:445"},
+		{"172.16.70.4:4445", "172.16.70.4:4445"},
+		{"fileserver2.campus", "fileserver2.campus:445"},
+	}
+	for _, testCase := range cases {
+		host := Host{Address: testCase.address}
+		if got := host.Addr(); got != testCase.want {
+			t.Fatalf("Addr(%q) = %q, want %q", testCase.address, got, testCase.want)
+		}
+	}
+}
+
+func TestClassifyStatus(t *testing.T) {
+	cases := []struct {
+		name   string
+		status uint32
+		want   string
+	}{
+		{"access denied", statusAccessDenied, CodeDenied},
+		{"logon type not granted", statusLogonTypeNotGranted, CodeDenied},
+		{"logon failure", statusLogonFailure, CodeAuthFailed},
+		{"account locked out", statusAccountLockedOut, CodeAuthFailed},
+		{"password expired", statusPasswordExpired, CodeAuthFailed},
+		{"account disabled", statusAccountDisabled, CodeAuthFailed},
+		{"bad network name", statusBadNetworkName, CodeNoSuchShare},
+		{"network name deleted", statusNetworkNameDeleted, CodeNoSuchShare},
+		{"object name not found", statusObjectNameNotFound, CodeNotFound},
+		{"object path not found", statusObjectPathNotFound, CodeNotFound},
+		{"no such file", statusNoSuchFile, CodeNotFound},
+		{"sharing violation", statusSharingViolation, CodeBusy},
+		{"unrecognised", 0xC0000999, CodeInternal},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			err := classifyStatus(testCase.status, "2401030223", errors.New("underlying"))
+			if err.Code != testCase.want {
+				t.Fatalf("status %#x = %q, want %q", testCase.status, err.Code, testCase.want)
+			}
+			if err.Message == "" {
+				t.Fatal("no message to show the visitor")
+			}
+			if !errors.Is(err, err.Err) {
+				t.Fatal("the underlying cause was dropped")
+			}
+		})
+	}
+}
+
+func TestDeniedMessageNamesTheAccount(t *testing.T) {
+	// The whole point of the denial treatment: a visitor browsing anonymously
+	// has no other way to learn which account the router used for them.
+	err := classifyStatus(statusAccessDenied, "2401030223", nil)
+	if !strings.Contains(err.Message, "2401030223") {
+		t.Fatalf("the denial message does not name the account: %q", err.Message)
+	}
+
+	anonymous := classifyStatus(statusAccessDenied, "", nil)
+	if strings.Contains(anonymous.Message, "  ") || anonymous.Message == "" {
+		t.Fatalf("the accountless denial message is malformed: %q", anonymous.Message)
+	}
+}
+
+func TestClassifyPassesCodedErrorsThrough(t *testing.T) {
+	original := &Error{Code: CodeInvalidPath, Message: "no"}
+	if got := classify(original, "user"); got != error(original) {
+		t.Fatalf("classify rewrapped an already-coded error: %#v", got)
+	}
+}
+
+func TestClassifyContext(t *testing.T) {
+	if got := Code(classify(context.DeadlineExceeded, "user")); got != CodeUnreachable {
+		t.Fatalf("a timeout classified as %q, want %q", got, CodeUnreachable)
+	}
+	if got := Code(classify(context.Canceled, "user")); got != CodeBusy {
+		t.Fatalf("a cancellation classified as %q, want %q", got, CodeBusy)
+	}
+}
+
+func TestDeniedAndAuthFailedPredicates(t *testing.T) {
+	denied := classifyStatus(statusAccessDenied, "user", nil)
+	if !Denied(denied) || AuthFailed(denied) {
+		t.Fatal("a denial was not recognised as one")
+	}
+	rejected := classifyStatus(statusLogonFailure, "user", nil)
+	if !AuthFailed(rejected) || Denied(rejected) {
+		t.Fatal("a rejection was not recognised as one")
+	}
+	// Wrapped, which is how these travel out of the handlers.
+	wrapped := fmt.Errorf("listing failed: %w", denied)
+	if !Denied(wrapped) {
+		t.Fatal("Denied does not see through a wrap")
+	}
+}
+
+func TestShareEntriesDropAdministrativeShares(t *testing.T) {
+	// On a browser open to the internet, C$ is not content.
+	entries := shareEntries([]string{"Coursework", "C$", "ADMIN$", "IPC$", "Software", `we\ird`})
+
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name)
+		if !entry.Dir {
+			t.Fatalf("share %q was not marked as a directory", entry.Name)
+		}
+	}
+	want := []string{"Coursework", "Software"}
+	if strings.Join(names, ",") != strings.Join(want, ",") {
+		t.Fatalf("shares = %v, want %v", names, want)
+	}
+}
+
+func TestListingSortsAndTruncates(t *testing.T) {
+	infos := []fakeInfo{
+		{name: "zebra.txt", size: 10},
+		{name: "Alpha", dir: true},
+		{name: "beta.txt", size: 20},
+		{name: "..", dir: true},
+		{name: ".", dir: true},
+		{name: "Charlie", dir: true, size: 4096},
+	}
+	listing := listingOf(toFileInfos(infos))
+
+	var names []string
+	for _, entry := range listing.Entries {
+		names = append(names, entry.Name)
+	}
+	// Folders first, then case-insensitive by name; "." and ".." dropped.
+	if got, want := strings.Join(names, ","), "Alpha,Charlie,beta.txt,zebra.txt"; got != want {
+		t.Fatalf("entries = %s, want %s", got, want)
+	}
+	// A directory reports no size: computing one means walking it, which on a
+	// campus link is minutes of round trips.
+	for _, entry := range listing.Entries {
+		if entry.Dir && entry.Size != 0 {
+			t.Fatalf("directory %q reported size %d", entry.Name, entry.Size)
+		}
+	}
+	if listing.Truncated {
+		t.Fatal("a short listing reported itself truncated")
+	}
+
+	large := make([]fakeInfo, maxEntries+50)
+	for i := range large {
+		large[i] = fakeInfo{name: fmt.Sprintf("file-%05d.bin", i), size: int64(i)}
+	}
+	capped := listingOf(toFileInfos(large))
+	if len(capped.Entries) != maxEntries {
+		t.Fatalf("listing held %d entries, want %d", len(capped.Entries), maxEntries)
+	}
+	if !capped.Truncated {
+		t.Fatal("an over-long listing did not report itself truncated")
+	}
+}
+
+func TestMemoryBackend(t *testing.T) {
+	backend := NewMemory()
+	defer backend.Close()
+
+	ctx := context.Background()
+	host := Host{ID: "fileserver2", Label: "fileserver2", Auth: AuthRouter}
+	cred := Credential{Username: "2401030223", Password: "anything"}
+
+	root, err := backend.List(ctx, host, cred, Path{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(root.Entries) == 0 {
+		t.Fatal("the development tree has no shares")
+	}
+
+	nested, _ := ParsePath("Coursework/Semester-3")
+	listing, err := backend.List(ctx, host, cred, nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawFileWithSizeAndDate bool
+	for _, entry := range listing.Entries {
+		if entry.Name == "syllabus.pdf" {
+			sawFileWithSizeAndDate = entry.Size > 0 && entry.MTime > 0
+		}
+	}
+	if !sawFileWithSizeAndDate {
+		t.Fatal("the development tree has no file carrying both a size and a date")
+	}
+
+	// The fixture exists so the denial treatment can be seen without arranging
+	// a real permission failure.
+	denied, _ := ParsePath("Coursework/Faculty-only")
+	if _, err := backend.List(ctx, host, cred, denied); !Denied(err) {
+		t.Fatalf("the denied fixture returned %v, want a denial", err)
+	}
+}
+
+func TestMemoryBackendChecksUserCredentials(t *testing.T) {
+	backend := NewMemory()
+	ctx := context.Background()
+	host := Host{ID: "fileserver", Label: "fileserver", Auth: AuthUser}
+
+	_, err := backend.List(ctx, host, Credential{Username: "someone", Password: "wrong"}, Path{})
+	if !AuthFailed(err) {
+		t.Fatalf("a wrong password returned %v, want a rejection", err)
+	}
+
+	if _, err := backend.List(ctx, host,
+		Credential{Username: "someone", Password: backend.Password}, Path{}); err != nil {
+		t.Fatalf("the right password was rejected: %v", err)
+	}
+
+	if _, err := backend.List(ctx, host, Credential{}, Path{}); !AuthFailed(err) {
+		t.Fatal("an empty credential was accepted")
+	}
+}
+
+func TestMemoryFileSeeksAndReads(t *testing.T) {
+	// http.ServeContent seeks to the end to size the body and then back, which
+	// is what makes Range work — so the fixture has to behave under that.
+	backend := NewMemory()
+	ctx := context.Background()
+	host := Host{ID: "fileserver2", Auth: AuthRouter}
+	cred := Credential{Username: "2401030223", Password: "x"}
+
+	path, _ := ParsePath("Coursework/Semester-3/lecture-04.mp4")
+	file, err := backend.Open(ctx, host, cred, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	end, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end != file.Size() {
+		t.Fatalf("seek to end = %d, want %d", end, file.Size())
+	}
+
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]byte, 32)
+	if _, err := io.ReadFull(file, buffer); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reading from a resume point well past the held buffer must still work,
+	// because that is exactly what an interrupted download does.
+	if _, err := file.Seek(file.Size()-16, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	tail, err := io.ReadAll(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tail) != 16 {
+		t.Fatalf("read %d bytes from the tail, want 16", len(tail))
+	}
+}
+
+func TestMemoryOpenRejectsDirectories(t *testing.T) {
+	backend := NewMemory()
+	host := Host{ID: "fileserver2", Auth: AuthRouter}
+	cred := Credential{Username: "u", Password: "p"}
+
+	path, _ := ParsePath("Coursework")
+	if _, err := backend.Open(context.Background(), host, cred, path); err == nil {
+		t.Fatal("a directory was opened as a file")
+	}
+}

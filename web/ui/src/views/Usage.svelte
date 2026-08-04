@@ -8,6 +8,7 @@
   import { Skeleton } from '$lib/components/ui/skeleton/index.js';
   import PageHeader from '$lib/components/page-header.svelte';
   import EmptyState from '$lib/components/empty-state.svelte';
+  import FileserverPanel from '$lib/components/fileserver-panel.svelte';
   import DownloadIcon from '@lucide/svelte/icons/download';
   import { api } from '$lib/api.js';
   import { bytes } from '$lib/format.js';
@@ -165,3 +166,7 @@
     {/if}
   </Card.Content>
 </Card.Root>
+
+<div class="mt-5">
+  <FileserverPanel {act} />
+</div>

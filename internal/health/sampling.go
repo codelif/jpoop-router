@@ -285,4 +285,11 @@ func (s *Supervisor) maintenance(ctx context.Context) {
 	if removed, err := s.store.PruneSessions(ctx); err == nil && removed > 0 {
 		s.log.Debug("pruned expired sessions", "count", removed)
 	}
+	// One row per host per day per path, so a longer window than the samples:
+	// this is the series an operator looks at to decide whether the public
+	// file browser is worth what it costs, and a fortnight is not enough of it
+	// to tell.
+	if err := s.store.PruneFileserverUsage(ctx, 400); err != nil {
+		s.log.Debug("pruning file browser usage", "error", err)
+	}
 }

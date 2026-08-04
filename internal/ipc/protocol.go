@@ -139,6 +139,25 @@ const (
 	// the operations a compromised console must not be able to reach.
 	MethodFirmwareStatus = "firmware.status"
 	MethodBackupList     = "backup.list"
+
+	// MethodFileserverAccount hands the console the one credential the public
+	// file browser reads with.
+	//
+	// This is the single secret that crosses this socket outward, and it is
+	// worth being explicit about why. The console cannot stream a file it
+	// cannot open, and proxying every read through the daemon would put a
+	// gigabyte of someone else's download through a JSON control channel
+	// designed for small objects. So the console gets one password: not the
+	// database key, not the administrator's verifier, and not any credential
+	// it names itself — the daemon supplies the username from its own
+	// configuration and refuses to look up any other.
+	MethodFileserverAccount = "fileserver.account"
+	// MethodFileserverUsage folds the browser's served bytes into the daily
+	// totals, so the operator can see what the public page is costing.
+	MethodFileserverUsage = "fileserver.usage"
+	// MethodFileserverStatus reports what the browser has served, for the
+	// operator's dashboard. Read-only and carries no credential.
+	MethodFileserverStatus = "fileserver.status"
 )
 
 // registry is the authoritative list of callable methods and their access
@@ -186,6 +205,14 @@ var registry = map[string]Access{
 
 	MethodFirmwareStatus: AccessRead,
 	MethodBackupList:     AccessRead,
+
+	// Reading: it returns configured state and changes nothing. The daemon
+	// still writes an audit event when it is called, because a request for a
+	// credential is worth a line in the log even when it is the expected one.
+	MethodFileserverAccount: AccessRead,
+	// Mutating: it writes accounting rows.
+	MethodFileserverUsage:  AccessMutate,
+	MethodFileserverStatus: AccessRead,
 }
 
 // LookupAccess returns a method's access class.

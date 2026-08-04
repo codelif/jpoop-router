@@ -278,3 +278,81 @@ backup_dir  = "/var/backups/pi-router"
 runtime_dir = "/run/pi-router"
 secret_key  = "/etc/pi-router/secret.key"
 secrets     = "/etc/pi-router/secrets.toml"
+
+# ---------------------------------------------------------------------------
+# Public file browser.
+#
+# Off by default, in which case "/" is the console exactly as it always was.
+# Enabled, it takes over "/" — the router's hostname opens a read-only browser
+# of an SMB share, and the operator's dashboard moves to /admin. Think before turning this on: if the router is
+# reachable from the internet, so is everything the account below can read.
+#
+# Two kinds of host. "router" is browsed for everyone using the account named
+# here, so nobody signs in; folders that account cannot read appear locked,
+# with a message naming it. "user" asks each visitor for their own credentials,
+# which are held in the console's memory for their session and are never
+# written to disk, to the database, or to any log.
+#
+# The address must be reachable from the router. A bare NetBIOS name will not
+# resolve: the router asks the tunnel's resolver, with campus DNS only as a
+# fallback, and neither speaks NetBIOS.
+# ---------------------------------------------------------------------------
+[fileserver]
+enabled = false
+
+# Which host opens when a visitor arrives with no path.
+default = "fileserver2"
+
+# Names a credential in the store, by username. The daemon decrypts it and
+# hands it to the console, and refuses to archive or disable it for as long as
+# it is named here — otherwise tidying the credentials view would silently take
+# the file browser offline.
+account = "your-account"
+
+# "smb" talks to real servers. "memory" serves a fixed tree with no network at
+# all, which is what `make dev` uses.
+driver = "smb"
+
+[[fileserver.host]]
+id      = "fileserver2"
+label   = "fileserver2"
+address = "fileserver2.example.internal"
+auth    = "router"
+# Listing the shares saves a round trip on the first page load and hides
+# anything not named here. Empty asks the server.
+# shares = ["Public", "Coursework"]
+
+[[fileserver.host]]
+id      = "fileserver"
+label   = "fileserver"
+address = "fileserver.example.internal"
+auth    = "user"
+
+[fileserver.limits]
+# Counts only what leaves over the relay. A client on the LAN reading a campus
+# file server through this router never touches the uplink in either direction,
+# so its downloads are not charged against this and are never refused by it.
+# Empty or "0" means no cap.
+daily_budget = "20GB"
+
+# Downloads in flight, across everyone and per source address. The per-source
+# cap is not the primary defence — every relayed request shares one address —
+# it stops a single LAN client from taking every slot.
+max_concurrent       = 8
+per_source_downloads = 3
+
+# Listing requests per minute per source. Over budget the response is delayed,
+# not refused, for the reason the login limiter documents.
+list_requests_per_minute = 120
+
+# How long a directory listing is reused before being read again.
+list_cache_ttl = "10s"
+
+# How long a visitor's own credentials are held after their last request, and
+# the ceiling on that regardless of activity.
+session_idle = "30m"
+session_max  = "8h"
+
+max_sessions    = 16
+dial_timeout    = "10s"
+request_timeout = "30s"

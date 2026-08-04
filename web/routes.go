@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"mime"
 	"net/http"
 	"net/url"
+	pathpkg "path"
 	"strings"
 	"time"
 
@@ -33,6 +35,26 @@ func (s *Server) routes(version string) (http.Handler, error) {
 	// --- unauthenticated ---
 	mux.HandleFunc("POST /api/session", s.handleLogin)
 	mux.HandleFunc("GET /api/health", s.handleLiveness)
+
+	// --- the public file browser ---
+	//
+	// Deliberately outside s.authenticated: this is the front page of the
+	// router's hostname and answers to anyone. It is read-only, it reaches
+	// only the hosts named in configuration, and it holds no console
+	// privilege whatsoever — a request here cannot see or change a single
+	// thing about the router itself.
+	if s.browser != nil {
+		mux.HandleFunc("GET /api/browse/hosts", s.browser.handleBrowseHosts)
+		mux.HandleFunc("GET /api/browse/list", s.browser.handleBrowseList)
+		mux.HandleFunc("GET /api/browse/file", s.browser.handleBrowseFile)
+		mux.HandleFunc("POST /api/browse/session", s.browser.handleBrowseSignIn)
+		mux.HandleFunc("DELETE /api/browse/session", s.browser.handleBrowseSignOut)
+
+		// What the browser is costing, for the dashboard. Authenticated,
+		// because the people using the browser have no business seeing how
+		// much of the day's allowance is left.
+		mux.Handle("GET /api/fileserver", s.authenticated(s.browser.handleFileserverStatus))
+	}
 
 	// --- authenticated ---
 	mux.Handle("GET /api/session", s.authenticated(s.handleSessionProbe))
@@ -80,28 +102,56 @@ func (s *Server) routes(version string) (http.Handler, error) {
 	return handler, nil
 }
 
-// staticHandler serves the compiled dashboard.
+// adminPrefix is where the operator's dashboard lives.
+//
+// It moved off "/" when the file browser took the front page. The two are
+// separate compiled bundles rather than one application behind a route, so
+// that a visitor reading a file list never downloads the charting, streaming,
+// and command-palette code they will never run.
+const adminPrefix = "/admin"
+
+// shellFor picks which compiled page answers a path.
+//
+// browsing says whether the file browser is configured. When it is not, "/" is
+// the console again: serving the browse page with no endpoints behind it would
+// give a visitor a spinner that never resolves, and an operator a front page
+// that looks broken. This is also what makes the upgrade safe — the new
+// binaries install before the configuration that enables the browser reaches
+// the router, and in that window the console is simply where it always was.
+func shellFor(path string, browsing bool) string {
+	if !browsing {
+		return "admin.html"
+	}
+	if path == adminPrefix || strings.HasPrefix(path, adminPrefix+"/") {
+		return "admin.html"
+	}
+	return "index.html"
+}
+
+// staticHandler serves the compiled pages.
 func (s *Server) staticHandler(assets fs.FS) http.Handler {
 	fileServer := http.FileServerFS(assets)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/")
-		if path == "" {
-			path = "index.html"
-		}
 
-		if _, err := fs.Stat(assets, path); err != nil {
-			// The dashboard is a single-page app: unknown paths are routes it
-			// handles itself, so serve the shell rather than a 404. API paths
-			// are excluded because a mistyped endpoint returning HTML is a
-			// confusing way to learn about a typo.
+		// Never serve a shell as though it were an asset: "/admin.html" must
+		// not be a second, unversioned name for the dashboard, because a
+		// bookmark of it would survive a rename of the route it belongs to.
+		// The root is a route too, and goes through the same decision, so that
+		// disabling the browser puts the console back on the front page.
+		isShell := path == "" || path == "index.html" || path == "admin.html"
+
+		if _, err := fs.Stat(assets, path); err != nil || isShell {
+			// Both pages are single-page apps: unknown paths are routes they
+			// handle themselves, so serve the right shell rather than a 404.
+			// API paths are excluded because a mistyped endpoint returning
+			// HTML is a confusing way to learn about a typo.
 			if strings.HasPrefix(r.URL.Path, "/api/") {
 				writeError(w, http.StatusNotFound, "not_found", "no such endpoint")
 				return
 			}
-			r = r.Clone(r.Context())
-			r.URL.Path = "/"
-			serveIndex(w, r, assets)
+			serveShell(w, r, assets, shellFor(r.URL.Path, s.browser != nil))
 			return
 		}
 
@@ -111,21 +161,92 @@ func (s *Server) staticHandler(assets fs.FS) http.Handler {
 		if strings.HasPrefix(path, "assets/") {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
+
+		if servePrecompressed(w, r, assets, path) {
+			return
+		}
 		fileServer.ServeHTTP(w, r)
 	})
 }
 
-func serveIndex(w http.ResponseWriter, r *http.Request, assets fs.FS) {
-	file, err := assets.Open("index.html")
+// precompressed lists the encodings the build produces, best first.
+//
+// Brotli is meaningfully smaller than gzip on JavaScript — enough to matter
+// when the bytes are leaving over a campus uplink — and every browser that can
+// reach this console over TLS supports it.
+var precompressed = []struct{ encoding, suffix string }{
+	{"br", ".br"},
+	{"gzip", ".gz"},
+}
+
+// servePrecompressed hands out the .br or .gz built beside an asset.
+//
+// The console's own event stream is compressed already; its static files were
+// not, which meant the largest thing this router serves went out verbatim. The
+// files are compressed once at build time rather than per request, because the
+// Pi is busy doing tunnel crypto and these bytes are identical between deploys.
+//
+// Returns false when there is nothing precompressed to serve, leaving the
+// caller to send the file as it is.
+func servePrecompressed(w http.ResponseWriter, r *http.Request, assets fs.FS, path string) bool {
+	accepted := r.Header.Get("Accept-Encoding")
+	if accepted == "" {
+		return false
+	}
+
+	for _, candidate := range precompressed {
+		if !acceptsEncoding(accepted, candidate.encoding) {
+			continue
+		}
+		file, err := assets.Open(path + candidate.suffix)
+		if err != nil {
+			continue
+		}
+		defer file.Close()
+
+		seeker, ok := file.(io.ReadSeeker)
+		if !ok {
+			continue
+		}
+
+		header := w.Header()
+		// The compressed file has no useful extension of its own, so the type
+		// has to come from the name the client actually asked for.
+		if contentType := mime.TypeByExtension(pathpkg.Ext(path)); contentType != "" {
+			header.Set("Content-Type", contentType)
+		}
+		header.Set("Content-Encoding", candidate.encoding)
+		// Without this a cache that saw one client's compressed response could
+		// hand it to a client that cannot decode it.
+		header.Add("Vary", "Accept-Encoding")
+		// The stored length describes the compressed bytes, and ServeContent
+		// will set it from the file itself.
+		header.Del("Content-Length")
+
+		http.ServeContent(w, r, path+candidate.suffix, time.Time{}, seeker)
+		return true
+	}
+	return false
+}
+
+func serveShell(w http.ResponseWriter, r *http.Request, assets fs.FS, name string) {
+	// The shells are small but they are the first request of every visit, and
+	// on a link this slow the round trip they save is worth more than the
+	// bytes.
+	if servePrecompressed(w, r, assets, name) {
+		return
+	}
+
+	file, err := assets.Open(name)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "the dashboard is unavailable")
+		writeError(w, http.StatusInternalServerError, "internal", "that page is unavailable")
 		return
 	}
 	defer file.Close()
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if seeker, ok := file.(io.ReadSeeker); ok {
-		http.ServeContent(w, r, "index.html", time.Time{}, seeker)
+		http.ServeContent(w, r, name, time.Time{}, seeker)
 		return
 	}
 	io.Copy(w, file)

@@ -64,5 +64,12 @@ SystemCallErrorNumber=EPERM
 MemoryMax=256M
 TasksMax=128
 
+# The file browser holds visitors' own file-server passwords in memory, and
+# tells them so: held for this session, never written to disk. Swap is the way
+# that promise breaks without anyone deciding to break it — a page evicted to
+# the Pi's swapfile is a password on a disk that outlives the process. This
+# forbids it at the kernel rather than trusting that the box has no swap.
+MemorySwapMax=0
+
 [Install]
 WantedBy=multi-user.target

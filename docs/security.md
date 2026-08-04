@@ -152,6 +152,52 @@ each is expected to be exhausted or revoked eventually, and the console never
 displays them. They authorise campus internet access and nothing else. Do not
 reuse them anywhere.
 
+### The file browser at "/" is readable by anyone who finds the hostname
+
+`fileserver2` is browsed with a single account the router holds, and needs no
+credentials from the visitor. The console is reachable from the internet
+through the Cloudflare tunnel. Therefore: **anything that account can read,
+anyone who knows the hostname can read.**
+
+This is intended, not overlooked. It is the reason the feature exists — the
+share is meant to be reachable by people who are not on the campus network and
+have no account of their own.
+
+What follows from it, and what does not:
+
+- The blast radius is exactly the rights of the account named in
+  `fileserver.account`. Folders it cannot open stay closed and say so. Choosing
+  a *less* privileged campus account is the single most effective control here,
+  and costs nothing.
+- Access is read-only in the code, not by configuration. There is no upload,
+  rename, or delete path to be turned on by mistake.
+- The host list is closed. No request anywhere names an address, so this is not
+  a proxy into the rest of the campus network.
+- `noindex, nofollow` keeps it out of search results. That is obscurity, and is
+  counted as nothing.
+- The daily budget and the concurrency caps bound what it *costs*, not who can
+  reach it. They are not a security control and should not be read as one.
+
+If the intent ever changes, the fix is `auth = "user"` on that host — every
+visitor then supplies their own credentials — not a tightening of the limits.
+
+### A visitor's own file-server credentials pass through this router
+
+Browsing `fileserver` means typing a campus password into a page served by a
+Raspberry Pi. That is a real trust ask, and the page says so in as many words.
+
+The credential is proved against the file server, held in the console process's
+memory keyed by the hash of a random cookie token, and forgotten on sign-out,
+after 30 minutes idle, at 8 hours regardless, or when the process restarts. It
+never reaches the database, the control socket, the event log, or any log line;
+`smb.Credential` redacts under every formatting verb and a test enforces it.
+`routerweb.service` sets `MemorySwapMax=0` so the pages holding it cannot reach
+the Pi's swapfile.
+
+What this does not defend against: anyone who can change the code running on
+this router, or read its memory, can read those credentials. The console
+process is the one most exposed to attack, and it is the one holding them.
+
 ### The campus uplink is WEP
 
 WEP is broken. Traffic on that segment is readable by anyone nearby. This is

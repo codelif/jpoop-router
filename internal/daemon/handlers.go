@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/codelif/pi-router/internal/auth"
+	"github.com/codelif/pi-router/internal/config"
 	"github.com/codelif/pi-router/internal/firmware"
 	"github.com/codelif/pi-router/internal/ipc"
 	"github.com/codelif/pi-router/internal/store"
@@ -61,6 +62,132 @@ func (d *Daemon) registerHandlers() {
 
 	s.Handle(ipc.MethodFirmwareStatus, d.handleFirmwareStatus)
 	s.Handle(ipc.MethodBackupList, d.handleBackupList)
+
+	s.Handle(ipc.MethodFileserverAccount, d.handleFileserverAccount)
+	s.Handle(ipc.MethodFileserverUsage, d.handleFileserverUsage)
+	s.Handle(ipc.MethodFileserverStatus, d.handleFileserverStatus)
+}
+
+// handleFileserverStatus reports what the public file browser has served.
+//
+// Deliberately carries no credential and names no path: this is the number an
+// operator looks at to decide whether the browser is worth what it costs, and
+// nothing more.
+func (d *Daemon) handleFileserverStatus(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Limit int `json:"limit"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+
+	usage, err := d.store.FileserverUsageDays(ctx, params.Limit)
+	if err != nil {
+		return nil, err
+	}
+	relayed, err := d.store.FileserverRelayedToday(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	fileserver := d.cfg.Fileserver
+	return map[string]any{
+		"enabled":       fileserver.Enabled,
+		"account":       fileserver.Account,
+		"default":       fileserver.Default,
+		"daily_budget":  fileserver.Limits.DailyBudget.Bytes,
+		"relayed_today": relayed,
+		"usage":         usage,
+	}, nil
+}
+
+// handleFileserverAccount returns the credential the public file browser reads
+// with, decrypted.
+//
+// The username comes from this daemon's configuration and nowhere else. The
+// call takes no parameters at all, deliberately: a method that accepted a name
+// would let a compromised console read the whole credential pool one request
+// at a time, and there is no version of this feature that needs more than the
+// one account an operator pinned.
+func (d *Daemon) handleFileserverAccount(ctx context.Context, _ *ipc.Call) (any, error) {
+	fileserver := d.cfg.Fileserver
+	if !fileserver.Enabled {
+		return nil, ipc.Errorf(ipc.CodeNotFound, "the file browser is not enabled")
+	}
+	if !fileserver.NeedsAccount() {
+		return nil, ipc.Errorf(ipc.CodeNotFound,
+			"no host browses with the router's own account")
+	}
+	if fileserver.Account == "" {
+		return nil, ipc.Errorf(ipc.CodeInvalid, "fileserver.account is not configured")
+	}
+
+	// The development driver invents its own tree and checks nothing, and a
+	// scratch database has no credentials in it at all. Returning a synthetic
+	// account keeps `make dev` working while still exercising this call — the
+	// same affordance captive.driver = "none" provides for the portal.
+	if fileserver.Driver == config.FileserverDriverMemory {
+		return map[string]string{
+			"username": fileserver.Account,
+			"password": "development",
+		}, nil
+	}
+
+	candidate, err := d.store.NamedLogin(ctx, fileserver.Account)
+	if errors.Is(err, store.ErrNotFound) {
+		// Worth being specific: the operator's next question is always
+		// whether the name is wrong or the credential was archived.
+		return nil, ipc.Errorf(ipc.CodeNotFound,
+			"fileserver.account names %q, which is not an active credential",
+			fileserver.Account)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return map[string]string{
+		"username": candidate.Username,
+		"password": candidate.Password,
+	}, nil
+}
+
+// handleFileserverUsage records what the browser served.
+func (d *Daemon) handleFileserverUsage(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		Entries []struct {
+			Day      string `json:"day"`
+			Host     string `json:"host"`
+			Relayed  bool   `json:"relayed"`
+			Bytes    int64  `json:"bytes"`
+			Requests int64  `json:"requests"`
+		} `json:"entries"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+
+	entries := make([]store.FileserverUsage, 0, len(params.Entries))
+	for _, entry := range params.Entries {
+		entries = append(entries, store.FileserverUsage{
+			Day:      entry.Day,
+			Host:     entry.Host,
+			Relayed:  entry.Relayed,
+			Bytes:    entry.Bytes,
+			Requests: entry.Requests,
+		})
+	}
+	if err := d.store.AddFileserverUsage(ctx, entries); err != nil {
+		return nil, err
+	}
+
+	// Hand back the day's relayed total so the console can reconcile its
+	// in-memory counter against the record after a restart, rather than
+	// starting the budget over.
+	relayed, err := d.store.FileserverRelayedToday(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]int64{"relayed_today": relayed}, nil
 }
 
 // handleFirmwareStatus reports what firmware is installed and whether a change
