@@ -44,7 +44,7 @@
   let connection = $state('connecting');
   let view = $state(readHash());
   let navOpen = $state(false);
-  let unsubscribe = null;
+  let stream = null;
 
   function readHash() {
     const hash = location.hash.replace('#', '');
@@ -61,13 +61,16 @@
   }
 
   /**
-   * Probes the session by fetching a snapshot. If the cookie is still valid the
-   * dashboard paints immediately; otherwise the sign-in screen appears without
-   * a flash of empty chrome.
+   * Probes the session, then lets the stream paint the page.
+   *
+   * The probe used to be a full snapshot, which the stream then sent again a
+   * moment later. It only ever needed to answer two questions — is the cookie
+   * still good, and what is the CSRF token — and both come back on an empty
+   * response.
    */
   async function restore() {
     try {
-      snapshot = await api.snapshot();
+      await api.session();
       authenticated = true;
       startStream();
     } catch (error) {
@@ -83,20 +86,24 @@
   }
 
   function startStream() {
-    unsubscribe?.();
-    unsubscribe = subscribe({
+    stream?.stop();
+    stream = subscribe({
       onSnapshot: (next) => (snapshot = next),
       onStatus: (status) => (connection = status),
+      onUnauthenticated: () => {
+        authenticated = false;
+        snapshot = null;
+        stream = null;
+        setCsrf(null);
+      },
+      // Read live rather than captured: the stream reopens on a view change
+      // and needs the view as it is then, not as it was at subscribe time.
+      view: () => view,
     });
   }
 
-  async function onSignedIn() {
+  function onSignedIn() {
     authenticated = true;
-    try {
-      snapshot = await api.snapshot();
-    } catch {
-      // The stream will fill this in shortly.
-    }
     startStream();
   }
 
@@ -104,8 +111,8 @@
     try {
       await api.logout();
     } finally {
-      unsubscribe?.();
-      unsubscribe = null;
+      stream?.stop();
+      stream = null;
       authenticated = false;
       snapshot = null;
       setCsrf(null);
@@ -120,6 +127,8 @@
       return result;
     } catch (error) {
       if (error instanceof ApiError && error.unauthenticated) {
+        stream?.stop();
+        stream = null;
         authenticated = false;
         snapshot = null;
         return null;
@@ -131,7 +140,15 @@
 
   $effect(() => {
     restore();
-    return () => unsubscribe?.();
+    return () => stream?.stop();
+  });
+
+  // Each view renders a different part of the snapshot, and the stream only
+  // carries the parts the current one needs. Retargeting it costs whatever the
+  // new view needs and this one has not already got.
+  $effect(() => {
+    view;
+    stream?.refocus();
   });
 </script>
 

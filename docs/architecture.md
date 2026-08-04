@@ -233,16 +233,20 @@ archiving the old entry and adding its successor, which keeps both histories.
 `routerweb` serves a compiled Svelte application embedded in the binary, plus a
 JSON API and a server-sent-events stream.
 
-- **One snapshot, not a dozen endpoints.** The dashboard makes one call per
-  refresh and every value it shows comes from the same instant. A page where
-  throughput and the client list disagree about what moment they describe is
-  worse than a slightly staler one.
+- **One snapshot, then deltas.** A connection starts with one coherent state,
+  then receives only sections that changed and only those its current view
+  renders. History is appended one point at a time rather than retransmitted in
+  full; reconnects resume from the SSE event id and slow clients coalesce ticks
+  instead of losing them.
 - **SSE, not WebSockets.** The traffic is entirely one-way, it reconnects on
   its own without client code, and it is plain HTTP — so it passes through the
   reverse relay with no protocol upgrade handling.
-- **One poller, many viewers.** A hub polls the daemon once and fans the result
-  out, so a second open dashboard costs a serialise and a write rather than a
-  whole additional snapshot.
+- **One poller, many viewers.** A hub polls the daemon once, caches sections at
+  their natural cadence, and signals viewers to pull from that shared state.
+  Background tabs close their stream after one minute and resume on return.
+- **Compressed on the wire.** The SSE stream is gzipped by default, with random
+  per-frame padding to blunt compression length oracles. Set
+  `web.compress_stream = false` to disable it.
 - **Strict CSP with no exceptions.** `default-src 'none'`, no inline scripts,
   no inline styles, no external origins. The UI is compiled and embedded
   precisely so that no CDN is needed — a CDN would require loosening the policy

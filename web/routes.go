@@ -35,6 +35,7 @@ func (s *Server) routes(version string) (http.Handler, error) {
 	mux.HandleFunc("GET /api/health", s.handleLiveness)
 
 	// --- authenticated ---
+	mux.Handle("GET /api/session", s.authenticated(s.handleSessionProbe))
 	mux.Handle("GET /api/snapshot", s.authenticated(s.handleSnapshot))
 	mux.Handle("GET /api/events", s.authenticated(s.handleEvents))
 	mux.Handle("GET /api/usage", s.authenticated(s.handleUsage))

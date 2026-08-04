@@ -27,6 +27,11 @@ type Server struct {
 	log    *slog.Logger
 	http   *http.Server
 	hub    *Hub
+
+	// compressStream gzips the event stream. Resolved once here rather than
+	// read per connection, so the padding that goes with it cannot be left on
+	// while the compression it defends against is off.
+	compressStream bool
 }
 
 // Options configures a Server.
@@ -45,10 +50,11 @@ func New(opts Options) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:    opts.Config,
-		client: opts.Client,
-		log:    logger,
-		hub:    NewHub(logger),
+		cfg:            opts.Config,
+		client:         opts.Client,
+		log:            logger,
+		hub:            NewHub(logger),
+		compressStream: opts.Config.Web.CompressStream == nil || *opts.Config.Web.CompressStream,
 	}
 
 	handler, err := s.routes(opts.Version)

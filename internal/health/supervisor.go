@@ -165,6 +165,10 @@ func (s *Supervisor) State() State {
 // History returns the in-memory per-second series.
 func (s *Supervisor) History() []Point { return s.history.Points() }
 
+// HistorySince returns only the points newer than the given unix second, for
+// a caller that already holds everything up to it.
+func (s *Supervisor) HistorySince(at int64) []Point { return s.history.Since(at) }
+
 // Subscribe returns a channel nudged whenever state changes.
 func (s *Supervisor) Subscribe() (<-chan struct{}, func()) {
 	channel := make(chan struct{}, 1)

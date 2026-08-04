@@ -123,8 +123,12 @@ func (d *Daemon) handleStatus(ctx context.Context, _ *ipc.Call) (any, error) {
 	}, nil
 }
 
-func (d *Daemon) handleSnapshot(ctx context.Context, _ *ipc.Call) (any, error) {
-	return d.snapshot(ctx)
+func (d *Daemon) handleSnapshot(ctx context.Context, call *ipc.Call) (any, error) {
+	var params SnapshotParams
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	return d.snapshot(ctx, params)
 }
 
 func (d *Daemon) handleEvents(ctx context.Context, call *ipc.Call) (any, error) {

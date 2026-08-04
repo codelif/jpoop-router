@@ -318,6 +318,17 @@ type WebConfig struct {
 	// Left empty, no forwarding header is honoured at all.
 	TrustedProxies []string `toml:"trusted_proxies"`
 
+	// CompressStream gzips the dashboard's event stream. On by default: the
+	// stream is repetitive JSON and compresses several times over, which
+	// matters on a metered uplink.
+	//
+	// A pointer so that "unset" is distinguishable from "off". The knob exists
+	// because compressing a stream that carries DHCP-supplied hostnames beside
+	// credential usernames is a BREACH-shaped risk; each frame is padded to a
+	// random length to blunt the length oracle, but an operator who would
+	// rather not reason about it at all can turn the whole thing off.
+	CompressStream *bool `toml:"compress_stream"`
+
 	// RateLimit bounds login attempts per source and globally.
 	RateLimit RateLimitConfig `toml:"rate_limit"`
 }
@@ -558,6 +569,10 @@ func (c *Config) applyDefaults() {
 
 	setDefault(&c.Web.Cert, "/etc/pi-router/tls.crt")
 	setDefault(&c.Web.Key, "/etc/pi-router/tls.key")
+	if c.Web.CompressStream == nil {
+		on := true
+		c.Web.CompressStream = &on
+	}
 	rl := &c.Web.RateLimit
 	setDefaultInt(&rl.PerSourceBurst, 5)
 	setDefaultInt(&rl.GlobalBurst, 60)

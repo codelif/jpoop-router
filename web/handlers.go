@@ -82,6 +82,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, sess sessi
 	s.client.Call(r.Context(), ipc.MethodSessionEnd,
 		map[string]string{"token": sess.Token}, nil)
 	clearSessionCookie(w)
+	s.hub.Poke()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -92,6 +93,7 @@ func (s *Server) handleRevokeAll(w http.ResponseWriter, r *http.Request, sess se
 		return
 	}
 	clearSessionCookie(w)
+	s.hub.Poke()
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -119,6 +121,7 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request, ses
 	if result.Self {
 		clearSessionCookie(w)
 	}
+	s.hub.Poke()
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -150,6 +153,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, se
 
 	// The daemon revoked every session, including this one.
 	clearSessionCookie(w)
+	s.hub.Poke()
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -192,6 +196,17 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request, _ ses
 }
 
 // --- read endpoints ---------------------------------------------------------
+
+// handleSessionProbe answers whether the cookie is still good, and nothing
+// else.
+//
+// The console used to establish both that and its CSRF token by fetching a
+// full snapshot, which it then immediately received again on the stream — two
+// hundred kilobytes to paint one page. The token rides on the header that
+// every authenticated safe request carries, so this needs no body at all.
+func (s *Server) handleSessionProbe(w http.ResponseWriter, _ *http.Request, _ session) {
+	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": true})
+}
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request, _ session) {
 	s.proxyRead(w, r, ipc.MethodSnapshot, nil)

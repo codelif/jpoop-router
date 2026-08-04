@@ -89,6 +89,7 @@ export const api = {
   totpConfirm: (code) => request('POST', '/api/totp/confirm', { code }),
   totpDisable: (password, code) => request('POST', '/api/totp/disable', { password, code }),
 
+  session: () => request('GET', '/api/session'),
   snapshot: () => request('GET', '/api/snapshot'),
   events: (limit = 200) => request('GET', `/api/events?limit=${limit}`),
   usage: (limit = 400) => request('GET', `/api/usage?limit=${limit}`),
@@ -114,49 +115,199 @@ export const api = {
   blockClient: (mac, blocked) => request('POST', '/api/clients/block', { mac, blocked }),
 };
 
+/** Fifteen minutes at one sample per second, matching the router's own ring. */
+const HISTORY_DEPTH = 900;
+
+/** How long a hidden tab keeps its stream before letting go of it. */
+const HIDDEN_GRACE_MS = 60_000;
+
+/**
+ * Expands the columnar history sent on a full sync back into the array of
+ * points every chart in the console expects.
+ */
+function expandHistory(columns) {
+  const { t0 = 0, at = [], rx = [], tx = [], sig, temp } = columns ?? {};
+  return at.map((offset, i) => {
+    const point = { at: t0 + offset, rx_bps: rx[i] ?? 0, tx_bps: tx[i] ?? 0 };
+    if (sig) point.signal_dbm = sig[i] ?? 0;
+    if (temp) point.temperature_mc = temp[i] ?? 0;
+    return point;
+  });
+}
+
+/**
+ * Folds one frame into the running state and returns a fresh top-level object.
+ *
+ * Every section replaces what it supersedes, so merging is a copy; history is
+ * the one exception, arriving as points to append. Unchanged sections keep
+ * their identity, which is what stops the views deriving everything again on
+ * every tick.
+ */
+export function mergeStreamFrame(state, frame, counters) {
+  const next = { ...state, ...frame };
+  delete next.seq;
+  delete next.history_c;
+
+  if (frame.rates) counters.rates = frame.rates;
+  if (frame.usage) counters.usage = frame.usage;
+  delete next.rates;
+  delete next.usage;
+
+  if (frame.history_c) {
+    next.history = expandHistory(frame.history_c);
+  } else if (frame.history) {
+    next.history = [...(state.history ?? []), ...frame.history].slice(-HISTORY_DEPTH);
+  }
+
+  // Throughput is sent once, in the newest history point, rather than again in
+  // the health section. Put it back where the Overview looks for it.
+  const newest = next.history?.[next.history.length - 1];
+  if (newest && next.health) {
+    next.health = { ...next.health, rx_bps: newest.rx_bps ?? 0, tx_bps: newest.tx_bps ?? 0 };
+  }
+
+  // Rates and today's totals travel as maps keyed by MAC so that a device
+  // table which has not changed does not have to travel with them.
+  if ((frame.clients || frame.rates || frame.usage) && next.clients) {
+    const rates = counters.rates;
+    const usage = counters.usage;
+    next.clients = next.clients.map((client) => {
+      const [rx = 0, tx = 0] = rates[client.mac] ?? [];
+      const [todayRx = 0, todayTx = 0] = usage[client.mac] ?? [];
+      return { ...client, rx_bps: rx, tx_bps: tx, today_rx: todayRx, today_tx: todayTx };
+    });
+  }
+
+  next.generated_at = Math.floor(Date.now() / 1000);
+  return next;
+}
+
 /**
  * Subscribes to the server-sent snapshot stream.
  *
- * EventSource reconnects on its own, so the only thing to handle here is
- * telling the caller whether the connection is currently live — the dashboard
- * marks itself stale rather than silently showing frozen numbers.
+ * The stream carries deltas, not snapshots: the router sends only the sections
+ * that changed since this connection's cursor, and only those the current view
+ * actually renders. The cursor rides in the event id, which the browser
+ * replays as Last-Event-ID on its own reconnect, so resuming after a drop
+ * costs whatever was missed rather than a fresh copy of everything.
+ *
+ * Callers still receive a complete snapshot object, exactly as when the router
+ * sent one every second.
  */
-export function subscribe({ onSnapshot, onStatus }) {
+export function subscribe({ onSnapshot, onStatus, onUnauthenticated, view = () => 'overview' }) {
   let source = null;
   let closed = false;
   let retry = null;
+  let hiddenTimer = null;
+
+  // Survives reconnects and view changes: it is what makes them cheap.
+  let state = {};
+  let cursor = null;
+  let held = new Set();
+  let openedFor = null;
+  const counters = { rates: {}, usage: {} };
+
+  const url = () => {
+    const params = new URLSearchParams({ view: view() });
+    if (cursor) params.set('since', cursor);
+    if (held.size) params.set('have', [...held].join(','));
+    return `/api/stream?${params}`;
+  };
 
   const open = () => {
-    if (closed) return;
-    source = new EventSource('/api/stream', { withCredentials: true });
+    if (closed || source) return;
+    openedFor = view();
+    source = new EventSource(url(), { withCredentials: true });
 
     source.addEventListener('open', () => onStatus?.('live'));
 
-    source.addEventListener('snapshot', (event) => {
+    const receive = (event, full) => {
       onStatus?.('live');
+      let frame;
       try {
-        onSnapshot?.(JSON.parse(event.data));
+        frame = JSON.parse(event.data);
       } catch {
         // A malformed frame is not worth tearing the stream down for.
+        return;
       }
+      if (event.lastEventId) cursor = event.lastEventId;
+      // A full sync is the router's answer to a cursor it could not honour, so
+      // trust it over whatever we thought we held.
+      if (full) {
+        held = new Set();
+        state = {};
+        counters.rates = {};
+        counters.usage = {};
+      }
+      for (const key of Object.keys(frame)) {
+        if (key === 'seq') continue;
+        held.add(key === 'history_c' ? 'history' : key);
+      }
+      state = mergeStreamFrame(state, frame, counters);
+      onSnapshot?.(state);
+    };
+
+    source.addEventListener('snapshot', (event) => receive(event, true));
+    source.addEventListener('patch', (event) => receive(event, false));
+    source.addEventListener('unauthorized', () => {
+      close();
+      closed = true;
+      onUnauthenticated?.();
     });
 
     source.addEventListener('error', () => {
       onStatus?.('stale');
-      // EventSource retries by itself, but only while the response was a
-      // valid stream. A 401 closes it for good, so re-open deliberately.
-      if (source.readyState === EventSource.CLOSED && !closed) {
-        clearTimeout(retry);
-        retry = setTimeout(open, 3000);
-      }
+      // Reopen explicitly so the URL carries the newest cursor and held set;
+      // EventSource's implicit retry would reuse the URL from initial open.
+      close();
+      if (!closed) retry = setTimeout(open, 3000);
     });
   };
 
+  const close = () => {
+    clearTimeout(retry);
+    retry = null;
+    source?.close();
+    source = null;
+  };
+
+  // A view change needs a different set of sections, and the set is fixed when
+  // the connection opens. Reopening is cheap because the cursor and the held
+  // set come along: the router sends the sections the new view needs and this
+  // one has not already got.
+  const refocus = () => {
+    if (closed || document.hidden) return;
+    if (source && view() === openedFor) return;
+    // A single cursor cannot prove that sections ignored by the previous view
+    // are still current. Refresh the new view's small section set explicitly.
+    held = new Set();
+    close();
+    open();
+  };
+
+  // A dashboard left open in a background tab was the whole problem: it cost
+  // as much as one being watched. A minute of grace keeps ordinary tab
+  // switching from churning reconnects.
+  const onVisibility = () => {
+    clearTimeout(hiddenTimer);
+    if (document.hidden) {
+      hiddenTimer = setTimeout(close, HIDDEN_GRACE_MS);
+    } else if (!closed && !source) {
+      onStatus?.('stale');
+      open();
+    }
+  };
+
+  document.addEventListener('visibilitychange', onVisibility);
   open();
 
-  return () => {
-    closed = true;
-    clearTimeout(retry);
-    source?.close();
+  return {
+    refocus,
+    stop() {
+      closed = true;
+      clearTimeout(hiddenTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      close();
+    },
   };
 }

@@ -158,6 +158,10 @@ key         = "/etc/pi-router/tls.key"
 session_ttl = "8h"
 idle_timeout = "1h"
 
+# Gzip the repetitive dashboard event stream. Random per-frame padding blunts
+# compression length oracles; disable this if stream compression is unwanted.
+compress_stream = true
+
 # Strongly recommended whenever the console is reachable from the internet.
 totp = false
 

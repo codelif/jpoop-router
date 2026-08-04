@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/codelif/pi-router/internal/auth"
@@ -41,6 +42,78 @@ type Snapshot struct {
 	Router RouterInfo `json:"router"`
 }
 
+// SnapshotParams narrows a snapshot to what the caller actually needs.
+//
+// Both fields exist for the dashboard's event stream, which asks once a second
+// and already holds most of the answer. Callers that pass nothing — routerctl
+// and GET /api/snapshot — get the whole thing read fresh, exactly as before.
+type SnapshotParams struct {
+	// HistorySince limits History to points newer than this unix second. The
+	// stream keeps its own copy of the ring, so resending fifteen minutes of
+	// it every second is fifteen minutes of bytes to communicate one point.
+	HistorySince int64 `json:"history_since"`
+
+	// Cached permits the slow sections to be served from the section cache.
+	// Opt-in rather than automatic: a stale credential list is fine on a
+	// stream that will correct itself within ten seconds, and not fine for an
+	// operator who just ran a command and is reading the answer.
+	Cached bool `json:"cached"`
+}
+
+// sectionCache holds the parts of a snapshot that are too expensive to rebuild
+// at the stream's cadence.
+//
+// Rebuilding all of them every second cost four SQLite queries, a systemd
+// D-Bus round trip and a re-read of the auth file, to produce an answer that
+// changes on the order of minutes. Each entry refreshes on its own deadline
+// instead, and any caller that needs the truth right now asks for it uncached.
+type sectionCache struct {
+	mu sync.Mutex
+
+	credentials cacheEntry[[]store.Credential]
+	clients     cacheEntry[[]store.Client]
+	events      cacheEntry[[]store.Event]
+	runtime     cacheEntry[map[string]string]
+	services    cacheEntry[map[string]ServiceState]
+	system      cacheEntry[telemetry.System]
+	router      cacheEntry[RouterInfo]
+}
+
+// cacheEntry is one cached section and the moment it was built.
+type cacheEntry[T any] struct {
+	value T
+	at    time.Time
+	ok    bool
+}
+
+// get returns the cached value when it is younger than ttl and the caller is
+// willing to accept one.
+func (e *cacheEntry[T]) get(now time.Time, ttl time.Duration, cached bool) (T, bool) {
+	if !cached || !e.ok || now.Sub(e.at) >= ttl {
+		var zero T
+		return zero, false
+	}
+	return e.value, true
+}
+
+// put stores a freshly built value.
+func (e *cacheEntry[T]) put(value T, now time.Time) T {
+	e.value, e.at, e.ok = value, now, true
+	return value
+}
+
+// Section refresh deadlines, chosen from how fast each source actually
+// changes rather than how fast the stream ticks.
+const (
+	ttlClients     = 5 * time.Second
+	ttlEvents      = 5 * time.Second
+	ttlCredentials = 10 * time.Second
+	ttlRuntime     = 10 * time.Second
+	ttlSystem      = 10 * time.Second
+	ttlRouter      = 30 * time.Second
+	ttlServices    = 30 * time.Second
+)
+
 // RouterInfo is static identity, sent so the console does not have to be
 // configured separately from the router.
 type RouterInfo struct {
@@ -77,26 +150,15 @@ type ServiceState struct {
 }
 
 // snapshot builds the current view.
-func (d *Daemon) snapshot(ctx context.Context) (*Snapshot, error) {
+func (d *Daemon) snapshot(ctx context.Context, params SnapshotParams) (*Snapshot, error) {
 	now := time.Now()
 
+	// The cheap sections: all of these read memory or a netlink socket, so
+	// they are rebuilt every time regardless of what the caller asked for.
 	snapshot := &Snapshot{
 		GeneratedAt: now.Unix(),
 		Health:      d.supervisor.State(),
-		System:      telemetry.ReadSystem(""),
-		History:     d.supervisor.History(),
-		Router: RouterInfo{
-			Hostname:       d.cfg.Router.Hostname,
-			Site:           d.cfg.Router.Site,
-			Version:        d.version,
-			Downstream:     d.cfg.Downstream.CIDR,
-			UplinkIface:    d.cfg.Uplink.Interface,
-			CaptiveDriver:  d.cfg.Captive.Driver,
-			RemoteMode:     string(d.cfg.Remote.Mode),
-			RemoteHost:     d.cfg.Remote.Hostname,
-			UplinkProfiles: uplinkProfiles(d.cfg),
-			TOTPEnrolled:   d.totpEnrolled(),
-		},
+		History:     d.history(params.HistorySince),
 	}
 
 	if d.wireless != nil {
@@ -117,33 +179,98 @@ func (d *Daemon) snapshot(ctx context.Context) (*Snapshot, error) {
 		}
 	}
 
-	credentials, err := d.store.Credentials(ctx)
+	// The expensive ones, each behind its own deadline.
+	cache := &d.sections
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
+	snapshot.System = cachedValue(&cache.system, now, ttlSystem, params.Cached,
+		func() telemetry.System { return telemetry.ReadSystem("") })
+
+	snapshot.Router = cachedValue(&cache.router, now, ttlRouter, params.Cached,
+		func() RouterInfo {
+			return RouterInfo{
+				Hostname:       d.cfg.Router.Hostname,
+				Site:           d.cfg.Router.Site,
+				Version:        d.version,
+				Downstream:     d.cfg.Downstream.CIDR,
+				UplinkIface:    d.cfg.Uplink.Interface,
+				CaptiveDriver:  d.cfg.Captive.Driver,
+				RemoteMode:     string(d.cfg.Remote.Mode),
+				RemoteHost:     d.cfg.Remote.Hostname,
+				UplinkProfiles: uplinkProfiles(d.cfg),
+				TOTPEnrolled:   d.totpEnrolled(),
+			}
+		})
+
+	snapshot.Services = cachedValue(&cache.services, now, ttlServices, params.Cached,
+		func() map[string]ServiceState { return d.serviceStates(ctx) })
+
+	credentials, err := cachedQuery(&cache.credentials, now, ttlCredentials, params.Cached,
+		func() ([]store.Credential, error) { return d.store.Credentials(ctx) })
 	if err != nil {
 		return nil, err
 	}
 	snapshot.Credentials = credentials
 
-	clients, err := d.store.Clients(ctx, 24*time.Hour)
+	// Clients are cached as stored, then enriched every time: the rates and
+	// liveness come from memory and are the whole point of a live view, so
+	// they must not go stale behind the database read.
+	clients, err := cachedQuery(&cache.clients, now, ttlClients, params.Cached,
+		func() ([]store.Client, error) { return d.store.Clients(ctx, 24*time.Hour) })
 	if err != nil {
 		return nil, err
 	}
+	clients = append([]store.Client(nil), clients...)
 	d.enrichClients(clients, now)
 	snapshot.Clients = clients
 
-	events, err := d.store.Events(ctx, 50)
+	events, err := cachedQuery(&cache.events, now, ttlEvents, params.Cached,
+		func() ([]store.Event, error) { return d.store.Events(ctx, 50) })
 	if err != nil {
 		return nil, err
 	}
 	snapshot.Events = events
 
-	runtime, err := d.store.RuntimeAll(ctx)
+	runtime, err := cachedQuery(&cache.runtime, now, ttlRuntime, params.Cached,
+		func() (map[string]string, error) { return d.store.RuntimeAll(ctx) })
 	if err != nil {
 		return nil, err
 	}
 	snapshot.Runtime = runtime
 
-	snapshot.Services = d.serviceStates(ctx)
 	return snapshot, nil
+}
+
+// history returns the live series, or only its tail when the caller says it
+// already holds everything up to since.
+func (d *Daemon) history(since int64) []health.Point {
+	if since <= 0 {
+		return d.supervisor.History()
+	}
+	return d.supervisor.HistorySince(since)
+}
+
+// cachedValue serves an entry from the cache or rebuilds it.
+func cachedValue[T any](entry *cacheEntry[T], now time.Time, ttl time.Duration, cached bool, build func() T) T {
+	if value, ok := entry.get(now, ttl, cached); ok {
+		return value
+	}
+	return entry.put(build(), now)
+}
+
+// cachedQuery is cachedValue for a build that can fail. A failed rebuild is
+// not cached, so the next call retries rather than serving an error for a TTL.
+func cachedQuery[T any](entry *cacheEntry[T], now time.Time, ttl time.Duration, cached bool, build func() (T, error)) (T, error) {
+	if value, ok := entry.get(now, ttl, cached); ok {
+		return value, nil
+	}
+	value, err := build()
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return entry.put(value, now), nil
 }
 
 // serviceStates reports the units the console displays.

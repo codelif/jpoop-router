@@ -48,6 +48,10 @@ type Daemon struct {
 
 	server *ipc.Server
 
+	// sections caches the parts of a snapshot that are slower to build than
+	// the dashboard's stream asks for them.
+	sections sectionCache
+
 	// totpPending holds an enrolment awaiting proof. In memory only: an
 	// unproved secret must not survive a restart, or a half-finished
 	// enrolment could be confirmed much later by someone else.
