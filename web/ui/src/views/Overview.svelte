@@ -47,9 +47,17 @@
 <div class="flex flex-col gap-4">
   <SignalChain {snapshot} />
 
-  <!-- A bank of meters sharing one faceplate: hairlines between them, no
-       separate box each, so the row reads as one instrument. -->
-  <div class="panel grid grid-cols-2 divide-x divide-y lg:grid-cols-4 lg:divide-y-0">
+  <!--
+    A bank of meters sharing one faceplate: hairlines between them, no separate
+    box each, so the row reads as one instrument.
+
+    The rules are a 1 px grid gap over the etched background rather than
+    `divide-x`. Tailwind's divide utilities put a border on every child but the
+    first *in DOM order*, which has no idea where the grid wraps — at two
+    columns that left a stray vertical rule down the outside of the third tile.
+    A gap cannot be wrong about a wrap, because it is the wrap.
+  -->
+  <div class="panel bg-etch-soft grid grid-cols-2 gap-px overflow-hidden lg:grid-cols-4">
     <Gauge
       label="Download"
       value={down.value}

@@ -10,6 +10,16 @@
 @import 'tw-animate-css';
 @import './theme.css';
 
+/* Plex, self-hosted: `font-src 'self'` permits no CDN, and assetsInlineLimit is
+   0 so these emit as files rather than data: URIs. Latin only — the console has
+   one operator and one language, and the browser fetches a subset only when a
+   glyph in its range is actually used. The dashboard takes all three mono
+   weights: 400 for readouts, 500 for the large tiles, 600 for silkscreen. */
+@import '@fontsource-variable/ibm-plex-sans/standard.css';
+@import '@fontsource/ibm-plex-mono/latin-400.css';
+@import '@fontsource/ibm-plex-mono/latin-500.css';
+@import '@fontsource/ibm-plex-mono/latin-600.css';
+
 /* The mobile sidebar's width. The registry sets this through a style
    attribute, which `style-src 'self'` blocks. Keep in step with
    SIDEBAR_WIDTH_MOBILE in components/ui/sidebar/constants.js. */
@@ -21,4 +31,94 @@
   --normal-bg: var(--raised);
   --normal-text: var(--ink);
   --normal-border: var(--etch);
+}
+
+/*
+ * A table that stops being a table on a phone.
+ *
+ * Six of these views wrapped a six-column table in overflow-x-auto, which on a
+ * 360 px screen is a table you drag sideways: you can see the device name or
+ * you can see its throughput, never both, and the column heading that says
+ * which is which has already scrolled off.
+ *
+ * Below `sm` each row becomes a block and each cell carries its own heading,
+ * taken from `data-label`. The heading is silkscreen and the value is the
+ * readout, which is the same pairing the rest of the case uses — so this reads
+ * as the instrument rather than as a table in a costume.
+ *
+ * Applied per table rather than globally: a two-column table is fine as it is,
+ * and stacking it would make it twice as tall for nothing.
+ */
+@utility stack-table {
+  @media (width < 40rem) {
+    & thead {
+      display: none;
+    }
+
+    & tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0.25rem;
+      padding: 0.625rem 1rem;
+      border-bottom: 1px solid var(--etch-soft);
+    }
+
+    & tr:last-child {
+      border-bottom: 0;
+    }
+
+    & td {
+      display: grid;
+      grid-template-columns: 7.5rem minmax(0, 1fr);
+      align-items: baseline;
+      gap: 0.75rem;
+      padding: 0;
+      border: 0;
+      text-align: left;
+    }
+
+    /* The column heading, printed beside its value the way a label is printed
+       beside a control. A cell with no data-label spans the width instead —
+       that is the row's own identity line, which needs no naming. */
+    & td[data-label]::before {
+      content: attr(data-label);
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--ink-faint);
+    }
+
+    & td:not([data-label]) {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    /* Right alignment is for comparing figures down a column. There is no
+       column here, so it only pushes numbers away from their labels. */
+    & td.text-right {
+      text-align: left;
+    }
+  }
+}
+
+/* A keyboard user's first stop, and otherwise invisible. The rail is nine
+   sections deep, so tabbing past it to reach the view is nine tab stops on
+   every page load. */
+.skip-link {
+  position: fixed;
+  top: 0.5rem;
+  left: 0.5rem;
+  z-index: 50;
+  padding: 0.375rem 0.75rem;
+  background: var(--raised);
+  border: 1px solid var(--etch);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font-size: 12px;
+  transform: translateY(-200%);
+}
+
+.skip-link:focus {
+  transform: none;
 }

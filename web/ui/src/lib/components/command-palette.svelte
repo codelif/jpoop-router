@@ -3,9 +3,18 @@
   import { toggleMode } from 'mode-watcher';
   import { api } from '$lib/api.js';
 
-  let { onNavigate, act, onSignOut, sections = [], requestedMode = 'xray' } = $props();
-
-  let open = $state(false);
+  // `open` is bindable so the header can offer a visible trigger. ⌘K is the
+  // only way in on a desktop and no way in at all on a phone, which made every
+  // action in here unreachable from the device the operator actually has on
+  // them when something breaks.
+  let {
+    onNavigate,
+    act,
+    onSignOut,
+    sections = [],
+    requestedMode = 'xray',
+    open = $bindable(false),
+  } = $props();
 
   function run(fn) {
     open = false;

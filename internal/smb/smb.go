@@ -52,6 +52,16 @@ type Host struct {
 	// Empty means ask the server what it has.
 	Shares []string
 
+	// Featured, when non-empty, is what a host's root shows before anyone asks
+	// for more. Unlike Shares it hides nothing: the caller drops this field to
+	// get the server's own list.
+	//
+	// It exists because a campus file server's share list is mostly doors that
+	// do not open. On fileserver2, five of 218 shares are readable by the
+	// account this browser uses and three of those hold anything, so the
+	// unfiltered list is 215 rows that do nothing but bury the three that work.
+	Featured []string
+
 	// Personal matches share names that belong to one person, which are shown
 	// only to that person. Nil shows every share.
 	Personal *regexp.Regexp
@@ -87,6 +97,26 @@ func (h Host) hidden(name, username string) bool {
 		}
 	}
 	return true
+}
+
+// nameable returns the account a message about this host may name out loud,
+// or the empty string when naming it would tell a visitor something about the
+// router rather than about themselves.
+//
+// The distinction is the whole of it. On a user-authenticated host the account
+// is the one the visitor typed a moment ago, and naming it answers the obvious
+// question — denied to whom? — with something they already know.
+//
+// On a router-authenticated host it is the router's own campus account, this
+// page has no gate on it, and the hostname is reachable from the internet. So
+// "this folder isn't shared with 2401030223" publishes a real person's
+// enrolment number to anyone who clicks a locked folder, which is a fact about
+// the operator that no visitor needs and cannot act on.
+func (h Host) nameable(cred Credential) string {
+	if h.Auth == AuthUser {
+		return cred.Username
+	}
+	return ""
 }
 
 // Addr returns the dial address, defaulting the port.
@@ -161,6 +191,10 @@ type Listing struct {
 	// returned. A single directory with a hundred thousand files should not
 	// become a multi-megabyte response on a metered uplink.
 	Truncated bool `json:"truncated"`
+	// More is set when this is a host's root answered from Featured, so the
+	// server has shares beyond the ones listed. It is what lets the page offer
+	// the full list without pretending the short one is everything.
+	More bool `json:"more,omitempty"`
 }
 
 // File is an open file, positioned for reading.

@@ -111,8 +111,8 @@ func TestClassifyStatus(t *testing.T) {
 }
 
 func TestDeniedMessageNamesTheAccount(t *testing.T) {
-	// The whole point of the denial treatment: a visitor browsing anonymously
-	// has no other way to learn which account the router used for them.
+	// When there is an account it may name — see Host.nameable, which is what
+	// decides that and passes "" when there is not.
 	err := classifyStatus(statusAccessDenied, "2401030223", nil)
 	if !strings.Contains(err.Message, "2401030223") {
 		t.Fatalf("the denial message does not name the account: %q", err.Message)
@@ -408,11 +408,79 @@ func TestPersonalMatchIsWholeName(t *testing.T) {
 }
 
 func TestNoPersonalPatternHidesNothing(t *testing.T) {
-	// fileserver2 is left exactly as it was.
+	// A host that configures neither rule gets the server's list verbatim.
 	host := Host{}
 	listing := shareEntries([]string{"2401030223", "Publication"}, host, "")
 	if len(listing.Entries) != 2 {
 		t.Fatalf("an unconfigured host filtered its shares: %+v", listing.Entries)
+	}
+}
+
+func TestFeaturedSharesAnswerTheRootWithoutTheNetwork(t *testing.T) {
+	// The whole point of featuring: the first screen a visitor loads costs no
+	// share enumeration. The memory backend would happily list its own tree, so
+	// getting exactly the featured names back proves the short-circuit ran.
+	backend := NewMemory()
+	host := Host{ID: "fileserver2", Featured: []string{"Coursework", "Software"}}
+	root, _ := ParsePath("")
+
+	listing, err := backend.List(context.Background(), host, Credential{Username: "someone"}, root)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if got := len(listing.Entries); got != 2 {
+		t.Fatalf("got %d entries, want the 2 featured: %+v", got, listing.Entries)
+	}
+	// Without this the page cannot know there is anything else to ask for, and
+	// a short list would look like the whole server.
+	if !listing.More {
+		t.Error("a featured root did not say the server has more")
+	}
+}
+
+func TestClearingFeaturedRevealsEverything(t *testing.T) {
+	// How "show every share" is implemented: the request drops the field and
+	// the ordinary enumeration path runs. Nothing is unreachable.
+	backend := NewMemory()
+	host := Host{ID: "fileserver2", Featured: []string{"Coursework"}}
+	root, _ := ParsePath("")
+	cred := Credential{Username: "someone"}
+
+	featured, err := backend.List(context.Background(), host, cred, root)
+	if err != nil {
+		t.Fatalf("featured list: %v", err)
+	}
+
+	host.Featured = nil
+	full, err := backend.List(context.Background(), host, cred, root)
+	if err != nil {
+		t.Fatalf("full list: %v", err)
+	}
+
+	if len(full.Entries) <= len(featured.Entries) {
+		t.Fatalf("full list has %d entries, featured had %d", len(full.Entries), len(featured.Entries))
+	}
+	// The full list is the server's own, so there is nothing beyond it.
+	if full.More {
+		t.Error("an unfeatured root claimed there was more")
+	}
+}
+
+func TestFeaturedSharesStillDropAdministrativeAndPersonalOnes(t *testing.T) {
+	// Featuring is a default for what to show, not a way around the two rules
+	// that decide what may be shown at all.
+	host := Host{
+		Featured:         []string{"Public", "C$", "2401030999"},
+		Personal:         regexp.MustCompile(`^[0-9]+$`),
+		PersonalPrefixes: []string{"99"},
+	}
+	listing := shareEntries(host.Featured, host, "2401030223")
+	var shown []string
+	for _, entry := range listing.Entries {
+		shown = append(shown, entry.Name)
+	}
+	if got := strings.Join(shown, ","); got != "Public" {
+		t.Fatalf("featured root showed %s, want Public", got)
 	}
 }
 
@@ -425,5 +493,68 @@ func TestShareListingIsBounded(t *testing.T) {
 	listing := shareEntries(names, Host{}, "")
 	if len(listing.Entries) != maxEntries || !listing.Truncated {
 		t.Fatalf("got %d entries, truncated %v", len(listing.Entries), listing.Truncated)
+	}
+}
+
+func TestTheRoutersAccountIsNeverNamedToAVisitor(t *testing.T) {
+	// The front page has no login and answers to the internet, and the account
+	// it browses with is a real person's campus enrolment number. Naming it in
+	// a refusal published that number to anyone who clicked a locked folder —
+	// which on fileserver2 is 213 of 218 shares, so it was not a rare path.
+	const account = "2401030223"
+	router := Host{ID: "fileserver2", Auth: AuthRouter}
+	cred := Credential{Username: account, Password: "campus"}
+
+	if got := router.nameable(cred); got != "" {
+		t.Fatalf("a router-authenticated host offered %q to a message", got)
+	}
+
+	// Every route a refusal can take, not just the obvious one.
+	backend := NewMemory()
+	ctx := context.Background()
+	denied, _ := ParsePath("Coursework/Faculty-only")
+	file, _ := ParsePath("Coursework/Marks-2026.xlsx")
+
+	_, listErr := backend.List(ctx, router, cred, denied)
+	_, openErr := backend.Open(ctx, router, cred, file)
+
+	for _, err := range []error{
+		listErr,
+		openErr,
+		deniedError(router.nameable(cred), nil),
+		classifyStatus(statusAccessDenied, router.nameable(cred), nil),
+		classifyStatus(statusLogonTypeNotGranted, router.nameable(cred), nil),
+	} {
+		if err == nil {
+			t.Fatal("a locked folder was not refused")
+		}
+		if Code(err) != CodeDenied {
+			t.Fatalf("got code %q, want %q", Code(err), CodeDenied)
+		}
+		if strings.Contains(Message(err), account) {
+			t.Errorf("a visitor was told the router's account: %q", Message(err))
+		}
+	}
+}
+
+func TestAVisitorsOwnAccountIsStillNamed(t *testing.T) {
+	// The other half. On a host where the visitor typed the credentials a
+	// moment ago, naming them answers "denied to whom?" with something they
+	// already know — and withholding it would just be unhelpful.
+	user := Host{ID: "fileserver", Auth: AuthUser}
+	cred := Credential{Username: "2401030223", Password: "devpassword"}
+
+	if got := user.nameable(cred); got != cred.Username {
+		t.Fatalf("nameable = %q, want the visitor's own username", got)
+	}
+
+	backend := NewMemory()
+	path, _ := ParsePath("Coursework/Faculty-only")
+	_, err := backend.List(context.Background(), user, cred, path)
+	if !Denied(err) {
+		t.Fatalf("want a refusal, got %v", err)
+	}
+	if !strings.Contains(Message(err), cred.Username) {
+		t.Errorf("the visitor was not told which account was refused: %q", Message(err))
 	}
 }

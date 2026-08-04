@@ -50,7 +50,7 @@
     changing = true;
     const result = await act(
       () => api.changePassword(current, next, confirm),
-      'Password changed — signing out',
+      'Password changed, signing out',
     );
     changing = false;
     if (result) {
@@ -301,7 +301,7 @@
       {:else if (sessions ?? []).length === 0}
         <EmptyState>No sessions are recorded.</EmptyState>
       {:else}
-        <div class="overflow-x-auto">
+        <div class="overflow-x-auto stack-table">
           <Table.Root>
             <Table.Header>
               <Table.Row>
@@ -317,18 +317,18 @@
               {#each sessions as session (session.id)}
                 <Table.Row>
                   <Table.Cell class="tnum font-mono text-xs">{session.source || '—'}</Table.Cell>
-                  <Table.Cell class="max-w-0">
+                  <Table.Cell data-label="Browser" class="max-w-0">
                     <span class="text-muted-foreground block truncate text-xs"
                       title={session.user_agent}>{session.user_agent || '—'}</span
                     >
                   </Table.Cell>
-                  <Table.Cell class="tnum whitespace-nowrap">
+                  <Table.Cell data-label="Signed in" class="tnum whitespace-nowrap">
                     {dateTime(session.created_at)}
                   </Table.Cell>
-                  <Table.Cell class="text-muted-foreground whitespace-nowrap">
+                  <Table.Cell data-label="Last seen" class="text-muted-foreground whitespace-nowrap">
                     {since(session.last_seen_at)}
                   </Table.Cell>
-                  <Table.Cell class="tnum whitespace-nowrap">
+                  <Table.Cell data-label="Expires" class="tnum whitespace-nowrap">
                     {dateTime(session.expires_at)}
                   </Table.Cell>
                   <Table.Cell class="text-right">

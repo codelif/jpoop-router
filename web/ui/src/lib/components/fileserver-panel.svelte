@@ -91,7 +91,7 @@
           <Progress value={percent(status.relayed_today ?? 0, status.daily_budget)} />
           <p class="silk">
             {#if (status.relayed_today ?? 0) >= status.daily_budget}
-              spent — downloads over the internet are refused until midnight
+              spent, so downloads over the internet are refused until midnight
             {:else}
               {bytes(status.daily_budget - (status.relayed_today ?? 0))} left today
             {/if}

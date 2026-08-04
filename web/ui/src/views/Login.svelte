@@ -2,6 +2,7 @@
   import { api, ApiError, setCsrf } from '$lib/api.js';
   import { Button } from '$lib/components/ui/button/index.js';
   import { Input } from '$lib/components/ui/input/index.js';
+  import SiteFooter from '$lib/components/site-footer.svelte';
 
   let { onSignedIn } = $props();
 
@@ -39,13 +40,14 @@
 
 <!-- Sign-in is the instrument powered down: one lit indicator, one field, and
      nothing else on the case. -->
-<div class="grid min-h-svh place-items-center px-5">
+<div class="flex min-h-svh flex-col">
+  <div class="grid flex-1 place-items-center px-5">
   <form onsubmit={submit} class="panel relative w-full max-w-[19rem] overflow-hidden">
     <span class="edge" aria-hidden="true"></span>
 
     <div class="flex items-center gap-2.5 border-b px-4 py-3">
       <span class="mark" aria-hidden="true"></span>
-      <span class="readout text-ink text-[13px] font-medium">pi-router</span>
+      <span class="readout text-ink text-[13px] font-medium">jpoop-router</span>
       <span class="silk ml-auto">console</span>
     </div>
 
@@ -87,7 +89,10 @@
         {busy ? 'Signing in…' : 'Sign in'}
       </Button>
     </div>
-  </form>
+    </form>
+  </div>
+
+  <SiteFooter />
 </div>
 
 <style>

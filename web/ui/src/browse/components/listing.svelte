@@ -1,197 +1,174 @@
 <script>
-  import * as Table from '$lib/components/ui/table/index.js';
+  /**
+   * The folder itself.
+   *
+   * Presentational: sorting, filtering and selection are decided by Browse and
+   * arrive here already applied, because the keyboard map has to agree with
+   * this list exactly and the cheapest way to guarantee that is for there to be
+   * one list.
+   */
   import { Skeleton } from '$lib/components/ui/skeleton/index.js';
-  import { bytes, dateTime, since } from '$lib/format.js';
+  import Row from './row.svelte';
   import { childOf, downloadURL } from '../api.js';
 
-  import FolderIcon from '@lucide/svelte/icons/folder';
-  import FileIcon from '@lucide/svelte/icons/file';
-  import LockIcon from '@lucide/svelte/icons/lock';
-  import DownloadIcon from '@lucide/svelte/icons/download';
   import ArrowUpIcon from '@lucide/svelte/icons/corner-left-up';
+  import LockIcon from '@lucide/svelte/icons/lock';
+  import FolderOpenIcon from '@lucide/svelte/icons/folder-open';
+  import SearchXIcon from '@lucide/svelte/icons/search-x';
+  import LayersIcon from '@lucide/svelte/icons/layers';
 
   let {
     host,
     path = '',
     entries = [],
+    /** How many rows the folder holds before the filter, for the empty states. */
+    total = 0,
     loading = false,
+    /** A reload of a folder already on screen, as opposed to the first paint. */
+    refreshing = false,
     truncated = false,
+    /** The server has shares beyond the featured ones shown here. */
+    more = false,
+    showingAll = false,
     filter = '',
-    /** Paths this account was refused, remembered for the visit. */
     denied = new Set(),
+    selected = -1,
+    /** The keyboard is on the ".." row, which is not one of the entries. */
+    parentSelected = false,
     onOpen,
     onUp,
+    onSort,
+    onShowAll,
+    sortKey = 'name',
+    sortAscending = true,
   } = $props();
 
-  let sortKey = $state('name');
-  let sortAscending = $state(true);
+  const COLUMNS = [
+    { key: 'name', label: 'Name', cell: 'browse-cell-name' },
+    { key: 'size', label: 'Size', cell: 'browse-cell-size' },
+    { key: 'mtime', label: 'Modified', cell: 'browse-cell-time' },
+  ];
 
-  /**
-   * Sorting and filtering are done here rather than by asking the router
-   * again. The rows are already on this machine; re-fetching them in a
-   * different order would be a round trip over a campus link to rearrange
-   * something the browser is holding.
-   */
-  const visible = $derived.by(() => {
-    const needle = filter.trim().toLowerCase();
-    const rows = needle
-      ? entries.filter((entry) => entry.name.toLowerCase().includes(needle))
-      : entries.slice();
-
-    const direction = sortAscending ? 1 : -1;
-    rows.sort((left, right) => {
-      // Folders lead in every ordering. They are how you move, not what you
-      // came for, and burying them among a thousand files makes a directory
-      // impossible to walk.
-      if (left.dir !== right.dir) return left.dir ? -1 : 1;
-      switch (sortKey) {
-        case 'size':
-          return (left.size - right.size) * direction;
-        case 'mtime':
-          return (left.mtime - right.mtime) * direction;
-        default:
-          return left.name.localeCompare(right.name, undefined, { numeric: true }) * direction;
-      }
-    });
-    return rows;
-  });
-
-  function sortBy(key) {
-    if (sortKey === key) {
-      sortAscending = !sortAscending;
-      return;
-    }
-    sortKey = key;
-    // Names read naturally forwards; a size or a date is nearly always asked
-    // for largest-or-newest first.
-    sortAscending = key === 'name';
-  }
-
-  function indicator(key) {
-    if (sortKey !== key) return '';
-    return sortAscending ? '↑' : '↓';
-  }
-
+  const indicator = (key) => (sortKey !== key ? '' : sortAscending ? '↑' : '↓');
   const isDenied = (entry) => denied.has(childOf(path, entry.name));
+  const everythingLocked = $derived(total > 0 && entries.every(isDenied));
 </script>
 
-<div class="panel overflow-hidden">
-  <Table.Root>
-    <Table.Header>
-      <Table.Row>
-        <Table.Head class="w-full">
-          <button type="button" class="hover:text-ink" onclick={() => sortBy('name')}>
-            Name {indicator('name')}
-          </button>
-        </Table.Head>
-        <Table.Head class="hidden w-28 text-right whitespace-nowrap sm:table-cell">
-          <button type="button" class="hover:text-ink" onclick={() => sortBy('size')}>
-            {indicator('size')} Size
-          </button>
-        </Table.Head>
-        <Table.Head class="w-44 text-right whitespace-nowrap">
-          <button type="button" class="hover:text-ink" onclick={() => sortBy('mtime')}>
-            {indicator('mtime')} Modified
-          </button>
-        </Table.Head>
-        <Table.Head class="w-10"></Table.Head>
-      </Table.Row>
-    </Table.Header>
+<!--
+  No `overflow-hidden`, deliberately. It clipped the rows to the panel's 3 px
+  radius, but `overflow: hidden` also makes this element the nearest scroll
+  container for anything sticky inside it — and this one never scrolls, so the
+  column headings could never have stuck to the top of the window however
+  correct their own rules were. The rows square off two 3 px corners instead,
+  which is the cheaper thing to give up.
+-->
+<div class="panel" role="table" aria-busy={refreshing} aria-rowcount={total}>
+  <!-- Silkscreened column headings, and the sort control on anything wider
+       than a phone. Below `sm` there are no columns to click, so the same
+       choice lives in the toolbar's select instead. -->
+  <div role="row" class="browse-row browse-head hidden sm:grid">
+    {#each COLUMNS as column (column.key)}
+      <div
+        role="columnheader"
+        class={column.cell}
+        aria-sort={sortKey === column.key ? (sortAscending ? 'ascending' : 'descending') : 'none'}
+      >
+        <button
+          type="button"
+          class="hover:text-ink transition-colors"
+          onclick={() => onSort(column.key)}
+        >
+          {column.label}
+          {indicator(column.key)}
+        </button>
+      </div>
+    {/each}
+    <div role="columnheader" class="browse-cell-action"><span class="sr-only">Download</span></div>
+  </div>
 
-    <Table.Body>
-      {#if loading}
-        {#each { length: 8 } as _, row (row)}
-          <Table.Row>
-            <Table.Cell><Skeleton class="h-4 w-48" /></Table.Cell>
-            <Table.Cell class="hidden sm:table-cell"><Skeleton class="ml-auto h-4 w-14" /></Table.Cell>
-            <Table.Cell><Skeleton class="ml-auto h-4 w-28" /></Table.Cell>
-            <Table.Cell></Table.Cell>
-          </Table.Row>
-        {/each}
-      {:else}
-        {#if path}
-          <Table.Row class="hover:bg-accent/40 cursor-pointer" onclick={onUp}>
-            <Table.Cell colspan={4}>
-              <span class="text-ink-dim flex items-center gap-2">
-                <ArrowUpIcon class="size-3.5" />
-                <span class="readout">..</span>
-              </span>
-            </Table.Cell>
-          </Table.Row>
-        {/if}
-
-        {#each visible as entry (entry.name)}
-          {@const refused = isDenied(entry)}
-          <Table.Row
-            class={refused ? 'row-denied' : 'hover:bg-accent/40'}
-            onclick={() => onOpen(entry)}
-          >
-            <Table.Cell class="max-w-0">
-              <span class="flex items-center gap-2">
-                {#if refused}
-                  <LockIcon class="text-exposed size-3.5 shrink-0" />
-                {:else if entry.dir}
-                  <FolderIcon class="text-protected size-3.5 shrink-0" />
-                {:else}
-                  <FileIcon class="text-ink-faint size-3.5 shrink-0" />
-                {/if}
-                <span class="truncate" title={entry.name}>{entry.name}</span>
-              </span>
-            </Table.Cell>
-
-            <!-- A folder reports no size. Working one out means walking it,
-                 which on this link is minutes of round trips for a number
-                 nobody asked for. -->
-            <Table.Cell class="readout text-ink-dim hidden text-right sm:table-cell">
-              {entry.dir ? '—' : bytes(entry.size)}
-            </Table.Cell>
-
-            <Table.Cell
-              class="readout text-ink-dim text-right whitespace-nowrap"
-              title={entry.mtime ? since(entry.mtime) : ''}
-            >
-              {entry.mtime ? dateTime(entry.mtime) : '—'}
-            </Table.Cell>
-
-            <Table.Cell class="text-right">
-              {#if !entry.dir && !refused}
-                <!-- A plain link, so the browser owns the transfer: it can
-                     resume an interrupted one instead of starting over, and
-                     the router's memory stays flat however large the file. -->
-                <a
-                  class="text-ink-faint hover:text-ink inline-flex p-1"
-                  href={downloadURL(host, childOf(path, entry.name))}
-                  onclick={(event) => event.stopPropagation()}
-                  title="Download {entry.name}"
-                  aria-label="Download {entry.name}"
-                >
-                  <DownloadIcon class="size-3.5" />
-                </a>
-              {/if}
-            </Table.Cell>
-          </Table.Row>
-        {/each}
-
-        {#if visible.length === 0}
-          <Table.Row>
-            <Table.Cell colspan={4}>
-              <p class="text-muted-foreground py-8 text-center text-sm">
-                {#if filter}
-                  Nothing here matches “{filter}”.
-                {:else}
-                  This folder is empty.
-                {/if}
-              </p>
-            </Table.Cell>
-          </Table.Row>
-        {/if}
+  <div role="rowgroup" class={refreshing ? 'opacity-55 transition-opacity' : 'transition-opacity'}>
+    {#if loading}
+      {#each { length: 8 } as _, index (index)}
+        <div role="row" class="browse-row">
+          <div role="cell" class="browse-cell-name">
+            <Skeleton class="size-4 shrink-0 rounded-[2px]" />
+            <Skeleton class="h-3.5 w-40 max-w-[60%]" />
+          </div>
+          <div role="cell" class="browse-cell-size"><Skeleton class="ml-auto h-3 w-12" /></div>
+          <div role="cell" class="browse-cell-time"><Skeleton class="ml-auto h-3 w-24" /></div>
+          <div role="cell" class="browse-cell-action"></div>
+        </div>
+      {/each}
+    {:else}
+      {#if path}
+        <!-- Bare for the same reason a share is: there is no size and no date
+             to print, so the row is one centred line at the height of every
+             other, rather than a name with an empty second line under it. -->
+        <div
+          role="row"
+          aria-current={parentSelected ? 'true' : undefined}
+          class="browse-row browse-row-bare {parentSelected ? 'row-selected' : ''}"
+        >
+          <div role="cell" class="browse-cell-name">
+            <ArrowUpIcon class="text-ink-faint size-4 shrink-0" />
+            <button type="button" class="row-hit readout text-ink-dim" onclick={onUp}>..</button>
+          </div>
+          <div role="cell" class="browse-cell-size"></div>
+          <div role="cell" class="browse-cell-time"></div>
+          <div role="cell" class="browse-cell-action"></div>
+        </div>
       {/if}
-    </Table.Body>
-  </Table.Root>
+
+      {#each entries as entry, index (entry.name)}
+        <Row
+          {entry}
+          denied={isDenied(entry)}
+          selected={index === selected}
+          href={downloadURL(host, childOf(path, entry.name))}
+          onOpen={() => onOpen(entry)}
+        />
+      {/each}
+
+      {#if entries.length === 0}
+        <p class="text-ink-faint flex flex-col items-center gap-2 px-4 py-12 text-center text-[12.5px]">
+          {#if filter}
+            <SearchXIcon class="size-5" />
+            Nothing here matches “{filter}”.
+          {:else}
+            <FolderOpenIcon class="size-5" />
+            This folder is empty.
+          {/if}
+        </p>
+      {:else if everythingLocked}
+        <!-- Worth saying outright. A screen of locked rows looks like a fault,
+             and it is not one: it is a folder that exists and is not yours. -->
+        <p class="text-ink-faint border-t px-4 py-3 text-center text-[12.5px]">
+          <LockIcon class="mr-1.5 inline size-3.5 align-[-2px]" />
+          Nothing here is open to the account this browser is using.
+        </p>
+      {/if}
+    {/if}
+  </div>
+
+  <!--
+    The share list a host answers with is mostly folders that refuse this
+    account, so the root shows the few that work. Everything else is still
+    here, one request away — the short list is a default, never a boundary.
+  -->
+  {#if more && !loading}
+    <button type="button" class="browse-more transition-colors" onclick={onShowAll}>
+      <LayersIcon class="size-3.5" />
+      Show every share on this server
+    </button>
+  {/if}
 </div>
 
 {#if truncated}
   <p class="silk mt-2">
-    showing the first {entries.length} entries — this folder holds more
+    showing the first {entries.length} entries, and this folder holds more
+  </p>
+{:else if showingAll}
+  <p class="silk mt-2">
+    showing every share, and most are not open to this account
   </p>
 {/if}

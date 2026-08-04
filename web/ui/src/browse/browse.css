@@ -15,26 +15,329 @@
 @import 'tailwindcss' source(none);
 
 @source '../browse';
+@source '../lib/format.js';
 @source '../lib/utils.ts';
-@source '../lib/components/empty-state.svelte';
 @source '../lib/components/theme-toggle.svelte';
+@source '../lib/components/site-footer.svelte';
 @source '../lib/components/ui/button';
 @source '../lib/components/ui/input';
 @source '../lib/components/ui/skeleton';
-@source '../lib/components/ui/table';
+@source '../lib/components/ui/sonner';
 
 @import '../theme.css';
 
 /*
- * A row that the browsing account cannot open.
+ * Plex, self-hosted: `font-src 'self'` permits no CDN. Imported here rather
+ * than in theme.css because the two pages need different weights, and on this
+ * page the fonts outweigh the JavaScript and the CSS put together — the sans
+ * latin subset alone is larger than the whole bundle.
  *
- * It stays marked for the rest of the visit rather than flashing a message and
- * clearing, because the fact is not transient: the folder will still be closed
- * on the next click, and a visitor who has forgotten which one it was will
- * open it again. Dimmed rather than reddened — this is a boundary, not a
- * fault, and most people meeting it have done nothing wrong.
+ * Mono 400 for `.readout`, mono 600 for `.silk` and the column headings. Not
+ * 500: the only things that ask for it are `readout-lg` and `readout-xl`,
+ * which are dashboard tiles, and a weight nothing renders is 15 kB across a
+ * metered uplink for nothing.
+ */
+@import '@fontsource-variable/ibm-plex-sans/standard.css';
+@import '@fontsource/ibm-plex-mono/latin-400.css';
+@import '@fontsource/ibm-plex-mono/latin-600.css';
+
+/*
+ * The listing.
+ *
+ * One grid, two shapes. At `sm` and up it is a table: name, size, modified,
+ * and the download affordance, in four columns. Below that the same four cells
+ * fold into a two-line list item — name across the top, size and date beneath
+ * — because a table narrower than its columns is a table you drag sideways,
+ * and the phone is where most of this page is read.
+ *
+ * Written here rather than as utility classes because the areas have to be
+ * redefined at the breakpoint, and a grid-template-areas string in a class
+ * attribute is unreadable in both directions.
+ */
+/* One number, so a row's height and the space reserved for an unrendered one
+   cannot drift apart. 3.25rem is 52 px: comfortably over the 44 px a thumb
+   needs, and the height a two-line item comes to on its own. */
+@utility browse-row {
+  --row-height: 3.25rem;
+
+  display: grid;
+  align-content: center;
+  align-items: center;
+  column-gap: 0.75rem;
+  padding: 0 0.875rem;
+  min-height: var(--row-height);
+  border-top: 1px solid var(--etch-soft);
+  position: relative;
+
+  grid-template-columns: max-content minmax(0, 1fr) auto;
+  grid-template-areas:
+    'name name action'
+    'size time action';
+  row-gap: 0.125rem;
+
+  /* A directory can hold two thousand rows. This lets the browser skip the
+     layout and paint of everything off screen, which is most of them, without
+     a line of virtualisation code to keep in step with sorting and filtering.
+     The size hint stops the scrollbar jumping as rows are realised. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto var(--row-height);
+}
+
+/*
+ * A row with nothing to say on its second line.
+ *
+ * Shares report neither a size nor a date, so the meta line rendered as
+ * "— · —" under every row of the screen people land on. The cells collapse
+ * out and the name takes the whole box, centred, at exactly the height of a
+ * row that does have figures: the list keeps one rhythm and one touch target
+ * whichever kind of row it is holding.
+ */
+.browse-row-bare {
+  grid-template-areas: 'name name action';
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.browse-row-bare .browse-cell-size,
+.browse-row-bare .browse-cell-time {
+  display: none;
+}
+
+/*
+ * A folder with a date but no size.
+ *
+ * The dash holding the size column is doing real work on a desktop, where it
+ * keeps a column straight. On a phone there is no column: it is just a dash
+ * sitting in front of a date, on every folder row, saying that a folder has no
+ * size — which nobody was wondering. The date stands alone instead.
+ */
+.browse-row-dir .browse-cell-size {
+  display: none;
+}
+
+.browse-row-dir .browse-cell-time {
+  grid-column: 1 / -2;
+}
+
+.browse-row-dir .browse-cell-time::before {
+  content: none;
+}
+
+.browse-row:first-child {
+  border-top: 0;
+}
+
+.browse-row:hover {
+  background: color-mix(in oklab, var(--raised) 55%, transparent);
+}
+
+@media (width >= 40rem) {
+  .browse-row {
+    /* One line at every width from here up, so the target can be the height of
+       the text rather than of a thumb. */
+    --row-height: 2.125rem;
+
+    grid-template-columns: minmax(0, 1fr) 6.5rem 10.5rem 1.75rem;
+    grid-template-areas: 'name size time action';
+    row-gap: 0;
+  }
+
+  /* The columns exist at this width whether or not this row fills them, or the
+     table would have ragged edges wherever a share sat next to a file. */
+  .browse-row-bare {
+    grid-template-areas: 'name size time action';
+  }
+
+  .browse-row-bare .browse-cell-size,
+  .browse-row-bare .browse-cell-time,
+  .browse-row-dir .browse-cell-size {
+    display: block;
+  }
+
+  /* Columns again from here up, so the dash is holding one rather than
+     labelling an absence. */
+  .browse-row-dir .browse-cell-time {
+    grid-area: time;
+  }
+}
+
+/*
+ * The heading strip is the same grid with none of the row treatment, so the
+ * columns cannot drift out of alignment with the rows beneath them.
+ *
+ * A plain rule rather than `@utility`, and that is the whole point. Both
+ * classes are on the same element and both set `position`; as utilities they
+ * carry equal specificity, so the winner is whichever Tailwind happens to emit
+ * last — and it emitted `.browse-row{position:relative}` after
+ * `.browse-head{position:sticky}`. The header stopped being sticky and became
+ * a relatively positioned box with `top: 3rem`, which shoved it half a row
+ * down the table, out of its own slot and across the row beneath it. Unlayered
+ * CSS beats every layer, so this cannot lose that race again.
+ *
+ * Only rendered from `sm` up, so the offset is the tall form of the app
+ * header and there is no narrow case to answer for.
+ */
+.browse-head {
+  position: sticky;
+  /* The tall form of the app header, which is the only one on screen when
+     these headings are. */
+  top: 3.5rem;
+  /* Its own height, not a row's: a heading strip is a label, and giving it the
+     height of the rows it labels makes the table start with a gap. */
+  min-height: 2rem;
+  z-index: 10;
+  background: var(--panel);
+  border-top: 0;
+  border-bottom: 1px solid var(--etch-soft);
+  border-radius: var(--radius) var(--radius) 0 0;
+  /* Must also beat `.browse-row`. Containment would make the header its own
+     paint root and stop the background covering the row it floats over. */
+  content-visibility: visible;
+  contain-intrinsic-size: auto;
+}
+
+.browse-head [role='columnheader'] {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+}
+
+/*
+ * The disclosure at the foot of a featured root.
+ *
+ * Sized to a row, because that is what it is standing in for: the shares this
+ * host has that are not on the list above. A taller or shorter strip here
+ * breaks the rhythm of the rows immediately above it, which is the only thing
+ * making the list scannable.
+ */
+@utility browse-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: var(--row-height, 3.25rem);
+  padding-inline: 1rem;
+  border-top: 1px solid var(--etch-soft);
+  border-radius: 0 0 var(--radius) var(--radius);
+  font-size: 12.5px;
+  color: var(--ink-faint);
+}
+
+@media (width >= 40rem) {
+  .browse-more {
+    --row-height: 2.125rem;
+  }
+}
+
+.browse-more:hover {
+  color: var(--ink);
+  background: color-mix(in oklab, var(--raised) 55%, transparent);
+}
+
+@utility browse-cell-name {
+  grid-area: name;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+@utility browse-cell-size {
+  grid-area: size;
+  color: var(--ink-dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+@utility browse-cell-time {
+  grid-area: time;
+  color: var(--ink-dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+@utility browse-cell-action {
+  grid-area: action;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+}
+
+/* On a phone the two figures read as one line of metadata under the name, so
+   they sit together with a separator rather than in columns. From `sm` they
+   are columns again and align right, the way figures compared against each
+   other down a page have to. */
+.browse-cell-time::before {
+  content: '·';
+  margin-right: 0.5rem;
+  color: var(--ink-faint);
+}
+
+@media (width >= 40rem) {
+  .browse-cell-size,
+  .browse-cell-time {
+    text-align: right;
+    font-size: 12px;
+  }
+
+  .browse-cell-time::before {
+    content: none;
+  }
+}
+
+/*
+ * One control per row, stretched over the whole row.
+ *
+ * The hit area is the row: a 56 px target on a phone rather than the width of
+ * a file name, one tab stop instead of three, and a hover state on something
+ * you can see. The text itself still has to be the focusable element, so the
+ * ring lands on the name rather than around the whole strip.
+ */
+@utility row-hit {
+  text-align: left;
+  min-width: 0;
+  outline-offset: 2px;
+}
+
+.row-hit::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+/*
+ * A row the browsing account cannot open.
+ *
+ * It stays marked for the rest of the visit. The toast that announced the
+ * refusal is gone within seconds, but the fact is not transient — the folder
+ * will still be closed on the next click, and someone who has forgotten which
+ * one it was will click it again. Dimmed rather than reddened: this is a
+ * boundary, not a fault, and most people meeting it have done nothing wrong.
  */
 @utility row-denied {
   color: var(--ink-faint);
   cursor: not-allowed;
+}
+
+.row-denied .row-hit {
+  cursor: not-allowed;
+}
+
+/* The keyboard's idea of where it is. A hairline on the leading edge, the same
+   marker the dashboard's rail uses for the section you are in. */
+@utility row-selected {
+  background: color-mix(in oklab, var(--raised) 75%, transparent);
+}
+
+.row-selected::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 2px;
+  background: var(--protected);
 }

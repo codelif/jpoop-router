@@ -219,6 +219,54 @@ session_max = "8h"
 `,
 			want: "can never fire",
 		},
+		{
+			// One is a boundary and the other a default, and the boundary wins
+			// outright — so the expander would expand to the list it started
+			// from. Better to refuse than to leave a key that reads as working.
+			name: "a hard list and a featured list together",
+			extra: `
+[fileserver]
+enabled = true
+account = "u"
+
+[[fileserver.host]]
+id = "a"
+address = "1.2.3.4"
+auth = "router"
+shares = ["Public"]
+featured_shares = ["Public"]
+`,
+			want: "could never reveal anything",
+		},
+		{
+			name: "a featured share that is a path",
+			extra: `
+[fileserver]
+enabled = true
+account = "u"
+
+[[fileserver.host]]
+id = "a"
+address = "1.2.3.4"
+auth = "router"
+featured_shares = ["Study Material/Physics"]
+`,
+			want: "featured_shares contains",
+		},
+		{
+			// A featured list is safe where personal_shares is not: it never
+			// makes anything unreachable, so it needs no signed-in visitor and
+			// works on a host everyone browses as one account.
+			name: "featured shares on a router-authenticated host",
+			extra: fileserverBlock + `
+[[fileserver.host]]
+id = "c"
+address = "1.2.3.4"
+auth = "router"
+featured_shares = ["Study Material", "OBE"]
+`,
+			want: "",
+		},
 	}
 
 	for _, testCase := range cases {

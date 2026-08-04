@@ -70,6 +70,21 @@ type FileserverHost struct {
 	// the server, which costs a round trip on the first page load.
 	Shares []string `toml:"shares"`
 
+	// FeaturedShares are the shares a host's root shows before anyone asks for
+	// the rest. It hides nothing — the full list is one control away — and it
+	// exists because most of a campus share list is doors that do not open.
+	//
+	// On fileserver2, five of 218 shares can be read by the account this
+	// browser uses and three of those hold anything. Listing all 218 spends a
+	// round trip and about twelve kilobytes to bury the three that work under
+	// 215 that do not, which is a worse first screen than the short list and a
+	// more expensive one.
+	//
+	// Unlike Shares this is a default rather than a boundary, so it is safe on
+	// a host whose contents change: a share added next term is still reachable
+	// through "show every share", it just is not featured.
+	FeaturedShares []string `toml:"featured_shares"`
+
 	// PersonalShares matches share names that are one person's own folder,
 	// which are hidden from everyone but their owner.
 	//
@@ -248,6 +263,20 @@ func (c *Config) validateFileserver(add func(string, ...any)) {
 			if share == "" || strings.ContainsAny(share, `/\`) {
 				add("%s.shares contains %q, which is not a share name", where, share)
 			}
+		}
+		for _, share := range host.FeaturedShares {
+			if share == "" || strings.ContainsAny(share, `/\`) {
+				add("%s.featured_shares contains %q, which is not a share name", where, share)
+			}
+		}
+		if len(host.Shares) > 0 && len(host.FeaturedShares) > 0 {
+			// One is a boundary and the other is a default, and the boundary
+			// wins outright: nothing outside shares is reachable, so featuring
+			// a subset of it would be an expander that expands to the same
+			// list. Refuse rather than quietly ignore one of the two, because
+			// the ignored one reads like it is working.
+			add("%s sets both shares and featured_shares; shares already hides "+
+				"everything else, so featured_shares could never reveal anything", where)
 		}
 
 		// Compile once here rather than per request, and fail the load rather

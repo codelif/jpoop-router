@@ -100,7 +100,7 @@
   {#if failedOpen}
     <p class="text-exposed relative mt-4 border-t pt-3 text-[12px]" style:border-color="var(--etch-soft)">
       The tunnel stopped carrying traffic, so clients were failed open. They still
-      reach the internet — campus can see what they send.
+      reach the internet, so campus can see what they send.
     </p>
   {/if}
 </section>

@@ -19,17 +19,37 @@
   } = $props();
 </script>
 
+<!--
+  Sticky, and exactly one viewport tall.
+
+  As an ordinary flex child it stretched to the height of its container, which
+  is the page rather than the window. On a long view — Clients with fifty
+  devices, Events with a full log — that put the connection indicator and the
+  version at the foot of the *document*, so the one thing on this page that
+  says whether the numbers above it are live could only be seen by scrolling
+  past all of them. It is now pinned to the window, and the section list
+  scrolls inside it if it ever needs to.
+-->
 <nav
-  class={cn('bg-sidebar hidden w-[184px] flex-none flex-col border-r md:flex', className)}
+  class={cn(
+    'bg-sidebar sticky top-0 hidden h-svh w-[184px] flex-none flex-col border-r md:flex',
+    className,
+  )}
   aria-label="Sections"
 >
   <div class="flex h-14 flex-none items-center gap-2.5 border-b px-4">
     <span class="mark" aria-hidden="true"></span>
+    <!-- The product first, the machine second. It used to read "pi / CAMPUS",
+         which names the host this happens to run on rather than the thing the
+         operator opened; the hostname is still worth having, so it moves to the
+         line that was already carrying an identifier. -->
     <span class="min-w-0">
       <span class="readout text-ink block truncate text-[13px] leading-tight font-medium">
-        {router.hostname || 'router'}
+        jpoop-router
       </span>
-      <span class="silk block truncate">{router.site || 'pi-router'}</span>
+      <span class="silk block truncate">
+        {[router.hostname, router.site].filter(Boolean).join(' · ') || 'console'}
+      </span>
     </span>
   </div>
 

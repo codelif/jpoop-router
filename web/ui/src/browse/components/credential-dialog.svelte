@@ -73,7 +73,7 @@
     <div class="grid gap-1">
       <h2 class="text-ink text-sm font-medium">Sign in to {label}</h2>
       <p class="text-ink-faint text-xs">
-        Use your own {label} credentials — the same ones you use for wifi.
+        Use your own {label} credentials, the same ones you use for wifi.
       </p>
     </div>
 

@@ -143,6 +143,14 @@ func (c *Client) List(ctx context.Context, host Host, cred Credential, path Path
 	if path.Root() && len(host.Shares) > 0 {
 		return shareEntries(host.Shares, host, cred.Username), nil
 	}
+	// The same saving, without the same finality. A featured list is what the
+	// root shows until somebody asks for everything, and asking is what clears
+	// the field before List is called.
+	if path.Root() && len(host.Featured) > 0 {
+		listing := shareEntries(host.Featured, host, cred.Username)
+		listing.More = true
+		return listing, nil
+	}
 
 	session, err := c.acquire(ctx, host, cred)
 	if err != nil {
@@ -154,12 +162,12 @@ func (c *Client) List(ctx context.Context, host Host, cred Credential, path Path
 		names, err := session.session.WithContext(ctx).ListSharenames()
 		if err != nil {
 			c.noteFailure(session, err)
-			return Listing{}, classify(err, cred.Username)
+			return Listing{}, classify(err, host.nameable(cred))
 		}
 		return shareEntries(names, host, cred.Username), nil
 	}
 
-	share, err := c.mount(ctx, session, path.Share, cred)
+	share, err := c.mount(ctx, host, session, path.Share, cred)
 	if err != nil {
 		return Listing{}, err
 	}
@@ -167,7 +175,7 @@ func (c *Client) List(ctx context.Context, host Host, cred Credential, path Path
 	infos, err := share.WithContext(ctx).ReadDir(path.SMB())
 	if err != nil {
 		c.noteFailure(session, err)
-		return Listing{}, classify(err, cred.Username)
+		return Listing{}, classify(err, host.nameable(cred))
 	}
 	return listingOf(infos), nil
 }
@@ -192,7 +200,7 @@ func (c *Client) Open(ctx context.Context, host Host, cred Credential, path Path
 		}
 	}()
 
-	share, err := c.mount(ctx, session, path.Share, cred)
+	share, err := c.mount(ctx, host, session, path.Share, cred)
 	if err != nil {
 		return nil, err
 	}
@@ -200,14 +208,14 @@ func (c *Client) Open(ctx context.Context, host Host, cred Credential, path Path
 	handle, err := share.WithContext(ctx).Open(path.SMB())
 	if err != nil {
 		c.noteFailure(session, err)
-		return nil, classify(err, cred.Username)
+		return nil, classify(err, host.nameable(cred))
 	}
 
 	info, err := handle.Stat()
 	if err != nil {
 		handle.Close()
 		c.noteFailure(session, err)
-		return nil, classify(err, cred.Username)
+		return nil, classify(err, host.nameable(cred))
 	}
 	if info.IsDir() {
 		handle.Close()
@@ -345,7 +353,7 @@ func (c *Client) dial(ctx context.Context, host Host, cred Credential) (*pooled,
 				Err:     err,
 			}
 		}
-		return nil, classify(err, cred.Username)
+		return nil, classify(err, host.nameable(cred))
 	}
 
 	return &pooled{
@@ -357,7 +365,7 @@ func (c *Client) dial(ctx context.Context, host Host, cred Credential) (*pooled,
 }
 
 // mount returns a share on the session, mounting it on first use.
-func (c *Client) mount(ctx context.Context, session *pooled, name string, cred Credential) (*smb2.Share, error) {
+func (c *Client) mount(ctx context.Context, host Host, session *pooled, name string, cred Credential) (*smb2.Share, error) {
 	session.mounts.Lock()
 	defer session.mounts.Unlock()
 
@@ -367,7 +375,7 @@ func (c *Client) mount(ctx context.Context, session *pooled, name string, cred C
 	share, err := session.session.WithContext(ctx).Mount(name)
 	if err != nil {
 		c.noteFailure(session, err)
-		return nil, classify(err, cred.Username)
+		return nil, classify(err, host.nameable(cred))
 	}
 	session.shares[name] = share
 	return share, nil

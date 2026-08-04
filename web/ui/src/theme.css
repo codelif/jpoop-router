@@ -14,16 +14,13 @@
  *
  * This file is imported by both entries and must contain nothing either one of
  * them alone would need, so that neither pays for the other's furniture.
+ *
+ * The font faces are the reason that last sentence is load-bearing. They used
+ * to be imported here, which meant the file browser downloaded a mono weight
+ * only the dashboard's large readouts render — 15 kB over a metered uplink for
+ * a face nothing on the page asks for. Each entry now names the weights it
+ * actually uses; this file only says which family a rule belongs to.
  */
-
-/* Plex, self-hosted: `font-src 'self'` permits no CDN, and assetsInlineLimit
-   is 0 so these emit as files rather than data: URIs. Latin only — the console
-   has one operator and one language, and the browser downloads a subset only
-   when a glyph in its range is actually used. */
-@import '@fontsource-variable/ibm-plex-sans/standard.css';
-@import '@fontsource/ibm-plex-mono/latin-400.css';
-@import '@fontsource/ibm-plex-mono/latin-500.css';
-@import '@fontsource/ibm-plex-mono/latin-600.css';
 
 @custom-variant dark (&:is(.dark *));
 
@@ -181,6 +178,12 @@
 
   --font-sans: 'IBM Plex Sans Variable', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+
+  /* One motion scale, shared by both pages. 120 ms is a control answering the
+     pointer; anything slower reads as lag rather than as feedback on a device
+     this size. The prefers-reduced-motion block at the foot of this file
+     collapses all of it for anyone who has asked for that. */
+  --default-transition-duration: 120ms;
 }
 
 @layer base {

@@ -123,7 +123,7 @@
     {:else if days.length === 0}
       <EmptyState>No usage has been recorded yet.</EmptyState>
     {:else}
-      <div class="overflow-x-auto">
+      <div class="overflow-x-auto stack-table">
         <Table.Root>
           <Table.Header>
             <Table.Row>
@@ -141,14 +141,14 @@
                   <Table.Cell class="text-muted-foreground tnum whitespace-nowrap">
                     {index === 0 ? day.day : ''}
                   </Table.Cell>
-                  <Table.Cell>{entry.username}</Table.Cell>
-                  <Table.Cell class="tnum text-right whitespace-nowrap">
+                  <Table.Cell data-label="Credential">{entry.username}</Table.Cell>
+                  <Table.Cell data-label="Download" class="tnum text-right whitespace-nowrap">
                     {bytes(entry.rx_bytes)}
                   </Table.Cell>
-                  <Table.Cell class="tnum text-right whitespace-nowrap">
+                  <Table.Cell data-label="Upload" class="tnum text-right whitespace-nowrap">
                     {bytes(entry.tx_bytes)}
                   </Table.Cell>
-                  <Table.Cell>
+                  <Table.Cell data-label="Total">
                     <!-- One measure, one colour: a magnitude ramp here would
                          re-encode the bar length as hue. -->
                     <Progress

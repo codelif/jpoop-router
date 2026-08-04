@@ -1,5 +1,6 @@
 <script>
   import { bitrate, clockTime } from '$lib/format.js';
+  import { decimate, bucketsFor } from '$lib/decimate.js';
 
   /**
    * Live WAN throughput: download and upload against one shared axis.
@@ -16,24 +17,36 @@
 
   let hover = $state(null);
   let svg;
+  /** The rendered width, so the series is thinned to what can be seen. */
+  let box = $state(0);
+
+  // Fifteen minutes at a sample a second is 900 points, which is three per
+  // pixel column on a phone. Thinning to the envelope draws the same picture
+  // out of a third of the path data, and everything downstream — the hover
+  // index included — works from this array so the two cannot disagree.
+  const shown = $derived(
+    decimate(points, bucketsFor(box), (p) =>
+      Math.max(Number(p.rx_bps) || 0, Number(p.tx_bps) || 0),
+    ),
+  );
 
   const plot = $derived.by(() => {
     const width = WIDTH - PAD.left - PAD.right;
     const plotHeight = height - PAD.top - PAD.bottom;
 
-    if (points.length < 2) {
+    if (shown.length < 2) {
       return { empty: true, width, plotHeight };
     }
 
-    const rx = points.map((p) => Number(p.rx_bps) || 0);
-    const tx = points.map((p) => Number(p.tx_bps) || 0);
+    const rx = shown.map((p) => Number(p.rx_bps) || 0);
+    const tx = shown.map((p) => Number(p.tx_bps) || 0);
 
     // A floor on the ceiling keeps an idle link from rendering as violent
     // noise amplified from a handful of stray bytes.
     const peak = Math.max(...rx, ...tx, 64_000);
     const ceiling = niceCeiling(peak);
 
-    const x = (i) => PAD.left + (i / (points.length - 1)) * width;
+    const x = (i) => PAD.left + (i / (shown.length - 1)) * width;
     const y = (value) => PAD.top + plotHeight - (value / ceiling) * plotHeight;
 
     const line = (values) =>
@@ -71,15 +84,15 @@
 
   function onMove(event) {
     if (plot.empty || !svg) return;
-    const box = svg.getBoundingClientRect();
-    const ratio = (event.clientX - box.left) / box.width;
+    const rect = svg.getBoundingClientRect();
+    const ratio = (event.clientX - rect.left) / rect.width;
     const index = Math.round(ratio * WIDTH - PAD.left) / (WIDTH - PAD.left - PAD.right);
-    const i = Math.round(index * (points.length - 1));
-    if (i >= 0 && i < points.length) hover = i;
+    const i = Math.round(index * (shown.length - 1));
+    if (i >= 0 && i < shown.length) hover = i;
   }
 </script>
 
-<div class="wrap" style:--plot-height={`${height}px`}>
+<div class="wrap" style:--plot-height={`${height}px`} bind:clientWidth={box}>
   <div class="legend">
     <span class="key"><i class="swatch-rx"></i>Download</span>
     <span class="key"><i class="swatch-tx"></i>Upload</span>
@@ -132,7 +145,7 @@
         vector-effect="non-scaling-stroke"
       />
 
-      {#if hover !== null && points[hover]}
+      {#if hover !== null && shown[hover]}
         <line
           x1={plot.x(hover)}
           x2={plot.x(hover)}
@@ -145,7 +158,7 @@
              cross each other. -->
         <circle
           cx={plot.x(hover)}
-          cy={plot.y(points[hover].rx_bps || 0)}
+          cy={plot.y(shown[hover].rx_bps || 0)}
           r="4"
           fill="var(--trace-rx)"
           stroke="var(--panel)"
@@ -153,7 +166,7 @@
         />
         <circle
           cx={plot.x(hover)}
-          cy={plot.y(points[hover].tx_bps || 0)}
+          cy={plot.y(shown[hover].tx_bps || 0)}
           r="4"
           fill="var(--trace-tx)"
           stroke="var(--panel)"
@@ -163,20 +176,20 @@
     {/if}
   </svg>
 
-  {#if hover !== null && points[hover]}
+  {#if hover !== null && shown[hover]}
     <div
       class="tip"
       style:left={`${((plot.x(hover) / WIDTH) * 100).toFixed(2)}%`}
       role="status"
     >
-      <span class="tip-time tnum">{clockTime(points[hover].at)}</span>
+      <span class="tip-time tnum">{clockTime(shown[hover].at)}</span>
       <span class="tip-row">
         <i class="swatch-rx"></i>
-        <span class="tnum">{bitrate(points[hover].rx_bps || 0)}</span>
+        <span class="tnum">{bitrate(shown[hover].rx_bps || 0)}</span>
       </span>
       <span class="tip-row">
         <i class="swatch-tx"></i>
-        <span class="tnum">{bitrate(points[hover].tx_bps || 0)}</span>
+        <span class="tnum">{bitrate(shown[hover].tx_bps || 0)}</span>
       </span>
     </div>
   {/if}

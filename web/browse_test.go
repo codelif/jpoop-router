@@ -209,10 +209,31 @@ func TestBrowseDeniedFolderSaysWhy(t *testing.T) {
 	if body.Code != smb.CodeDenied {
 		t.Fatalf("code = %q, want %q", body.Code, smb.CodeDenied)
 	}
-	// A visitor browsing anonymously has no other way to learn which account
-	// the router used for them.
-	if !strings.Contains(body.Message, "2401030223") {
-		t.Fatalf("the denial does not name the account: %q", body.Message)
+	if body.Message == "" {
+		t.Fatal("the refusal said nothing at all")
+	}
+	// And says it without naming the account. This host is browsed with the
+	// router's own credential, the page has no login, and the hostname answers
+	// to the internet — so naming it would publish a campus enrolment number
+	// to anyone who clicked a locked folder.
+	if strings.Contains(body.Message, "2401030223") {
+		t.Fatalf("the refusal published the router's account: %q", body.Message)
+	}
+}
+
+func TestBrowseDeniedFileAlsoKeepsTheAccountBack(t *testing.T) {
+	// A refused download takes a different path through the SMB client than a
+	// refused folder — a share mount rather than a directory read — and that
+	// path had its own copy of the account name.
+	browser := newTestBrowser(t)
+
+	recorder := browseGet(t, browser, "/api/browse/file",
+		url.Values{"path": {"Coursework/Marks-2026.xlsx"}}, nil)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("status %d, want 403", recorder.Code)
+	}
+	if strings.Contains(recorder.Body.String(), "2401030223") {
+		t.Fatalf("the refusal published the router's account: %s", recorder.Body)
 	}
 }
 
@@ -741,5 +762,72 @@ func TestBrowseFileAbortsWhenTheClientGoesAway(t *testing.T) {
 	// a client that had already gone.
 	if recorder.Body.Len() > 512 {
 		t.Fatalf("a cancelled request was served %d bytes", recorder.Body.Len())
+	}
+}
+
+func TestFeaturedRootHidesNothingItCannotReveal(t *testing.T) {
+	// The root of a featured host shows the short list and says there is more;
+	// asking for all of it runs the ordinary enumeration. The point of the
+	// design is that nothing becomes unreachable, so both halves are asserted
+	// together.
+	browser := newTestBrowser(t)
+	browser.cfg.Hosts[0].FeaturedShares = []string{"Coursework", "Software"}
+
+	type listing struct {
+		Entries []smb.Entry `json:"entries"`
+		More    bool        `json:"more"`
+	}
+
+	read := func(query url.Values) listing {
+		t.Helper()
+		recorder := browseGet(t, browser, "/api/browse/list", query, nil)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", recorder.Code, recorder.Body)
+		}
+		var body listing
+		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+
+	featured := read(url.Values{"path": {""}})
+	if len(featured.Entries) != 2 || !featured.More {
+		t.Fatalf("featured root: %d entries, more=%v", len(featured.Entries), featured.More)
+	}
+
+	full := read(url.Values{"path": {""}, "all": {"1"}})
+	if len(full.Entries) <= len(featured.Entries) {
+		t.Fatalf("show-all returned %d entries, featured had %d",
+			len(full.Entries), len(featured.Entries))
+	}
+	if full.More {
+		t.Error("the full list claimed there was more")
+	}
+}
+
+func TestShowAllDoesNotShareTheFeaturedCacheEntry(t *testing.T) {
+	// The two answers to the same path are different documents. A cache key or
+	// an ETag that ignored `all` would serve three shares to somebody who asked
+	// for every one of them, or the reverse — and the listing cache lives for
+	// ten seconds, so it would be a common way to see it.
+	browser := newTestBrowser(t)
+	browser.cfg.Hosts[0].FeaturedShares = []string{"Coursework"}
+
+	short := browseGet(t, browser, "/api/browse/list", url.Values{"path": {""}}, nil)
+	full := browseGet(t, browser, "/api/browse/list", url.Values{"path": {""}, "all": {"1"}}, nil)
+
+	if short.Body.String() == full.Body.String() {
+		t.Fatal("show-all was answered from the featured cache entry")
+	}
+	if shortTag, fullTag := short.Header().Get("ETag"), full.Header().Get("ETag"); shortTag == fullTag {
+		t.Fatalf("both listings carry ETag %s, so a revalidation crosses them", shortTag)
+	}
+
+	// And the featured answer is still the featured answer afterwards, rather
+	// than having been overwritten by the fuller one.
+	again := browseGet(t, browser, "/api/browse/list", url.Values{"path": {""}}, nil)
+	if again.Body.String() != short.Body.String() {
+		t.Fatal("the featured listing changed after a show-all request")
 	}
 }

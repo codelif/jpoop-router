@@ -1,5 +1,6 @@
 <script>
   import { bitrate } from '$lib/format.js';
+  import { decimate, bucketsFor } from '$lib/decimate.js';
 
   /**
    * Long-range throughput from the one-minute rollups.
@@ -18,22 +19,35 @@
 
   let hover = $state(null);
   let svg;
+  /** The rendered width, so the series is thinned to what can be seen. */
+  let box = $state(0);
+
+  // A fortnight of one-minute rollups is twenty thousand samples, and the
+  // widest this chart is ever drawn is about nine hundred pixels — sixty
+  // samples a column, fifty-nine of them painted over. Thinning to the
+  // envelope is the same picture for a fraction of the path data. Everything
+  // below indexes this array, hover included, so they cannot disagree.
+  const shown = $derived(
+    decimate(samples, bucketsFor(box), (s) =>
+      Math.max(Number(s.rx_bps) || 0, Number(s.tx_bps) || 0),
+    ),
+  );
 
   const plot = $derived.by(() => {
     const width = WIDTH - PAD.left - PAD.right;
     const plotHeight = height - PAD.top - PAD.bottom;
-    if (samples.length < 2) return { empty: true, width, plotHeight };
+    if (shown.length < 2) return { empty: true, width, plotHeight };
 
-    const rx = samples.map((s) => Number(s.rx_bps) || 0);
-    const tx = samples.map((s) => Number(s.tx_bps) || 0);
+    const rx = shown.map((s) => Number(s.rx_bps) || 0);
+    const tx = shown.map((s) => Number(s.tx_bps) || 0);
     const peak = Math.max(...rx, ...tx, 64_000);
     const ceiling = niceCeiling(peak);
 
-    const first = samples[0].at;
-    const last = samples.at(-1).at;
+    const first = shown[0].at;
+    const last = shown.at(-1).at;
     const span = Math.max(1, last - first);
 
-    const x = (i) => PAD.left + ((samples[i].at - first) / span) * width;
+    const x = (i) => PAD.left + ((shown[i].at - first) / span) * width;
     const y = (value) => PAD.top + plotHeight - (value / ceiling) * plotHeight;
 
     const line = (values) =>
@@ -99,8 +113,8 @@
     // router was off, and an index walk would silently misattribute them.
     let best = 0;
     let bestGap = Infinity;
-    for (let i = 0; i < samples.length; i += 1) {
-      const gap = Math.abs(samples[i].at - target);
+    for (let i = 0; i < shown.length; i += 1) {
+      const gap = Math.abs(shown[i].at - target);
       if (gap < bestGap) {
         bestGap = gap;
         best = i;
@@ -110,7 +124,7 @@
   }
 </script>
 
-<div class="relative" style:--plot-height={`${height}px`}>
+<div class="relative" style:--plot-height={`${height}px`} bind:clientWidth={box}>
   <div class="mb-2 flex gap-4 text-xs">
     <span class="text-muted-foreground inline-flex items-center gap-1.5">
       <i class="swatch-rx"></i>Download
@@ -173,7 +187,7 @@
         vector-effect="non-scaling-stroke"
       />
 
-      {#if hover !== null && samples[hover]}
+      {#if hover !== null && shown[hover]}
         <line
           x1={plot.x(hover)}
           x2={plot.x(hover)}
@@ -186,7 +200,7 @@
     {/if}
   </svg>
 
-  {#if hover !== null && samples[hover]}
+  {#if hover !== null && shown[hover]}
     <div
       class="bg-popover text-popover-foreground pointer-events-none absolute top-8 z-10 grid gap-1 rounded-md border p-2 text-xs whitespace-nowrap"
       style:left={`${((plot.x(hover) / WIDTH) * 100).toFixed(2)}%`}
@@ -194,15 +208,15 @@
       role="status"
     >
       <span class="text-muted-foreground tnum">
-        {dayFormat.format(new Date(samples[hover].at * 1000))}
+        {dayFormat.format(new Date(shown[hover].at * 1000))}
       </span>
       <span class="flex items-center gap-1.5">
         <i class="swatch-rx"></i>
-        <span class="tnum">{bitrate(samples[hover].rx_bps || 0)}</span>
+        <span class="tnum">{bitrate(shown[hover].rx_bps || 0)}</span>
       </span>
       <span class="flex items-center gap-1.5">
         <i class="swatch-tx"></i>
-        <span class="tnum">{bitrate(samples[hover].tx_bps || 0)}</span>
+        <span class="tnum">{bitrate(shown[hover].tx_bps || 0)}</span>
       </span>
     </div>
   {/if}

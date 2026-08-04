@@ -321,6 +321,12 @@ auth    = "router"
 # Listing the shares saves a round trip on the first page load and hides
 # anything not named here. Empty asks the server.
 # shares = ["Public", "Coursework"]
+# A softer version of the same thing: these are what the root shows, with the
+# server's full list one control away. Use it when most of a share list is
+# folders the browsing account cannot open — it saves the same round trip
+# without making anything unreachable. Cannot be combined with shares, which
+# already hides everything else.
+# featured_shares = ["Study Material", "Time Table"]
 
 [[fileserver.host]]
 id      = "fileserver"

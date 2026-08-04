@@ -85,6 +85,10 @@ account = "dev-account"
 id = "fileserver2"
 label = "fileserver2"
 auth = "router"
+# Mirrors the campus host: most of the share list refuses this account, so the
+# root shows the few that work and offers the rest behind a control. Without
+# this the "show every share" path is unreachable off-router.
+featured_shares = ["Coursework", "Software", "Scratch"]
 
 [[fileserver.host]]
 id = "fileserver"

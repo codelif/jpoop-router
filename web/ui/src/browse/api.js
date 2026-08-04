@@ -18,8 +18,20 @@ export const NEEDS_CREDENTIALS = 'needs_credentials';
 
 export const browse = {
   hosts: () => request('GET', '/api/browse/hosts'),
-  list: (host, path) =>
-    request('GET', `/api/browse/list?host=${encodeURIComponent(host)}&path=${encodeURIComponent(path)}`),
+  /**
+   * Lists one folder.
+   *
+   * `all` is only meaningful at a host's root, where some hosts answer with a
+   * short featured list and a flag saying the server has more. Asking for
+   * everything is a separate document with its own cache entry and ETag, so it
+   * never has to be guessed at from the short one.
+   */
+  list: (host, path, all = false) =>
+    request(
+      'GET',
+      `/api/browse/list?host=${encodeURIComponent(host)}&path=${encodeURIComponent(path)}` +
+        (all ? '&all=1' : ''),
+    ),
   signIn: (host, username, password) =>
     request('POST', '/api/browse/session', { host, username, password }),
   signOut: () => request('DELETE', '/api/browse/session'),

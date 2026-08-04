@@ -42,8 +42,10 @@ const (
 // Error is a failure with a code the interface can act on.
 //
 // The message is written for the person reading it in a browser, not for a log:
-// it says which account was used and what to try, because the reader is often
-// not the operator and has no other way to find out.
+// it says what happened and what to try, because the reader is often not the
+// operator and has no other way to find out. What it must never say is anything
+// about the router that the reader did not already supply — this page has no
+// login and answers to the internet.
 type Error struct {
 	Code    string
 	Message string
@@ -121,10 +123,10 @@ const (
 
 // classify turns a failure from the SMB stack into something worth showing.
 //
-// account names the identity the attempt was made with. It appears in the
-// denial message on purpose: on a shared file server the most common question
-// is "denied to whom", and a visitor browsing anonymously has no other way to
-// learn which account the router used on their behalf.
+// account is the identity a message may name out loud, which is not the same
+// as the identity the attempt was made with — see Host.nameable. Callers pass
+// the empty string when the account is the router's own, because these
+// messages are read by anonymous visitors from the internet.
 func classify(err error, account string) error {
 	if err == nil {
 		return nil
@@ -247,11 +249,18 @@ func classifyStatus(status uint32, account string, err error) *Error {
 	}
 }
 
+// deniedError phrases a refusal.
+//
+// It names the account only when the visitor supplied it, which is the whole
+// of the rule. Naming their own username answers the obvious question with
+// something they already know. Naming the router's account instead publishes a
+// campus enrolment number — a real person's — to anyone who clicks a locked
+// folder on a page that has no login and is reachable from the internet.
 func deniedError(account string, err error) *Error {
-	message := "This folder isn't shared with the account this browser is using."
+	message := "This folder isn't shared with the account this browser uses."
 	if account != "" {
 		message = "This folder isn't shared with " + account +
-			", the account this browser is using."
+			", the account you signed in with."
 	}
 	return &Error{Code: CodeDenied, Message: message, Err: err}
 }

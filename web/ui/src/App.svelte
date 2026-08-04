@@ -10,7 +10,9 @@
   import ThemeToggle from '$lib/components/theme-toggle.svelte';
   import CommandPalette from '$lib/components/command-palette.svelte';
   import Status from '$lib/components/status.svelte';
+  import SiteFooter from '$lib/components/site-footer.svelte';
   import MenuIcon from '@lucide/svelte/icons/menu';
+  import SearchIcon from '@lucide/svelte/icons/search';
 
   import Login from './views/Login.svelte';
   import Overview from './views/Overview.svelte';
@@ -44,6 +46,7 @@
   let connection = $state('connecting');
   let view = $state(readHash());
   let navOpen = $state(false);
+  let paletteOpen = $state(false);
   let stream = null;
 
   function readHash() {
@@ -172,7 +175,25 @@
 {:else if !authenticated}
   <Login onSignedIn={onSignedIn} />
 {:else}
+  <!-- Skipping the rail is worth a control of its own: it is nine sections
+       deep, so reaching the view with a keyboard costs nine tab stops on every
+       load. Invisible until focused. -->
+  <!-- Focused rather than navigated to. This page routes on the hash, so
+       letting the browser follow `#view` would rewrite the route to a section
+       that does not exist and bounce the operator to Overview. -->
+  <a
+    href="#view"
+    class="skip-link"
+    onclick={(event) => {
+      event.preventDefault();
+      document.getElementById('view')?.focus();
+    }}
+  >
+    Skip to this view
+  </a>
+
   <CommandPalette
+    bind:open={paletteOpen}
     onNavigate={navigate}
     {act}
     onSignOut={signOut}
@@ -193,10 +214,12 @@
       <header
         class="bg-background/90 sticky top-0 z-10 flex h-14 flex-none items-center gap-3 border-b px-4 backdrop-blur sm:px-6"
       >
+        <!-- 44 px, the smallest a thumb reliably hits. The icon inside stays
+             the size it was; it is the target that grows. -->
         <Button
           variant="ghost"
           size="icon"
-          class="-ml-1 md:hidden"
+          class="-ml-1 size-11 md:hidden"
           aria-label="Sections"
           onclick={() => (navOpen = true)}
         >
@@ -205,20 +228,35 @@
 
         <h1 class="silk text-ink">{TITLES[view]}</h1>
 
-        <div class="ml-auto flex items-center gap-3">
+        <div class="ml-auto flex items-center gap-2 sm:gap-3">
           <span class="md:hidden">
             <Status status={connection === 'live' ? 'good' : 'warning'} />
           </span>
-          <kbd
-            class="readout text-ink-faint border-etch hidden h-5 items-center rounded-[2px] border px-1.5 text-[10px] select-none sm:flex"
+          <!-- The same control at both widths, drawn as the shortcut where the
+               shortcut exists and as a button where it cannot be pressed. -->
+          <button
+            type="button"
+            class="readout text-ink-faint border-etch hover:text-ink hidden h-5 items-center
+                   rounded-[2px] border px-1.5 text-[10px] transition-colors select-none sm:flex"
+            onclick={() => (paletteOpen = true)}
+            aria-label="Open the command palette"
           >
             ⌘K
-          </kbd>
+          </button>
+          <Button
+            variant="ghost"
+            size="icon"
+            class="size-11 sm:hidden"
+            aria-label="Open the command palette"
+            onclick={() => (paletteOpen = true)}
+          >
+            <SearchIcon class="size-4" />
+          </Button>
           <ThemeToggle />
         </div>
       </header>
 
-      <main class="min-w-0 flex-1 px-4 py-5 pb-16 sm:px-6">
+      <main id="view" tabindex="-1" class="min-w-0 flex-1 px-4 py-5 pb-10 sm:px-6">
         {#if !snapshot}
           <p class="silk">waiting for the router</p>
         {:else if view === 'overview'}
@@ -241,6 +279,8 @@
           <Account {snapshot} {act} onSignOut={signOut} />
         {/if}
       </main>
+
+      <SiteFooter />
     </div>
   </div>
 
@@ -249,13 +289,15 @@
       <Sheet.Header class="sr-only">
         <Sheet.Title>Sections</Sheet.Title>
       </Sheet.Header>
+      <!-- Inside the drawer the drawer owns the height, and sticky would pin
+           the rail to a window it is not laid out against. -->
       <Rail
         {view}
         onNavigate={navigate}
         router={snapshot?.router ?? {}}
         {connection}
         sections={SECTIONS}
-        class="flex h-full min-h-0 w-full border-r-0"
+        class="static flex h-full min-h-0 w-full border-r-0"
       />
     </Sheet.Content>
   </Sheet.Root>

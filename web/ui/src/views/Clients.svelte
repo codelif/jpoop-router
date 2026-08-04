@@ -107,7 +107,7 @@
         {clients.length === 0 ? 'No devices have appeared yet.' : 'No device matches that filter.'}
       </EmptyState>
     {:else}
-      <div class="overflow-x-auto">
+      <div class="overflow-x-auto stack-table">
         <Table.Root>
           <Table.Header>
             <Table.Row>
@@ -129,23 +129,23 @@
                     {#if client.blocked}<Badge variant="outline">blocked</Badge>{/if}
                   </div>
                 </Table.Cell>
-                <Table.Cell class="font-mono text-xs leading-tight">
+                <Table.Cell data-label="Address" class="font-mono text-xs leading-tight">
                   <span class="tnum block">{client.ip || '—'}</span>
                   <span class="text-muted-foreground block text-[10px]">{client.mac}</span>
                 </Table.Cell>
-                <Table.Cell class="tnum text-right whitespace-nowrap">
+                <Table.Cell data-label="Down" class="tnum text-right whitespace-nowrap">
                   {bitrateShort(client.rx_bps)}
                 </Table.Cell>
-                <Table.Cell class="tnum text-right whitespace-nowrap">
+                <Table.Cell data-label="Up" class="tnum text-right whitespace-nowrap">
                   {bitrateShort(client.tx_bps)}
                 </Table.Cell>
-                <Table.Cell>
+                <Table.Cell data-label="Today">
                   <!-- One series, one colour. A ramp keyed to size would
                        double-encode the bar length as hue. -->
                   <Progress value={(total(client) / busiest) * 100} class="mb-1" />
                   <span class="tnum text-xs">{bytes(total(client))}</span>
                 </Table.Cell>
-                <Table.Cell class="text-muted-foreground whitespace-nowrap">
+                <Table.Cell data-label="Last seen" class="text-muted-foreground whitespace-nowrap">
                   {client.online ? 'now' : since(client.last_seen_at)}
                 </Table.Cell>
               </Table.Row>

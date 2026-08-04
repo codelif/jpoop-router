@@ -157,7 +157,7 @@
       {:else if scan.length === 0}
         <EmptyState>No networks are currently visible.</EmptyState>
       {:else}
-        <div class="overflow-x-auto">
+        <div class="overflow-x-auto stack-table">
           <Table.Root>
             <Table.Header>
               <Table.Row>
@@ -176,16 +176,16 @@
                     {ap.ssid || '(hidden)'}
                     {#if ap.associated}<Badge variant="secondary" class="ml-2">connected</Badge>{/if}
                   </Table.Cell>
-                  <Table.Cell class="font-mono text-xs">{ap.bssid}</Table.Cell>
-                  <Table.Cell class="tnum text-right whitespace-nowrap">
+                  <Table.Cell data-label="BSSID" class="font-mono text-xs">{ap.bssid}</Table.Cell>
+                  <Table.Cell data-label="Channel" class="tnum text-right whitespace-nowrap">
                     {ap.channel || '—'}<span class="text-muted-foreground">
                       {ap.band ? ` ${ap.band}` : ''}</span
                     >
                   </Table.Cell>
-                  <Table.Cell class="tnum text-right whitespace-nowrap">
+                  <Table.Cell data-label="Signal" class="tnum text-right whitespace-nowrap">
                     {ap.signal_dbm} dBm
                   </Table.Cell>
-                  <Table.Cell class="text-muted-foreground">
+                  <Table.Cell data-label="Security" class="text-muted-foreground">
                     <!-- RSN detection covers WPA2/WPA3 only. WEP and open
                          networks are indistinguishable here, so the column
                          says what was actually measured. -->

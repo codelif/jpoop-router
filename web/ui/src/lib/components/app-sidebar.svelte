@@ -42,7 +42,7 @@
               <div class="grid flex-1 text-left leading-tight">
                 <span class="truncate font-medium">{router.hostname || 'router'}</span>
                 <span class="text-muted-foreground truncate text-xs">
-                  {router.site || 'pi-router'}
+                  {router.site || 'jpoop-router'}
                 </span>
               </div>
             </div>

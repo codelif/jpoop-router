@@ -204,7 +204,7 @@
       <Dialog.Title>New credential</Dialog.Title>
       <Dialog.Description>
         New entries join the end of the rotation. Usernames cannot be changed afterwards, because
-        past traffic is attributed to them — replace an account by archiving it and adding its
+        past traffic is attributed to them. Replace an account by archiving it and adding its
         successor.
       </Dialog.Description>
     </Dialog.Header>
@@ -236,7 +236,7 @@
     <Dialog.Header>
       <Dialog.Title>Change password</Dialog.Title>
       <Dialog.Description>
-        {renaming?.username ?? ''} — the portal password, not this console's.
+        {renaming?.username ?? ''}, the portal password rather than this console's.
       </Dialog.Description>
     </Dialog.Header>
     <form onsubmit={updatePassword} class="space-y-4">

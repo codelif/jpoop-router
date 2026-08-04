@@ -103,7 +103,7 @@
             <Table.Row>
               <Table.Head class="w-8"><span class="sr-only">Level</span></Table.Head>
               <Table.Head class="w-36">When</Table.Head>
-              <Table.Head class="w-32">Component</Table.Head>
+              <Table.Head class="hidden w-32 sm:table-cell">Component</Table.Head>
               <Table.Head>Message</Table.Head>
             </Table.Row>
           </Table.Header>
@@ -118,7 +118,7 @@
                     {dateTime(event.created_at)}
                   </time>
                 </Table.Cell>
-                <Table.Cell class="text-muted-foreground font-mono text-xs">
+                <Table.Cell class="text-muted-foreground hidden font-mono text-xs sm:table-cell">
                   {event.component}
                 </Table.Cell>
                 <Table.Cell>

@@ -104,7 +104,7 @@
               <Table.Row>
                 <Table.Head>File</Table.Head>
                 <Table.Head>State</Table.Head>
-                <Table.Head class="text-right">Checksum</Table.Head>
+                <Table.Head class="hidden text-right sm:table-cell">Checksum</Table.Head>
               </Table.Row>
             </Table.Header>
             <Table.Body>
@@ -124,7 +124,7 @@
                       <Badge variant="outline" class="ml-2">diverted</Badge>
                     {/if}
                   </Table.Cell>
-                  <Table.Cell class="text-muted-foreground text-right font-mono text-[10px]">
+                  <Table.Cell class="text-muted-foreground hidden text-right font-mono text-[10px] sm:table-cell">
                     {(file.actual_sha256 || file.expected_sha256 || '—').slice(0, 12)}
                   </Table.Cell>
                 </Table.Row>
@@ -143,7 +143,7 @@
     <Card.Header>
       <Card.Title>Backups</Card.Title>
       <Card.Description>
-        Taken automatically before any credential change. They stay on the router — the console
+        Taken automatically before any credential change. They stay on the router, and the console
         reports what exists but cannot read one out.
       </Card.Description>
     </Card.Header>

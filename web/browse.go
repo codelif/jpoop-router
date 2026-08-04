@@ -190,6 +190,15 @@ func (b *Browser) handleBrowseList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// "Show every share": drop the featured list and let the root fall through
+	// to asking the server. Clearing the field rather than threading a flag
+	// down keeps the backend interface as it was — a host either features some
+	// shares or it does not, and this request has decided it does not.
+	all := r.URL.Query().Has("all")
+	if all {
+		host.Featured = nil
+	}
+
 	if delay := b.rate.Delay(b.source(r)); delay > 0 {
 		select {
 		case <-time.After(delay):
@@ -198,7 +207,13 @@ func (b *Browser) handleBrowseList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// The two answers to the same path are different documents, so they need
+	// different cache entries and different ETags. Sharing either would serve
+	// three shares to a visitor who asked for all 218, or the reverse.
 	key := host.ID + "\x00" + cred.Fingerprint() + "\x00" + path.String()
+	if all {
+		key += "\x00all"
+	}
 	if body, etag, hit := b.cache.Get(key); hit {
 		b.writeListing(w, r, body, etag)
 		return
@@ -219,6 +234,9 @@ func (b *Browser) handleBrowseList(w http.ResponseWriter, r *http.Request) {
 		"path":      path.String(),
 		"entries":   listing.Entries,
 		"truncated": listing.Truncated,
+		// Set only at a root answered from a featured list: the server has more
+		// shares than these, and the page may offer to fetch them.
+		"more": listing.More,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "could not render that listing")
@@ -466,6 +484,7 @@ func (b *Browser) toSMBHost(host config.FileserverHost) smb.Host {
 		Address:          host.Address,
 		Auth:             smb.AuthMode(host.Auth),
 		Shares:           host.Shares,
+		Featured:         host.FeaturedShares,
 		Personal:         host.Personal(),
 		PersonalPrefixes: host.PersonalPrefixes,
 	}

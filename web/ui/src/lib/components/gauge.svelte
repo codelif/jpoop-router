@@ -30,7 +30,10 @@
   );
 </script>
 
-<div class="flex min-w-0 flex-col gap-1 px-4 py-3">
+<!-- Opaque, because the bank it sits in draws its hairlines with a 1 px grid
+     gap over an etched background. A transparent gauge would let that
+     background through and turn every tile the colour of the rule. -->
+<div class="bg-panel flex min-w-0 flex-col gap-1 px-4 py-3">
   <span class="silk">{label}</span>
   <div class="flex items-baseline gap-1.5">
     <span class={cn('readout-lg truncate', tone)}>{value}</span>

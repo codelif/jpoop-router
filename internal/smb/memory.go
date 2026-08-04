@@ -66,6 +66,13 @@ func NewMemory() *Memory {
 	// permission failure on a real server.
 	m.nodes["Coursework/Faculty-only"] = &memNode{dir: true, denied: true, mtime: base.Add(-9 * day)}
 
+	// And a file the account can see but not read. A listing says what is in a
+	// directory, never what can be opened, so a refused download is a real case
+	// and it takes a different path through the client than a refused folder.
+	m.nodes["Coursework/Marks-2026.xlsx"] = &memNode{
+		size: 27_648, denied: true, mtime: base.Add(-5 * day), fill: 'M',
+	}
+
 	dir("Software", 9*day)
 	file("Software/notes.txt", 2_048, 9*day, 'N')
 	file("Software/installer.iso", 1_073_741_824, 21*day, 'I')
@@ -78,6 +85,17 @@ func NewMemory() *Memory {
 	for _, owner := range []string{"2401030223", "2401030999", "992501030486"} {
 		m.nodes[owner] = &memNode{dir: true, mtime: base.Add(-3 * day)}
 		m.nodes[owner+"/notes.txt"] = &memNode{size: 512, mtime: base.Add(-3 * day), fill: 'P'}
+	}
+
+	// Staff shares, every one of them closed. This is what a featured list is
+	// for: on the campus server 213 of 218 shares refuse the browsing account,
+	// so without something equivalent here the "show every share" control has
+	// nothing to reveal and its cost cannot be felt.
+	for _, staff := range []string{
+		"anitamarwaha", "bijiphilip", "deeptimehrotra", "kavitachauhan",
+		"nehaarora", "rajeshkumar", "sunilmishra", "vipinkhanna",
+	} {
+		m.nodes[staff] = &memNode{dir: true, denied: true, mtime: base.Add(-11 * day)}
 	}
 
 	return m
@@ -99,7 +117,7 @@ func (m *Memory) shareNames() []string {
 // List walks the fixed tree.
 func (m *Memory) List(ctx context.Context, host Host, cred Credential, path Path) (Listing, error) {
 	if err := ctx.Err(); err != nil {
-		return Listing{}, classify(err, cred.Username)
+		return Listing{}, classify(err, host.nameable(cred))
 	}
 	if err := m.authenticate(host, cred); err != nil {
 		return Listing{}, err
@@ -112,6 +130,11 @@ func (m *Memory) List(ctx context.Context, host Host, cred Credential, path Path
 		if len(host.Shares) > 0 {
 			return shareEntries(host.Shares, host, cred.Username), nil
 		}
+		if len(host.Featured) > 0 {
+			listing := shareEntries(host.Featured, host, cred.Username)
+			listing.More = true
+			return listing, nil
+		}
 		return shareEntries(m.shareNames(), host, cred.Username), nil
 	}
 
@@ -121,7 +144,7 @@ func (m *Memory) List(ctx context.Context, host Host, cred Credential, path Path
 		return Listing{}, &Error{Code: CodeNotFound, Message: "That's no longer there."}
 	}
 	if node.denied {
-		return Listing{}, deniedError(cred.Username, nil)
+		return Listing{}, deniedError(host.nameable(cred), nil)
 	}
 	if !node.dir {
 		return Listing{}, &Error{Code: CodeNotFound, Message: "That's a file, not a folder."}
@@ -148,7 +171,7 @@ func (m *Memory) Open(ctx context.Context, host Host, cred Credential, path Path
 	// The real client cannot open anything on a dead context: opening is a
 	// round trip, and a round trip on a cancelled context fails.
 	if err := ctx.Err(); err != nil {
-		return nil, classify(err, cred.Username)
+		return nil, classify(err, host.nameable(cred))
 	}
 	if err := m.authenticate(host, cred); err != nil {
 		return nil, err
@@ -162,7 +185,7 @@ func (m *Memory) Open(ctx context.Context, host Host, cred Credential, path Path
 		return nil, &Error{Code: CodeNotFound, Message: "That's no longer there."}
 	}
 	if node.denied {
-		return nil, deniedError(cred.Username, nil)
+		return nil, deniedError(host.nameable(cred), nil)
 	}
 	if node.dir {
 		return nil, &Error{Code: CodeNotFound, Message: "That's a folder, not a file."}
