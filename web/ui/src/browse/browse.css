@@ -402,28 +402,58 @@
   background: var(--raised);
 }
 
-.download-progress {
-  display: block;
+.download-bar {
+  position: relative;
   width: 100%;
   height: 0.25rem;
   margin-top: 0.5rem;
   overflow: hidden;
-  border: 0;
   border-radius: 999px;
   background: var(--raised);
-  accent-color: var(--protected);
 }
 
-.download-progress::-webkit-progress-bar {
-  background: var(--raised);
-}
-
-.download-progress::-webkit-progress-value {
+/*
+ * Scaled rather than resized, and transitioned rather than set.
+ *
+ * Progress lands in steps of whatever the last hundred milliseconds carried;
+ * without the transition the bar advances in visible jerks that read as a
+ * stalling link. Transforming leaves layout alone, so a bar animating in the
+ * corner cannot cost a frame of the folder listing behind it.
+ */
+.download-bar-fill {
+  width: 100%;
+  height: 100%;
+  transform-origin: left center;
+  border-radius: inherit;
   background: var(--protected);
-  transition: width 160ms linear;
+  transition: scale 220ms linear;
 }
 
-.download-progress::-moz-progress-bar {
-  background: var(--protected);
-  transition: width 160ms linear;
+/* Before the file's size is known there is no fraction to show, so the bar
+   sweeps instead of filling. */
+.download-bar-waiting .download-bar-fill {
+  scale: 0.3 1 !important;
+  transition: none;
+  animation: download-sweep 1.4s ease-in-out infinite;
+}
+
+/* The fill is a third of the track, so it clears both ends between -40% and
+   100% of its own width. */
+@keyframes download-sweep {
+  0% {
+    translate: -40% 0;
+  }
+  100% {
+    translate: 100% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .download-bar-fill {
+    transition: none;
+  }
+
+  .download-bar-waiting .download-bar-fill {
+    animation: none;
+  }
 }

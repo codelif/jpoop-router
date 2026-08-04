@@ -101,73 +101,92 @@ export async function requestManifest(fetcher, host, path, signal) {
   return normalizeManifest(await response.json());
 }
 
-export function virtualDownloadURL(id, host, path) {
-  if (!/^[a-f0-9-]{16,64}$/.test(id)) throw new Error('Invalid download id.');
-  return `/_download/${id}/${encodeURIComponent(host)}/${encodeURIComponent(path)}`;
+/**
+ * Coalesces progress into a rate an interface can redraw at.
+ *
+ * A chunk arriving over a fast link reports every few kilobytes, which is
+ * hundreds of updates a second; each one is a reactive assignment and a layout
+ * write, and on a phone that is the difference between a bar that slides and a
+ * bar that judders. The trailing send is what keeps it honest — the last value
+ * is always delivered, so a download never stops one update short of its own
+ * total.
+ */
+export function createProgressReporter(
+  emit,
+  { interval = 100, now = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout } = {},
+) {
+  let latest = null;
+  let sentAt = -Infinity;
+  let timer = null;
+
+  const send = () => {
+    timer = null;
+    if (latest === null) return;
+    sentAt = now();
+    const value = latest;
+    latest = null;
+    emit(value);
+  };
+
+  return {
+    report(value) {
+      latest = value;
+      if (timer !== null) return;
+      const waited = now() - sentAt;
+      if (waited >= interval) {
+        send();
+        return;
+      }
+      timer = setTimer(send, interval - waited);
+    },
+    flush() {
+      if (timer !== null) clearTimer(timer);
+      send();
+    },
+    stop() {
+      if (timer !== null) clearTimer(timer);
+      timer = null;
+      latest = null;
+    },
+  };
 }
 
-export function parseVirtualDownloadURL(value) {
-  const url = new URL(value, 'https://download.invalid');
-  const match = url.pathname.match(/^\/_download\/([a-f0-9-]{16,64})\/([^/]+)\/([^/]+)$/);
-  if (!match) return null;
-  try {
-    return { id: match[1], host: decodeURIComponent(match[2]), path: decodeURIComponent(match[3]) };
-  } catch {
-    return null;
-  }
-}
+/**
+ * Estimates transfer rate, smoothed enough to read.
+ *
+ * An instantaneous byte delta divided by the gap between two progress reports
+ * swings by an order of magnitude between one chunk and the next, which makes
+ * both the rate and the time remaining unreadable. This weights recent samples
+ * by an exponential half-life instead, so the figure tracks a genuine change in
+ * throughput within a couple of seconds and ignores the jitter under it.
+ */
+export function createRateEstimator({ halfLife = 3000 } = {}) {
+  let previousAt = null;
+  let previousLoaded = 0;
+  let rate = 0;
 
-export function parseRange(value, size) {
-  if (value == null || value === '') return null;
-  if (!Number.isSafeInteger(size) || size < 0) return { unsatisfiable: true };
-  const match = value.match(/^bytes=(\d*)-(\d*)$/);
-  if (!match || (!match[1] && !match[2])) return { unsatisfiable: true };
+  return {
+    /** Returns bytes per second, or 0 until there is enough to say. */
+    sample(loaded, at) {
+      if (previousAt === null) {
+        previousAt = at;
+        previousLoaded = loaded;
+        return rate;
+      }
+      const elapsed = at - previousAt;
+      if (elapsed <= 0) return rate;
+      const moved = Math.max(0, loaded - previousLoaded);
+      previousAt = at;
+      previousLoaded = loaded;
 
-  let start;
-  let end;
-  if (!match[1]) {
-    const suffix = Number(match[2]);
-    if (!Number.isSafeInteger(suffix) || suffix <= 0 || size === 0) return { unsatisfiable: true };
-    start = Math.max(0, size - suffix);
-    end = size - 1;
-  } else {
-    start = Number(match[1]);
-    end = match[2] ? Number(match[2]) : size - 1;
-    if (
-      !Number.isSafeInteger(start) ||
-      !Number.isSafeInteger(end) ||
-      start >= size ||
-      start > end
-    ) {
-      return { unsatisfiable: true };
-    }
-    end = Math.min(end, size - 1);
-  }
-  return { start, end };
-}
-
-export function etagFor(manifest) {
-  return `"${manifest.digest}"`;
-}
-
-export function lastModifiedFor(manifest) {
-  return new Date(manifest.mtime * 1000).toUTCString();
-}
-
-export function ifRangeMatches(value, manifest) {
-  if (!value) return true;
-  if (value.startsWith('W/')) return false;
-  if (value.startsWith('"')) return value === etagFor(manifest);
-  const date = Date.parse(value);
-  return Number.isFinite(date) && manifest.mtime * 1000 <= date;
-}
-
-export function contentDisposition(filename) {
-  const safe = filename.replace(/[^\x20-\x7e]|["\\/]/g, '_') || 'download';
-  const encoded = encodeURIComponent(filename).replace(/['()*]/g, (character) =>
-    `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-  return `attachment; filename="${safe}"; filename*=UTF-8''${encoded}`;
+      const instant = (moved / elapsed) * 1000;
+      // Weight by elapsed time, not by sample count: reports do not arrive at a
+      // fixed cadence, and a burst of them should not outweigh a slow second.
+      const weight = 1 - 2 ** (-elapsed / halfLife);
+      rate = rate === 0 ? instant : rate + (instant - rate) * weight;
+      return rate;
+    },
+  };
 }
 
 export function chunkURL(kind, manifest, chunk) {

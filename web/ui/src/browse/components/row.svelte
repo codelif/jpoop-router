@@ -18,10 +18,12 @@
 
   let { entry, href = '', denied = false, selected = false, onOpen, onDownload } = $props();
 
-  // A plain link for a file, so the browser owns the transfer: it can resume an
-  // interrupted 350 MB download instead of restarting, show its own progress,
-  // and the router's memory stays flat however large the file. A fetch here
-  // would give up all three.
+  // A real link for a file, and for a file on the LAN that is the whole
+  // mechanism: the browser owns the transfer, so it can resume an interrupted
+  // 350 MB download instead of restarting, and the router's memory stays flat
+  // however large the file. A relayed file is taken over by the page — its
+  // chunks have to be checked — but the href stays honest, so a middle click,
+  // a long press, or a browser without the machinery still gets the file.
   const isLink = $derived(!entry.dir && !denied);
 
   /**

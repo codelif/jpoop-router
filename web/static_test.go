@@ -22,7 +22,6 @@ func testAssets() fstest.MapFS {
 		"assets/index-abc123.js.br": {Data: []byte("brotli-browse-js")},
 		"assets/index-abc123.js.gz": {Data: []byte("gzip-browse-js")},
 		"assets/plain-def456.css":   {Data: []byte("body{}")},
-		"download-worker.js":        {Data: []byte("self.addEventListener('fetch',()=>{})")},
 	}
 }
 
@@ -218,38 +217,6 @@ func TestStaticStillJSONsUnknownAPIPaths(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Header().Get("Content-Type"), "json") {
 		t.Fatalf("Content-Type = %q, want JSON", recorder.Header().Get("Content-Type"))
-	}
-}
-
-func TestStaticServesDownloadWorkerWithNarrowUncachedScope(t *testing.T) {
-	handler := newStaticServer(t)
-	recorder := get(t, handler, "/download-worker.js", "")
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", recorder.Code)
-	}
-	if contentType := recorder.Header().Get("Content-Type"); !strings.Contains(contentType, "javascript") {
-		t.Fatalf("Content-Type = %q, want JavaScript", contentType)
-	}
-	if cache := recorder.Header().Get("Cache-Control"); !strings.Contains(cache, "no-store") {
-		t.Fatalf("Cache-Control = %q, want no-store", cache)
-	}
-	if scope := recorder.Header().Get("Service-Worker-Allowed"); scope != "/_download/" {
-		t.Fatalf("Service-Worker-Allowed = %q, want /_download/", scope)
-	}
-}
-
-func TestMissingDownloadWorkerDoesNotFallThroughToHTML(t *testing.T) {
-	assets := testAssets()
-	delete(assets, "download-worker.js")
-	server := &Server{log: discardLogger(), browser: &Browser{}}
-	recorder := get(t, server.staticHandler(assets), "/download-worker.js", "")
-
-	if recorder.Code != http.StatusNotFound {
-		t.Fatalf("status = %d, want 404", recorder.Code)
-	}
-	if strings.Contains(recorder.Body.String(), "<!doctype html>") {
-		t.Fatalf("missing worker fell through to HTML: %q", recorder.Body.String())
 	}
 }
 

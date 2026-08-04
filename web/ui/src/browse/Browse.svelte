@@ -43,7 +43,15 @@
     NEEDS_CREDENTIALS,
     downloadURL,
   } from './api.js';
-  import { supportsProgressiveDownloads, startProgressiveDownload } from './download-client.js';
+  import { createRateEstimator } from './download.js';
+  import {
+    fitsInMemory,
+    forgetDownloadWorker,
+    runBufferedDownload,
+    saveBlob,
+    supportsProgressiveDownloads,
+    triggerDownload,
+  } from './download-client.js';
 
   import SignOutIcon from '@lucide/svelte/icons/log-out';
   import AdminIcon from '@lucide/svelte/icons/sliders-horizontal';
@@ -80,9 +88,9 @@
   let filterElement = $state(null);
   let relayed = $state(false);
   let downloads = $state([]);
+  /** Abort controllers by download id: cancelling is aborting, and nothing else. */
   const downloadSessions = new Map();
-  const cancelledDownloads = new Set();
-  const preparingDownloads = new Set();
+  const downloadRates = new Map();
 
   /**
    * Folders this account was refused, remembered for the visit.
@@ -283,18 +291,18 @@
   function removeDownload(id) {
     downloads = downloads.filter((download) => download.id !== id);
     downloadSessions.delete(id);
+    downloadRates.delete(id);
   }
 
-  function directDownload(href, filename) {
-    const link = document.createElement('a');
-    link.href = href;
-    link.download = filename;
-    link.hidden = true;
-    document.body.append(link);
-    link.click();
-    link.remove();
-  }
-
+  /**
+   * Takes over a file link when the file is coming through the relay.
+   *
+   * The bytes have to pass through this page for a relayed file — each
+   * megabyte is checksummed against the manifest and may be served from the
+   * VPS cache — so the browser cannot simply be pointed at the file. Anything
+   * else, including every modified click, is left to the browser: the link
+   * under this handler is a real link to a real file.
+   */
   async function download(event, entry) {
     if (
       !relayed ||
@@ -315,19 +323,20 @@
     const id = crypto.randomUUID();
     downloads = [
       ...downloads,
-      { id, filename: entry.name, status: 'checking', loaded: 0, total: entry.size },
+      { id, filename: entry.name, status: 'checking', loaded: 0, total: entry.size, rate: 0 },
     ];
 
-    let started = false;
-    const manifestController = new AbortController();
-    downloadSessions.set(id, { cancel: () => manifestController.abort() });
-    preparingDownloads.add(id);
+    const controller = new AbortController();
+    downloadSessions.set(id, controller);
+    downloadRates.set(id, createRateEstimator());
     try {
-      const manifest = await browse.manifest(host, filePath, manifestController.signal);
-      if (cancelledDownloads.has(id)) return;
-      if (!manifest.relayed) {
+      const manifest = await browse.manifest(host, filePath, controller.signal);
+      // A file the router will serve directly, or one too large to hold a copy
+      // of, is a better download as a plain link than as anything this page can
+      // arrange: it streams to disk and the browser can resume it.
+      if (!manifest.relayed || !fitsInMemory(manifest)) {
         removeDownload(id);
-        directDownload(href, entry.name);
+        triggerDownload(href, entry.name);
         return;
       }
       updateDownload(id, {
@@ -335,61 +344,44 @@
         total: manifest.size,
         status: 'downloading',
       });
-      const session = await startProgressiveDownload({
-        id,
+
+      const blob = await runBufferedDownload({
+        manifest,
         host,
         path: filePath,
-        manifest,
-        signal: manifestController.signal,
-        onMessage: (message) => handleDownloadMessage(id, message),
+        signal: controller.signal,
+        onProgress: (loaded) => trackProgress(id, loaded),
+        // Concatenating the pieces and handing them over is not instant on a
+        // large file, and a bar stopped dead at 100% reads as a failure.
+        onAssemble: () => updateDownload(id, { status: 'assembling' }),
       });
-      if (cancelledDownloads.has(id)) {
-        session.cancel();
-        return;
-      }
-      downloadSessions.set(id, session);
-      started = true;
+
+      saveBlob(blob, manifest.filename);
+      updateDownload(id, { status: 'complete', loaded: manifest.size, total: manifest.size });
+      setTimeout(() => removeDownload(id), 10_000);
     } catch (failure) {
-      if (cancelledDownloads.has(id)) return;
-      if (!started) {
-        removeDownload(id);
-        directDownload(href, entry.name);
-      } else {
-        updateDownload(id, { status: 'error', message: failure.message || 'The download failed.' });
-      }
+      // A cancelled download already says so in the tray, and its entry is on
+      // its way out.
+      if (controller.signal.aborted) return;
+      // Nothing was saved, so the plain link is still a real download and the
+      // reader gets their file. Losing the progress bar is worth not losing the
+      // file.
+      removeDownload(id);
+      triggerDownload(href, entry.name);
     } finally {
-      preparingDownloads.delete(id);
-      cancelledDownloads.delete(id);
+      downloadSessions.delete(id);
     }
   }
 
-  function handleDownloadMessage(id, message) {
-    if (message?.type === 'progress') {
-      updateDownload(id, { status: 'downloading', loaded: message.loaded, total: message.total });
-      return;
-    }
-    if (message?.type === 'complete') {
-      updateDownload(id, {
-        status: 'complete',
-        loaded: message.loaded,
-        total: message.total,
-      });
-      setTimeout(() => removeDownload(id), 10_000);
-      return;
-    }
-    if (message?.type === 'error') {
-      updateDownload(id, { status: 'error', message: message.message || 'The download failed.' });
-    }
+  function trackProgress(id, loaded) {
+    const rate = downloadRates.get(id)?.sample(loaded, performance.now()) ?? 0;
+    updateDownload(id, { status: 'downloading', loaded, rate });
   }
 
   function cancelDownload(id) {
-    cancelledDownloads.add(id);
-    downloadSessions.get(id)?.cancel();
+    downloadSessions.get(id)?.abort();
     updateDownload(id, { status: 'cancelled', message: 'Download cancelled.' });
-    setTimeout(() => {
-      removeDownload(id);
-      if (!preparingDownloads.has(id)) cancelledDownloads.delete(id);
-    }, 4000);
+    setTimeout(() => removeDownload(id), 4000);
   }
 
   function switchHost(next) {
@@ -528,6 +520,7 @@
 
   $effect(() => {
     loadHosts().then((wanted) => go(wanted, { push: false }));
+    forgetDownloadWorker();
   });
 </script>
 

@@ -142,21 +142,6 @@ func (s *Server) staticHandler(assets fs.FS) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/")
-		isDownloadWorker := path == "download-worker.js"
-
-		// This stable name is security-sensitive: if a build ever omits it, do
-		// not answer with the browse SPA and ask the browser to execute HTML as a
-		// service worker. The response also prevents this root script from being
-		// registered with a scope broader than the virtual download namespace.
-		if isDownloadWorker {
-			if _, err := fs.Stat(assets, path); err != nil {
-				http.Error(w, "download worker unavailable", http.StatusNotFound)
-				return
-			}
-			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store, max-age=0")
-			w.Header().Set("Service-Worker-Allowed", "/_download/")
-		}
 
 		// Never serve a shell as though it were an asset: "/admin.html" must
 		// not be a second, unversioned name for the dashboard, because a

@@ -1,9 +1,9 @@
 /**
  * The file browser's API client.
  *
- * Small on purpose. File bodies are still fetched by browser navigation; the
- * progressive relayed path only asks for metadata before handing the transfer
- * to a narrowly scoped service worker.
+ * Small on purpose. A file on the LAN is still fetched by browser navigation;
+ * only a relayed file is pulled through the page, and then it is the manifest
+ * this asks for and `download-client.js` that moves the bytes.
  */
 
 import { request, ApiError } from '$lib/http.js';

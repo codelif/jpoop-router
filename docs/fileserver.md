@@ -209,6 +209,38 @@ Every byte matters differently depending on where it goes.
 So `fileserver.limits.daily_budget` counts only the relayed path, and refusing a
 LAN download would protect a quota nobody is spending.
 
+### How a relayed download runs
+
+A LAN download is a plain link: the browser asks for `/api/browse/file` and owns
+the transfer, which is what makes an interrupted 350 MB lecture resumable and
+keeps the router's memory flat.
+
+A relayed download cannot be, because the bytes have to be checked and may come
+from the VPS cache rather than the router. So the page fetches the file itself,
+a megabyte at a time, verifies each chunk against the signed manifest, and holds
+the pieces as Blobs — in the browser's blob store, which pages to disk, not in
+the tab's heap. When the last one lands it assembles them and hands the browser
+a single object URL to save. Two chunk requests are kept in flight, which is one
+below `per_source_downloads`, so a visitor downloading one file can still start
+another.
+
+This is deliberately *not* done with a service worker streaming through a
+virtual URL, which is the obvious design and does not work. An `<a download>`
+click is not a navigation: Blink hands the URL to the download manager, which
+consults no service worker at any scope, so the request left the browser, missed
+every route, and saved the single-page shell under the file's name — a 13 MB
+lecture arriving as 1.3 kB of HTML, reported as a completed download.
+
+What this costs, and where the edges are:
+
+- Nothing reaches disk until the file is complete, and the bytes exist twice for
+  a moment. A download interrupted at 99% starts again.
+- Files above 2 GB (`MAX_BUFFERED_BYTES` in `web/ui/src/browse/download-client.js`)
+  fall back to the plain link, as does any failure along the way: the reader
+  loses the progress bar, never the file.
+- The progress figures in the tray are bytes fetched, so they lead what the
+  browser will report by the time it takes to assemble the file.
+
 ### VPS public-chunk cache
 
 Only `fileserver2` chunks are public-cache eligible. A download first obtains a

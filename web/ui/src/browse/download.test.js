@@ -5,13 +5,10 @@ import test from 'node:test';
 import {
   ChunkError,
   chunkURL,
-  contentDisposition,
+  createProgressReporter,
+  createRateEstimator,
   fetchChunkWithRetry,
-  ifRangeMatches,
   normalizeManifest,
-  parseRange,
-  parseVirtualDownloadURL,
-  virtualDownloadURL,
 } from './download.js';
 
 function hashChunks(chunks) {
@@ -41,17 +38,6 @@ function makeManifest({ chunks = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10]], ...chang
 
 const manifest = makeManifest();
 
-test('virtual URLs round trip host and path without carrying the capability', () => {
-  const url = virtualDownloadURL('12345678-1234-1234-1234-123456789abc', 'campus nas', 'Share/A & B.txt');
-  assert.deepEqual(parseVirtualDownloadURL(url), {
-    id: '12345678-1234-1234-1234-123456789abc',
-    host: 'campus nas',
-    path: 'Share/A & B.txt',
-  });
-  assert.equal(url.includes(manifest.capability), false);
-  assert.equal(parseVirtualDownloadURL('/_download/bad/x/y'), null);
-});
-
 test('manifests are normalized and reject inconsistent chunk counts', () => {
   assert.deepEqual(normalizeManifest(manifest), manifest);
   assert.throws(() => normalizeManifest({ ...manifest, chunk_count: 2 }), /invalid/);
@@ -64,24 +50,6 @@ test('manifests are normalized and reject inconsistent chunk counts', () => {
   assert.throws(() => normalizeManifest({ ...single, chunk_hashes: noncanonical }), /invalid/);
   assert.throws(() => normalizeManifest({ ...manifest, digest: 'ABC' }), /invalid/);
   assert.equal(makeManifest({ chunks: [], size: 0 }).chunk_hashes, '');
-});
-
-test('single ranges parse and invalid or multiple ranges are unsatisfiable', () => {
-  assert.equal(parseRange(null, 10), null);
-  assert.deepEqual(parseRange('bytes=2-5', 10), { start: 2, end: 5 });
-  assert.deepEqual(parseRange('bytes=7-', 10), { start: 7, end: 9 });
-  assert.deepEqual(parseRange('bytes=-3', 10), { start: 7, end: 9 });
-  assert.deepEqual(parseRange('bytes=8-99', 10), { start: 8, end: 9 });
-  assert.deepEqual(parseRange('bytes=10-', 10), { unsatisfiable: true });
-  assert.deepEqual(parseRange('bytes=0-1,4-5', 10), { unsatisfiable: true });
-});
-
-test('If-Range accepts the current strong ETag or modification date', () => {
-  assert.equal(ifRangeMatches(`"${manifest.digest}"`, manifest), true);
-  assert.equal(ifRangeMatches(`W/"${manifest.digest}"`, manifest), false);
-  assert.equal(ifRangeMatches('"different"', manifest), false);
-  assert.equal(ifRangeMatches(new Date(manifest.mtime * 1000).toUTCString(), manifest), true);
-  assert.equal(ifRangeMatches(new Date((manifest.mtime - 1) * 1000).toUTCString(), manifest), false);
 });
 
 test('public cache gateway failures fall back to origin with omitted credentials', async () => {
@@ -179,15 +147,6 @@ test('a corrupt origin chunk is retried and never returned', async () => {
   assert.equal(calls, 2);
 });
 
-test('content disposition fallback is printable ASCII while filename star keeps Unicode', () => {
-  const header = contentDisposition('notes-📚-résumé.pdf');
-  const [fallback] = header.split('; filename*=');
-  assert.match(fallback, /^[\x20-\x7e]+$/);
-  assert.equal(fallback.includes('📚'), false);
-  assert.match(header, /%F0%9F%93%9A/);
-  assert.match(header, /r%C3%A9sum%C3%A9/);
-});
-
 test('stale chunks are reported immediately for one-time remanifesting', async () => {
   await assert.rejects(
     fetchChunkWithRetry(
@@ -198,4 +157,62 @@ test('stale chunks are reported immediately for one-time remanifesting', async (
     ),
     (failure) => failure instanceof ChunkError && failure.stale && failure.status === 410,
   );
+});
+
+test('progress is coalesced to the interval and never loses the last value', () => {
+  const sent = [];
+  let clock = 0;
+  const timers = new Map();
+  let nextTimer = 1;
+  const reporter = createProgressReporter((value) => sent.push(value), {
+    interval: 100,
+    now: () => clock,
+    setTimer: (fn, delay) => {
+      const id = nextTimer++;
+      timers.set(id, { fn, at: clock + delay });
+      return id;
+    },
+    clearTimer: (id) => timers.delete(id),
+  });
+  const run = () => {
+    for (const [id, timer] of [...timers]) {
+      if (timer.at <= clock) {
+        timers.delete(id);
+        timer.fn();
+      }
+    }
+  };
+
+  reporter.report(10);
+  assert.deepEqual(sent, [10], 'the first report goes out at once');
+
+  // A burst inside one interval collapses to the newest value, not the oldest.
+  reporter.report(20);
+  reporter.report(30);
+  reporter.report(40);
+  assert.deepEqual(sent, [10]);
+  clock = 100;
+  run();
+  assert.deepEqual(sent, [10, 40]);
+
+  // Whatever arrives after the last tick still has to be delivered.
+  clock = 120;
+  reporter.report(55);
+  reporter.flush();
+  assert.deepEqual(sent, [10, 40, 55]);
+  assert.equal(timers.size, 0);
+});
+
+test('rate estimation converges on a steady link and ignores single stalls', () => {
+  const estimator = createRateEstimator({ halfLife: 1000 });
+  let rate = 0;
+  // A megabyte a second, sampled ten times a second.
+  for (let step = 1; step <= 60; step += 1) {
+    rate = estimator.sample(step * 100_000, step * 100);
+  }
+  assert.ok(rate > 900_000 && rate < 1_100_000, `rate = ${rate}`);
+
+  // One report where nothing moved must not halve the reading.
+  const stalled = estimator.sample(60 * 100_000, 6100);
+  assert.ok(stalled > 800_000, `stalled = ${stalled}`);
 });

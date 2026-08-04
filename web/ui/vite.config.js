@@ -13,21 +13,6 @@ const keepOutDir = () => ({
   closeBundle: () => writeFileSync('dist/.gitkeep', ''),
 });
 
-// Keep the development URL identical to the production entry. Vite otherwise
-// exposes non-HTML source entries under /src only.
-const stableWorkerDev = () => ({
-  name: 'stable-download-worker-dev',
-  apply: 'serve',
-  configureServer(server) {
-    server.middlewares.use((request, _response, next) => {
-      if (request.url?.split('?', 1)[0] === '/download-worker.js') {
-        request.url = '/src/browse/download-worker.js';
-      }
-      next();
-    });
-  },
-});
-
 /**
  * Writes .gz and .br beside every text asset, for the server to hand out
  * instead of compressing per request.
@@ -85,7 +70,7 @@ const precompress = () => {
 // 'unsafe-inline'. The only external origin is the relayed font fallback path;
 // several Vite defaults would still violate the policy, so they are disabled.
 export default defineConfig({
-  plugins: [stableWorkerDev(), tailwindcss(), svelte(), precompress(), keepOutDir()],
+  plugins: [tailwindcss(), svelte(), precompress(), keepOutDir()],
   resolve: {
     alias: {
       $lib: fileURLToPath(new URL('./src/lib', import.meta.url)),
@@ -119,13 +104,11 @@ export default defineConfig({
       input: {
         index: fileURLToPath(new URL('./index.html', import.meta.url)),
         admin: fileURLToPath(new URL('./admin.html', import.meta.url)),
-        downloadWorker: fileURLToPath(new URL('./src/browse/download-worker.js', import.meta.url)),
       },
       output: {
         // Hashed names let the server cache assets immutably while index.html
         // stays uncached, so a deploy never serves a stale bundle reference.
         entryFileNames: (chunk) => {
-          if (chunk.name === 'downloadWorker') return 'download-worker.js';
           // The first precompressed admin entry was emitted before Vite replaced
           // preload markers. Give the repaired representation a fresh immutable URL.
           if (chunk.name === 'admin') return 'assets/admin-v2-[hash].js';
