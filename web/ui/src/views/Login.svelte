@@ -38,15 +38,15 @@
   }
 </script>
 
-<!-- Sign-in is the instrument powered down: one lit indicator, one field, and
-     nothing else on the case. -->
+<!-- Sign-in is the instrument powered down: one mark, one field, and nothing
+     else on the case. -->
 <div class="flex min-h-svh flex-col">
   <div class="grid flex-1 place-items-center px-5">
   <form onsubmit={submit} class="panel relative w-full max-w-[19rem] overflow-hidden">
     <span class="edge" aria-hidden="true"></span>
 
     <div class="flex items-center gap-2.5 border-b px-4 py-3">
-      <span class="mark" aria-hidden="true"></span>
+      <img class="mark" src="/logo.svg" width="22" height="22" alt="" aria-hidden="true" />
       <span class="readout text-ink text-[13px] font-medium">jpoop-router</span>
       <span class="silk ml-auto">console</span>
     </div>
@@ -106,12 +106,11 @@
     box-shadow: 0 0 12px color-mix(in oklab, var(--protected) 55%, transparent);
   }
 
+  /* The wordmark beside it already names the thing, so the logo is decorative
+     and stays out of the accessibility tree. */
   .mark {
-    width: 7px;
-    height: 7px;
+    width: 22px;
+    height: 22px;
     flex: none;
-    border-radius: 1px;
-    background: var(--protected);
-    box-shadow: 0 0 6px color-mix(in oklab, var(--protected) 70%, transparent);
   }
 </style>

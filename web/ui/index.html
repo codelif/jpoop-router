@@ -15,9 +15,13 @@
     />
 
     <!-- Link previews, for when someone sends the address to somebody else.
-         The image is root-relative on purpose: this router answers to a LAN
-         address and to a relay hostname, and an absolute URL baked in at build
-         time would be wrong on one of them. -->
+         These name the public hostname outright rather than pointing at a path.
+         A relative og:image is what the specification calls invalid and what
+         Facebook happens to tolerate; WhatsApp does not resolve one, and shows
+         the title and description with no picture beside them. The address
+         below is the only one anything ever scrapes — nothing on the internet
+         can reach the LAN address — and the icon links further down stay
+         relative so they still work at both. -->
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="JPoop Router" />
     <meta property="og:title" content="Files · JPoop Router" />
@@ -25,7 +29,9 @@
       property="og:description"
       content="Read-only browser for the file shares this router reaches, from any device on the network."
     />
-    <meta property="og:image" content="/og.png" />
+    <meta property="og:url" content="https://router.jpoop.in/" />
+    <meta property="og:image" content="https://router.jpoop.in/og.png" />
+    <meta property="og:image:secure_url" content="https://router.jpoop.in/og.png" />
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />

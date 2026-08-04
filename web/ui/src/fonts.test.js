@@ -32,7 +32,13 @@ test('sans subsets retain their ranges and HTML has no CDN bootstrap', () => {
   assert.equal((sans.match(/@font-face/g) || []).length, 6);
   assert.equal((sans.match(/unicode-range:/g) || []).length, 6);
   for (const html of [read('../index.html'), read('../admin.html')]) {
-    assert.doesNotMatch(html, /cdn\.jsdelivr\.net|preconnect|https?:\/\//);
+    assert.doesNotMatch(html, /cdn\.jsdelivr\.net|preconnect/);
+    // The shells reach for nothing at load. The one exception is the link
+    // preview, which has to name this site absolutely to be resolved at all,
+    // and is read by scrapers rather than fetched by the page.
+    for (const url of html.match(/https?:\/\/[^"'\s]+/g) ?? []) {
+      assert.match(url, /^https:\/\/router\.jpoop\.in\//);
+    }
   }
 });
 

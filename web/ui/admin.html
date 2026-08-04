@@ -19,7 +19,11 @@
       property="og:description"
       content="Operator console for the router: uplink, clients, usage, and the file server's allowance."
     />
-    <meta property="og:image" content="/og.png" />
+    <!-- Absolute, for the same reason as the browse shell: a relative image is
+         not resolved by every scraper that reads these. -->
+    <meta property="og:url" content="https://router.jpoop.in/admin" />
+    <meta property="og:image" content="https://router.jpoop.in/og.png" />
+    <meta property="og:image:secure_url" content="https://router.jpoop.in/og.png" />
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />

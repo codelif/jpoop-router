@@ -38,7 +38,7 @@
   aria-label="Sections"
 >
   <div class="flex h-14 flex-none items-center gap-2.5 border-b px-4">
-    <span class="mark" aria-hidden="true"></span>
+    <img class="mark" src="/logo.svg" width="22" height="22" alt="" aria-hidden="true" />
     <!-- The product first, the machine second. It used to read "pi / CAMPUS",
          which names the host this happens to run on rather than the thing the
          operator opened; the hostname is still worth having, so it moves to the
@@ -92,14 +92,11 @@
 </nav>
 
 <style>
-  /* The one piece of ornament, and it earns its place: a lit indicator, the
-     way a device tells you it has power before it tells you anything else. */
+  /* The one piece of ornament, and it earns its place the way a badge on a
+     case does. Decorative: the wordmark beside it already names the thing. */
   .mark {
-    width: 7px;
-    height: 7px;
+    width: 22px;
+    height: 22px;
     flex: none;
-    border-radius: 1px;
-    background: var(--protected);
-    box-shadow: 0 0 6px color-mix(in oklab, var(--protected) 70%, transparent);
   }
 </style>
