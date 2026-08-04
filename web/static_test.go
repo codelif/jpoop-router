@@ -22,6 +22,10 @@ func testAssets() fstest.MapFS {
 		"assets/index-abc123.js.br": {Data: []byte("brotli-browse-js")},
 		"assets/index-abc123.js.gz": {Data: []byte("gzip-browse-js")},
 		"assets/plain-def456.css":   {Data: []byte("body{}")},
+		"logo.svg":                  {Data: []byte("<svg/>")},
+		"logo.svg.br":               {Data: []byte("brotli-logo")},
+		"og.png":                    {Data: []byte("\x89PNG-preview")},
+		"icon-180.png":              {Data: []byte("\x89PNG-touch")},
 	}
 }
 
@@ -203,6 +207,27 @@ func TestShellETagsAreRepresentationSpecificAndRevalidate(t *testing.T) {
 	}
 	if revalidated.Header().Get("Content-Encoding") != "br" {
 		t.Fatalf("304 Content-Encoding = %q", revalidated.Header().Get("Content-Encoding"))
+	}
+}
+
+func TestBrandAssetsAreCacheableAndNotTheShell(t *testing.T) {
+	// The favicon is requested again on every page a visitor opens, and a link
+	// preview fetches the image from whichever host the address named. Neither
+	// may be answered with HTML, and neither should cross the relay twice.
+	handler := newStaticServer(t)
+
+	for _, path := range []string{"/logo.svg", "/og.png", "/icon-180.png"} {
+		recorder := get(t, handler, path, "")
+		if recorder.Code != http.StatusOK {
+			t.Errorf("%s returned %d", path, recorder.Code)
+			continue
+		}
+		if strings.Contains(recorder.Body.String(), "<!doctype html>") {
+			t.Errorf("%s fell through to the shell", path)
+		}
+		if cache := recorder.Header().Get("Cache-Control"); !strings.Contains(cache, "max-age=86400") {
+			t.Errorf("%s Cache-Control = %q, want a day", path, cache)
+		}
 	}
 }
 

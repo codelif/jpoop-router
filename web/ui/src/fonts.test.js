@@ -39,6 +39,8 @@ test('sans subsets retain their ranges and HTML has no CDN bootstrap', () => {
 test('build precompresses HTML regardless of the general size threshold', () => {
   const config = read('../vite.config.js');
   assert.match(config, /raw\.length < 1024 && !name\.endsWith\('\.html'\)/);
-  assert.match(config, /\['index\.html', 'admin\.html'\]/);
+  // The shells and the favicon: neither is a Rollup output, so neither is
+  // picked up from the bundle the way the hashed assets are.
+  assert.match(config, /\['index\.html', 'admin\.html', 'logo\.svg'\]/);
   assert.match(config, /writeFileSync\(\s*`dist\/\$\{name\}\.br`/);
 });

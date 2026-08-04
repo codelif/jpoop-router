@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Crying frog behind a router with no wifi signal">
+  <title>JPoop Router</title>
+
+  <defs>
+    <clipPath id="routerClip">
+      <rect x="66" y="356" width="380" height="120" rx="24"/>
+    </clipPath>
+  </defs>
+
+  <g stroke="#101619" stroke-linejoin="round" stroke-linecap="round">
+
+    <!-- ================= FROG BODY ================= -->
+    <ellipse cx="256" cy="380" rx="180" ry="100" fill="#4C8A2E" stroke-width="10"/>
+
+    <!-- ================= FROG HEAD ================= -->
+    <ellipse cx="256" cy="190" rx="142" ry="128" fill="#63A83B" stroke-width="10"/>
+
+    <!-- eyes -->
+    <circle cx="196" cy="140" r="58" fill="#F4F7EE" stroke-width="10"/>
+    <circle cx="316" cy="140" r="58" fill="#F4F7EE" stroke-width="10"/>
+    <circle cx="206" cy="158" r="25" fill="#101619" stroke="none"/>
+    <circle cx="306" cy="158" r="25" fill="#101619" stroke="none"/>
+    <circle cx="197" cy="149" r="9" fill="#FFFFFF" stroke="none"/>
+    <circle cx="297" cy="149" r="9" fill="#FFFFFF" stroke="none"/>
+
+    <!-- nostrils -->
+    <ellipse cx="234" cy="216" rx="6" ry="5" fill="#101619" stroke="none"/>
+    <ellipse cx="278" cy="216" rx="6" ry="5" fill="#101619" stroke="none"/>
+
+    <!-- sad mouth -->
+    <path d="M 190 264 Q 256 228 322 264" fill="none" stroke-width="10"/>
+
+    <!-- ================= TEARS ================= -->
+    <path d="M 168 206 C 157 229 150.5 242 168 252 C 185.5 242 179 229 168 206 Z" fill="#35A7E0" stroke-width="7"/>
+    <path d="M 150 286 C 142 302 138 311 150 318 C 162 311 158 302 150 286 Z" fill="#35A7E0" stroke-width="7"/>
+    <path d="M 344 206 C 355 229 361.5 242 344 252 C 326.5 242 333 229 344 206 Z" fill="#35A7E0" stroke-width="7"/>
+    <path d="M 362 286 C 370 302 374 311 362 318 C 350 311 354 302 362 286 Z" fill="#35A7E0" stroke-width="7"/>
+
+    <!-- ================= ANTENNAS ================= -->
+    <path d="M 118 366 L 86 292" fill="none" stroke-width="16"/>
+    <path d="M 394 366 L 426 292" fill="none" stroke-width="16"/>
+    <circle cx="86" cy="290" r="13" fill="#1E2937" stroke-width="8"/>
+    <circle cx="426" cy="290" r="13" fill="#1E2937" stroke-width="8"/>
+
+    <!-- ================= WIFI SIGNAL ================= -->
+    <g fill="none" stroke="#2E86D8" stroke-width="15" stroke-linecap="round">
+      <path d="M 182.3 296.3 A 90 90 0 0 1 329.7 296.3"/>
+      <path d="M 205.2 312.4 A 62 62 0 0 1 306.8 312.4"/>
+      <path d="M 228.2 328.5 A 34 34 0 0 1 283.8 328.5"/>
+    </g>
+    <circle cx="256" cy="346" r="12" fill="#2E86D8" stroke="none"/>
+
+    <!-- ================= ROUTER ================= -->
+    <g clip-path="url(#routerClip)" stroke="none">
+      <rect x="66" y="356" width="380" height="40" fill="#1273C4"/>
+      <rect x="66" y="396" width="380" height="80" fill="#1E2937"/>
+    </g>
+    <rect x="66" y="356" width="380" height="120" rx="24" fill="none" stroke-width="10"/>
+    <path d="M 66 396 H 446" stroke-width="7"/>
+
+    <!-- status lights -->
+    <circle cx="110" cy="434" r="10" fill="#E4572E" stroke-width="6"/>
+    <circle cx="146" cy="434" r="10" fill="#F2A03D" stroke-width="6"/>
+    <circle cx="182" cy="434" r="10" fill="#7C8894" stroke-width="6"/>
+
+    <!-- shield badge -->
+    <path d="M 226 398 H 286 V 438 Q 286 458 256 468 Q 226 458 226 438 Z" fill="#1273C4" stroke-width="8"/>
+    <path d="M 272 412 H 249 A 7.5 7.5 0 0 0 249 427 H 263 A 7.5 7.5 0 0 1 263 442 H 240"
+          fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linecap="butt" stroke-linejoin="miter"/>
+
+    <!-- ================= NO-SIGNAL SLASH ================= -->
+    <path d="M 182 354 L 330 252" fill="none" stroke="#101619" stroke-width="26"/>
+    <path d="M 182 354 L 330 252" fill="none" stroke="#E23B2E" stroke-width="16"/>
+
+  </g>
+</svg>

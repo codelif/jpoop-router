@@ -4,11 +4,36 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0E1217" />
     <!-- This page answers to anyone who finds the hostname. It should not also
          be something a search engine hands to people who did not. -->
     <meta name="robots" content="noindex, nofollow" />
     <title>Files · JPoop Router</title>
-    <link rel="icon" href="data:," />
+    <meta
+      name="description"
+      content="Read-only browser for the file shares this router reaches, from any device on the network."
+    />
+
+    <!-- Link previews, for when someone sends the address to somebody else.
+         The image is root-relative on purpose: this router answers to a LAN
+         address and to a relay hostname, and an absolute URL baked in at build
+         time would be wrong on one of them. -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="JPoop Router" />
+    <meta property="og:title" content="Files · JPoop Router" />
+    <meta
+      property="og:description"
+      content="Read-only browser for the file shares this router reaches, from any device on the network."
+    />
+    <meta property="og:image" content="/og.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="A crying frog behind a router with no signal" />
+    <meta name="twitter:card" content="summary_large_image" />
+
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <link rel="apple-touch-icon" href="/icon-180.png" />
   </head>
   <body>
     <div id="app"></div>

@@ -31,7 +31,12 @@ const keepOutDir = () => ({
  * through gzip makes it fractionally larger.
  */
 const precompress = () => {
-  const files = new Set(['index.html', 'admin.html']);
+  // The shells and the favicon are not Rollup outputs — one is the input and
+  // the other is copied from public/ — so neither turns up in generateBundle.
+  // The logo is fetched alongside every first page load and is text, so it is
+  // worth the same treatment. The raster icons are already compressed
+  // containers and are left alone.
+  const files = new Set(['index.html', 'admin.html', 'logo.svg']);
 
   return {
     name: 'precompress',

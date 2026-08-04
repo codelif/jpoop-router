@@ -1,9 +1,16 @@
-# pi-router
+<div align="center">
 
-A Raspberry Pi turned into a router for a network that does not want to be
-routed through: a captive portal that expects a browser, credentials with
-quotas that run out, WEP on the uplink, and a 5 GHz band the firmware refuses
-to use.
+<img src="web/ui/public/logo.svg" width="150" alt="A crying frog behind a router with no signal">
+
+# JPoop Router
+
+**A Raspberry Pi turned into a router for a network that does not want to be
+routed through.**
+
+A captive portal that expects a browser, credentials with quotas that run out,
+WEP on the uplink, and a 5 GHz band the firmware refuses to use.
+
+</div>
 
 Three Go binaries, one declarative configuration file, one `.deb`.
 
@@ -12,6 +19,9 @@ routerd     root         netlink, nftables, systemd, state, captive login
 routerweb   unprivileged TLS, HTTP, the dashboard — and nothing else
 routerctl   operator     the CLI, and the operations the console cannot reach
 ```
+
+The package, the repository, and everything on disk are named `pi-router`; the
+name above is what the router calls itself to the people using it.
 
 ## What it does
 
@@ -25,8 +35,9 @@ routerctl   operator     the CLI, and the operations the console cannot reach
 - **Per-device and per-credential accounting**, measured in the kernel with
   nftables counters rather than sampled from userspace.
 - **A public file browser** on the router's own hostname: a read-only view of a
-  campus SMB share, with sizes and dates, resumable downloads, and a daily
-  budget on the only bytes that cost anything. The dashboard moved to `/admin`.
+  campus SMB share, with sizes and dates, downloads checked a megabyte at a
+  time, and a daily budget on the only bytes that cost anything. The dashboard
+  moved to `/admin`.
 - **A live dashboard**: one-second throughput, per-device rates, uplink signal
   history, credential quotas, and an audit log.
 - **Firmware management** with a confirmed-commit watchdog, for the case where

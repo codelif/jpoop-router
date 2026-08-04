@@ -136,6 +136,14 @@ func shellFor(path string, browsing bool) string {
 	return "index.html"
 }
 
+// brandAsset names the unhashed files both pages reference from their <head>:
+// the favicon, the touch icon, and the image a link preview shows.
+var brandAsset = map[string]bool{
+	"logo.svg":     true,
+	"icon-180.png": true,
+	"og.png":       true,
+}
+
 // staticHandler serves the compiled pages.
 func (s *Server) staticHandler(assets fs.FS) http.Handler {
 	fileServer := http.FileServerFS(assets)
@@ -168,6 +176,14 @@ func (s *Server) staticHandler(assets fs.FS) http.Handler {
 		// bundle and a stale one would load a bundle that no longer exists.
 		if strings.HasPrefix(path, "assets/") {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+
+		// The brand files carry no hash, so they cannot be immutable — but the
+		// favicon is fetched again on every page a visitor opens, and over the
+		// relay that is a wasted round trip a day's worth of times. A day of
+		// cache costs a day's delay on the only occasion it is ever wrong.
+		if brandAsset[path] {
+			w.Header().Set("Cache-Control", "public, max-age=86400")
 		}
 
 		if servePrecompressed(w, r, assets, path) {
