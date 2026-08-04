@@ -327,6 +327,15 @@ id      = "fileserver"
 label   = "fileserver"
 address = "fileserver.example.internal"
 auth    = "user"
+# A file server that publishes one share per account buries the shares people
+# actually want under thousands of personal folders. Shares matching this are
+# shown only to the visitor who owns one — everyone still sees everything else.
+# Needs auth = "user", since there is otherwise no signed-in visitor to compare
+# against. Hiding is presentation only: the server decides what can be read.
+# personal_shares   = "^[0-9]+$"
+# Prefixes a visitor's own share may carry in addition to their bare username,
+# for sites that number some people differently from the rest.
+# personal_prefixes = ["99"]
 
 [fileserver.limits]
 # Counts only what leaves over the relay. A client on the LAN reading a campus

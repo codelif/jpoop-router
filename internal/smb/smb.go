@@ -18,6 +18,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -50,6 +51,42 @@ type Host struct {
 	// Shares, when non-empty, is the only set of shares this host will offer.
 	// Empty means ask the server what it has.
 	Shares []string
+
+	// Personal matches share names that belong to one person, which are shown
+	// only to that person. Nil shows every share.
+	Personal *regexp.Regexp
+	// PersonalPrefixes are prefixes a visitor's own share may carry in
+	// addition to their bare username.
+	PersonalPrefixes []string
+}
+
+// hidden reports whether a share belongs to somebody other than username.
+//
+// The comparison is by whole name, never by prefix or substring: a share is
+// this visitor's or it is not, and a rule that merely resembles their username
+// would show them a stranger's folder — which is exactly what the filter is
+// there to stop.
+//
+// Hiding is presentation only. The file server decides what can actually be
+// read, and refuses these to this visitor whether or not they are listed. What
+// this buys is a share list of the two dozen things anyone came for instead of
+// ten thousand names of people they do not know.
+func (h Host) hidden(name, username string) bool {
+	if h.Personal == nil || !h.Personal.MatchString(name) {
+		return false
+	}
+	if username == "" {
+		return true
+	}
+	if name == username {
+		return false
+	}
+	for _, prefix := range h.PersonalPrefixes {
+		if name == prefix+username {
+			return false
+		}
+	}
+	return true
 }
 
 // Addr returns the dial address, defaulting the port.

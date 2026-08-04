@@ -461,11 +461,13 @@ func (b *Browser) resolve(w http.ResponseWriter, r *http.Request) (smb.Host, smb
 
 func (b *Browser) toSMBHost(host config.FileserverHost) smb.Host {
 	return smb.Host{
-		ID:      host.ID,
-		Label:   host.Label,
-		Address: host.Address,
-		Auth:    smb.AuthMode(host.Auth),
-		Shares:  host.Shares,
+		ID:               host.ID,
+		Label:            host.Label,
+		Address:          host.Address,
+		Auth:             smb.AuthMode(host.Auth),
+		Shares:           host.Shares,
+		Personal:         host.Personal(),
+		PersonalPrefixes: host.PersonalPrefixes,
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -157,10 +158,12 @@ func TestDeniedAndAuthFailedPredicates(t *testing.T) {
 
 func TestShareEntriesDropAdministrativeShares(t *testing.T) {
 	// On a browser open to the internet, C$ is not content.
-	entries := shareEntries([]string{"Coursework", "C$", "ADMIN$", "IPC$", "Software", `we\ird`})
+	listing := shareEntries(
+		[]string{"Coursework", "C$", "ADMIN$", "IPC$", "Software", `we\ird`},
+		Host{}, "")
 
 	var names []string
-	for _, entry := range entries {
+	for _, entry := range listing.Entries {
 		names = append(names, entry.Name)
 		if !entry.Dir {
 			t.Fatalf("share %q was not marked as a directory", entry.Name)
@@ -327,5 +330,100 @@ func TestMemoryOpenRejectsDirectories(t *testing.T) {
 	path, _ := ParsePath("Coursework")
 	if _, err := backend.Open(context.Background(), host, cred, path); err == nil {
 		t.Fatal("a directory was opened as a file")
+	}
+}
+
+func TestPersonalSharesAreHiddenFromEveryoneElse(t *testing.T) {
+	// A campus file server publishes one share per account, so without this the
+	// share list is ten thousand strangers' folders with the two dozen things
+	// anyone came for buried among them.
+	host := Host{
+		Personal:         regexp.MustCompile(`^[0-9]+$`),
+		PersonalPrefixes: []string{"99"},
+	}
+	names := []string{
+		"Publication", "IQAC", "Utilities for all Users",
+		"2401030223", "2401030999", "992501030486", "18101001",
+	}
+
+	shown := func(username string) []string {
+		var out []string
+		for _, entry := range shareEntries(names, host, username).Entries {
+			out = append(out, entry.Name)
+		}
+		return out
+	}
+
+	// The visitor sees the real shares and their own folder, and nobody else's.
+	got := strings.Join(shown("2401030223"), ",")
+	want := "2401030223,IQAC,Publication,Utilities for all Users"
+	if got != want {
+		t.Fatalf("shares = %s, want %s", got, want)
+	}
+
+	// The prefixed form is the same person, and the two never coexist.
+	got = strings.Join(shown("2501030486"), ",")
+	want = "992501030486,IQAC,Publication,Utilities for all Users"
+	if got != want {
+		t.Fatalf("prefixed owner sees %s, want %s", got, want)
+	}
+
+	// Somebody with no personal share still gets the real ones.
+	got = strings.Join(shown("9999999999"), ",")
+	want = "IQAC,Publication,Utilities for all Users"
+	if got != want {
+		t.Fatalf("a visitor with no folder sees %s, want %s", got, want)
+	}
+
+	// Signed in as nobody hides every personal share rather than showing them
+	// all: failing towards less exposure.
+	if got := strings.Join(shown(""), ","); got != want {
+		t.Fatalf("an anonymous visitor sees %s, want %s", got, want)
+	}
+}
+
+func TestPersonalMatchIsWholeName(t *testing.T) {
+	// A rule that merely resembles a username would show a stranger's folder,
+	// which is exactly what the filter exists to stop.
+	host := Host{Personal: regexp.MustCompile(`^[0-9]+$`), PersonalPrefixes: []string{"99"}}
+
+	// Numeric, so personal, but not this visitor's — every one of these is a
+	// near miss that a prefix or substring rule would have let through.
+	for _, name := range []string{"18101001", "12401030223", "240103022", "24010302230"} {
+		if !host.hidden(name, "2401030223") {
+			t.Errorf("share %q was shown to 2401030223", name)
+		}
+	}
+	// Not numeric, so not personal at all — it is one of the real shares and
+	// belongs to everyone.
+	if host.hidden("2401030223x", "2401030223") {
+		t.Error("a non-personal share was hidden")
+	}
+	if host.hidden("2401030223", "2401030223") {
+		t.Error("the visitor's own share was hidden")
+	}
+	if host.hidden("Publication", "2401030223") {
+		t.Error("a non-personal share was hidden")
+	}
+}
+
+func TestNoPersonalPatternHidesNothing(t *testing.T) {
+	// fileserver2 is left exactly as it was.
+	host := Host{}
+	listing := shareEntries([]string{"2401030223", "Publication"}, host, "")
+	if len(listing.Entries) != 2 {
+		t.Fatalf("an unconfigured host filtered its shares: %+v", listing.Entries)
+	}
+}
+
+func TestShareListingIsBounded(t *testing.T) {
+	// The real host answers with over nine thousand shares.
+	names := make([]string, maxEntries+500)
+	for i := range names {
+		names[i] = fmt.Sprintf("share-%05d", i)
+	}
+	listing := shareEntries(names, Host{}, "")
+	if len(listing.Entries) != maxEntries || !listing.Truncated {
+		t.Fatalf("got %d entries, truncated %v", len(listing.Entries), listing.Truncated)
 	}
 }

@@ -141,7 +141,7 @@ func (c *Client) List(ctx context.Context, host Host, cred Credential, path Path
 	// This is the first thing a visitor loads, so on the common path the file
 	// browser paints before it has spoken to the file server.
 	if path.Root() && len(host.Shares) > 0 {
-		return Listing{Entries: shareEntries(host.Shares)}, nil
+		return shareEntries(host.Shares, host, cred.Username), nil
 	}
 
 	session, err := c.acquire(ctx, host, cred)
@@ -156,7 +156,7 @@ func (c *Client) List(ctx context.Context, host Host, cred Credential, path Path
 			c.noteFailure(session, err)
 			return Listing{}, classify(err, cred.Username)
 		}
-		return Listing{Entries: shareEntries(names)}, nil
+		return shareEntries(names, host, cred.Username), nil
 	}
 
 	share, err := c.mount(ctx, session, path.Share, cred)
@@ -444,19 +444,35 @@ func (f *remoteFile) Close() error {
 	return err
 }
 
-// shareEntries renders share names as directory rows, dropping the
-// administrative shares every Windows host publishes. C$ and ADMIN$ are not
-// content, and on a browser open to everyone they are an invitation.
-func shareEntries(names []string) []Entry {
-	entries := make([]Entry, 0, len(names))
+// shareEntries renders share names as directory rows.
+//
+// Three things are dropped. The administrative shares every Windows host
+// publishes — C$, ADMIN$ — because they are not content and on a browser open
+// to everyone they are an invitation. Names a path could not be built from.
+// And other people's personal shares, when the host is configured to know
+// which those are.
+func shareEntries(names []string, host Host, username string) Listing {
+	entries := make([]Entry, 0, min(len(names), maxEntries))
+	truncated := false
+
 	for _, name := range names {
 		if strings.HasSuffix(name, "$") || !safeName(name) {
 			continue
 		}
+		if host.hidden(name, username) {
+			continue
+		}
+		// The same ceiling the directory listing has. A campus file server
+		// answers this with thousands of shares, and even filtered it is not
+		// somewhere an unbounded response should be possible.
+		if len(entries) >= maxEntries {
+			truncated = true
+			break
+		}
 		entries = append(entries, Entry{Name: name, Dir: true})
 	}
 	sortEntries(entries)
-	return entries
+	return Listing{Entries: entries, Truncated: truncated}
 }
 
 func listingOf(infos []os.FileInfo) Listing {

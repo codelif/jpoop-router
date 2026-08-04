@@ -72,10 +72,29 @@ func NewMemory() *Memory {
 
 	dir("Scratch", time.Hour)
 
+	// Personal shares, so the filtering rule has something to filter. Named
+	// like the campus ones: mostly a bare enrolment number, a few carrying a
+	// fixed prefix instead.
+	for _, owner := range []string{"2401030223", "2401030999", "992501030486"} {
+		m.nodes[owner] = &memNode{dir: true, mtime: base.Add(-3 * day)}
+		m.nodes[owner+"/notes.txt"] = &memNode{size: 512, mtime: base.Add(-3 * day), fill: 'P'}
+	}
+
 	return m
 }
 
 func (m *Memory) Close() error { return nil }
+
+// shareNames returns the top-level nodes, which stand in for the host's shares.
+func (m *Memory) shareNames() []string {
+	var names []string
+	for name := range m.nodes {
+		if !strings.Contains(name, "/") {
+			names = append(names, name)
+		}
+	}
+	return names
+}
 
 // List walks the fixed tree.
 func (m *Memory) List(ctx context.Context, host Host, cred Credential, path Path) (Listing, error) {
@@ -91,9 +110,9 @@ func (m *Memory) List(ctx context.Context, host Host, cred Credential, path Path
 
 	if path.Root() {
 		if len(host.Shares) > 0 {
-			return Listing{Entries: shareEntries(host.Shares)}, nil
+			return shareEntries(host.Shares, host, cred.Username), nil
 		}
-		return Listing{Entries: shareEntries([]string{"Coursework", "Software", "Scratch"})}, nil
+		return shareEntries(m.shareNames(), host, cred.Username), nil
 	}
 
 	prefix := path.String()

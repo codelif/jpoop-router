@@ -78,6 +78,38 @@ there is a test asserting no formatting verb spills it.
 without anyone deciding to break it: a page evicted to the Pi's swapfile is a
 password on a disk that outlives the process.
 
+## Personal shares
+
+A campus file server publishes one share per account, so `fileserver` answers
+its share list with **9,308 names, of which 9,285 are an enrolment number**.
+None of them is readable by anyone else — the server refuses them — but a list
+of ten thousand strangers' folders is not a file browser, it is a directory of
+who attends, and it costs half a megabyte to send on every visit.
+
+So a host may declare which share names are personal:
+
+```toml
+personal_shares   = "^[0-9]+$"
+personal_prefixes = ["99"]
+```
+
+A share matching the pattern is shown **only to the visitor who owns it** —
+whose username equals the share name, or equals it minus one of the prefixes.
+Everything that does not match is shown to everybody, unchanged. On this campus
+that turns 9,308 rows into 24: the 23 real shares plus the visitor's own folder.
+
+The match is on the whole name, never a prefix or a substring. `18101001` and
+`24010302230` are both near misses that a looser rule would have shown to
+`2401030223`, and showing someone a stranger's folder is exactly what this is
+here to prevent.
+
+Two things it is not. It is **presentation only** — the file server decides what
+can actually be read, and refuses these whether or not they were listed. And it
+needs `auth = "user"`, because a host everyone browses as one shared account has
+no signed-in visitor to own anything; configuring it there is refused at load.
+
+`fileserver2` sets neither, so its share list is untouched.
+
 ## Folders the account cannot read
 
 The common case on a shared file server, and the one worth getting right. A
@@ -112,10 +144,17 @@ Every byte matters differently depending on where it goes.
   expensive thing the router does.
 
 So `fileserver.limits.daily_budget` counts only the relayed path, and refusing a
-LAN download would protect a quota nobody is spending. The two are told apart
-**by source address** — inside `downstream.cidr` or not — never by `Host` or a
-forwarding header, because the budget is the only thing between an open file
-browser and a month's allowance and must not be steerable by a client.
+LAN download would protect a quota nobody is spending.
+
+The two are told apart **by source address**, never by `Host` or a forwarding
+header: the budget is the only thing between an open file browser and a month's
+allowance, and must not be steerable by a client. The rule is not simply
+"outside `downstream.cidr`", though. The relay's forward is opened outward by
+the router, so its ssh client receives the forwarded channel and dials the
+console from the router itself — every request from the internet arrives from
+`192.168.50.1`. A plain prefix check reads that as "on the LAN", which means
+the budget can never bind on the only traffic it exists to bound. The router's
+own address therefore counts as relayed, and no genuine LAN client can hold it.
 
 The dashboard's Usage view shows both columns side by side.
 

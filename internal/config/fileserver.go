@@ -69,7 +69,36 @@ type FileserverHost struct {
 	// Shares, when set, is the only set of shares this host offers. Empty asks
 	// the server, which costs a round trip on the first page load.
 	Shares []string `toml:"shares"`
+
+	// PersonalShares matches share names that are one person's own folder,
+	// which are hidden from everyone but their owner.
+	//
+	// A campus file server publishes one share per account, so the share list
+	// is thousands of enrolment numbers with the handful of shares anyone
+	// actually wants buried among them. None of those names is a secret and
+	// none of them is readable — the server refuses them — but a list of ten
+	// thousand strangers' folders is not a file browser, it is a directory of
+	// who attends, and it costs half a megabyte to send.
+	//
+	// Empty leaves every share visible.
+	PersonalShares string `toml:"personal_shares"`
+
+	// PersonalPrefixes are prefixes a visitor's own share may carry in
+	// addition to their bare username.
+	//
+	// Sites number people in more than one way. Here most accounts own the
+	// share named exactly for them, while a minority own one with a fixed
+	// prefix in front — and the two never coexist for the same person, so
+	// offering both costs nothing and misses nobody.
+	PersonalPrefixes []string `toml:"personal_prefixes"`
+
+	// personal is PersonalShares compiled, set during validation.
+	personal *regexp.Regexp
 }
+
+// Personal returns the compiled personal-share pattern, or nil when the host
+// hides nothing.
+func (h FileserverHost) Personal() *regexp.Regexp { return h.personal }
 
 // FileserverLimits bounds what the browser costs.
 //
@@ -219,6 +248,30 @@ func (c *Config) validateFileserver(add func(string, ...any)) {
 			if share == "" || strings.ContainsAny(share, `/\`) {
 				add("%s.shares contains %q, which is not a share name", where, share)
 			}
+		}
+
+		// Compile once here rather than per request, and fail the load rather
+		// than the first page view: a pattern that does not compile would
+		// otherwise mean every visitor sees the unfiltered list.
+		if host.PersonalShares != "" {
+			pattern, err := regexp.Compile(host.PersonalShares)
+			if err != nil {
+				add("%s.personal_shares %q is not a valid expression: %v",
+					where, host.PersonalShares, err)
+			} else {
+				f.Hosts[i].personal = pattern
+			}
+		}
+		if len(host.PersonalPrefixes) > 0 && host.PersonalShares == "" {
+			add("%s.personal_prefixes has no effect without personal_shares", where)
+		}
+		if host.PersonalShares != "" && host.Auth != FileserverAuthUser {
+			// Hiding a share unless it belongs to the visitor needs a visitor
+			// to compare against. On a host everyone browses as one account
+			// the rule would hide every personal share from everybody, which
+			// is a surprising way to write "shares = [...]".
+			add("%s.personal_shares needs auth = %q, since there is otherwise "+
+				"no signed-in user to own a share", where, FileserverAuthUser)
 		}
 	}
 
