@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -90,6 +91,9 @@ type stubDriver struct {
 	results  map[string]captive.Result
 	attempts atomic.Int64
 	order    []string
+
+	loggedOut []string
+	logoutErr error
 }
 
 func (d *stubDriver) Name() string { return "stub" }
@@ -101,6 +105,11 @@ func (d *stubDriver) Login(_ context.Context, _ *http.Client, username, _ string
 		return result
 	}
 	return captive.Result{Outcome: captive.OutcomePortalError, Message: "unscripted"}
+}
+
+func (d *stubDriver) Logout(_ context.Context, _ *http.Client, username string) error {
+	d.loggedOut = append(d.loggedOut, username)
+	return d.logoutErr
 }
 
 type harness struct {
@@ -271,6 +280,84 @@ func TestLoginSkipsCredentialsInCooldown(t *testing.T) {
 		if tried == "cooling" {
 			t.Error("a credential in cooldown should have been skipped")
 		}
+	}
+}
+
+func TestUnreachableGatewayStopsTheRotation(t *testing.T) {
+	// A transport failure says nothing about the account: the gateway is
+	// unreachable for all of them. Walking the list anyway marked every
+	// credential failed and put every one into cooldown, leaving the next
+	// cycle with nothing to try — which is the state the live router was
+	// found in, ten healthy accounts deep.
+	h := newHarness(t, map[string]captive.Result{
+		"first": {Outcome: captive.OutcomeNetworkError, Message: "the campus network is unreachable from the uplink"},
+	})
+	h.addCredential(t, "first")
+	h.addCredential(t, "second")
+	h.addCredential(t, "third")
+
+	if h.supervisor.attemptLogin(h.ctx) {
+		t.Fatal("login cannot succeed against an unreachable gateway")
+	}
+	if got := h.driver.order; len(got) != 1 {
+		t.Fatalf("tried %v, want to stop after the first", got)
+	}
+
+	credentials, _ := h.store.Credentials(h.ctx)
+	for _, credential := range credentials[1:] {
+		if credential.LastStatus != store.StatusUnknown {
+			t.Errorf("%s status = %q, want it left untouched",
+				credential.Username, credential.LastStatus)
+		}
+	}
+}
+
+func TestReleaseSessionSignsOutAndHandsOver(t *testing.T) {
+	h := newHarness(t, map[string]captive.Result{
+		"holder": {Outcome: captive.OutcomeAccepted},
+	})
+	id := h.addCredential(t, "holder")
+
+	h.online.Store(true)
+	if !h.supervisor.attemptLogin(h.ctx) {
+		t.Fatal("the first login should have succeeded")
+	}
+
+	if err := h.supervisor.ReleaseSession(h.ctx, id); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+
+	// The point of the whole feature: the account is actually signed out
+	// upstream, so it can be used somewhere else.
+	if got := h.driver.loggedOut; len(got) != 1 || got[0] != "holder" {
+		t.Errorf("logged out %v, want [holder]", got)
+	}
+	if active, _ := h.store.Runtime(h.ctx, store.RuntimeActiveCredential, ""); active != "" {
+		t.Errorf("active credential = %q, want it cleared", active)
+	}
+	if started, _ := h.store.Runtime(h.ctx, store.RuntimeSessionStartedAt, ""); started != "" {
+		t.Errorf("session start = %q, want it cleared", started)
+	}
+}
+
+func TestReleaseSessionClearsStateEvenWhenThePortalRefuses(t *testing.T) {
+	h := newHarness(t, map[string]captive.Result{
+		"holder": {Outcome: captive.OutcomeAccepted},
+	})
+	id := h.addCredential(t, "holder")
+	h.online.Store(true)
+	h.supervisor.attemptLogin(h.ctx)
+
+	h.driver.logoutErr = errors.New("Session still active")
+
+	err := h.supervisor.ReleaseSession(h.ctx, id)
+	if err == nil {
+		t.Fatal("a refused sign-out should be reported")
+	}
+	// The operator has disowned this session. Believing we still hold one is
+	// worse than a stale session upstream, which the portal times out anyway.
+	if active, _ := h.store.Runtime(h.ctx, store.RuntimeActiveCredential, ""); active != "" {
+		t.Errorf("active credential = %q, want it cleared regardless", active)
 	}
 }
 

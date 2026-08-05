@@ -595,6 +595,117 @@ func TestMoveCredential(t *testing.T) {
 	}
 }
 
+func TestReorderCredentials(t *testing.T) {
+	store, ctx := newTestStore(t)
+	first := addCredential(t, store, ctx, "first", "password-value")
+	second := addCredential(t, store, ctx, "second", "password-value")
+	third := addCredential(t, store, ctx, "third", "password-value")
+
+	if err := store.ReorderCredentials(ctx, []int64{third, first, second}, "test"); err != nil {
+		t.Fatal(err)
+	}
+	creds, _ := store.Credentials(ctx)
+	for index, want := range []int64{third, first, second} {
+		if creds[index].ID != want {
+			t.Fatalf("position %d = %d, want %d", index, creds[index].ID, want)
+		}
+	}
+	// Positions must come out contiguous, or the next drag renumbers around
+	// gaps left by the last one.
+	for index, cred := range creds {
+		if cred.Position != index+1 {
+			t.Errorf("%s position = %d, want %d", cred.Username, cred.Position, index+1)
+		}
+	}
+}
+
+func TestReorderCredentialsRejectsAStaleOrder(t *testing.T) {
+	store, ctx := newTestStore(t)
+	first := addCredential(t, store, ctx, "first", "password-value")
+	second := addCredential(t, store, ctx, "second", "password-value")
+
+	// A page that has not seen a credential added or archived elsewhere would
+	// otherwise silently drop it to the end of the rotation.
+	for _, order := range [][]int64{
+		{first},
+		{first, second, second},
+		{first, second, 9999},
+	} {
+		if err := store.ReorderCredentials(ctx, order, "test"); err == nil {
+			t.Errorf("order %v should have been rejected", order)
+		}
+	}
+}
+
+func TestRestoreCredential(t *testing.T) {
+	store, ctx := newTestStore(t)
+	addCredential(t, store, ctx, "keep", "password-value")
+	retired := addCredential(t, store, ctx, "retired", "password-value")
+
+	if err := store.ArchiveCredential(ctx, retired, "test"); err != nil {
+		t.Fatal(err)
+	}
+	archived, err := store.ArchivedCredentials(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(archived) != 1 || archived[0].ID != retired {
+		t.Fatalf("archived = %v, want just the retired one", archived)
+	}
+
+	if err := store.RestoreCredential(ctx, retired, "test"); err != nil {
+		t.Fatal(err)
+	}
+	creds, _ := store.Credentials(ctx)
+	if len(creds) != 2 {
+		t.Fatalf("rotation has %d credentials, want 2", len(creds))
+	}
+	// It left the rotation for a reason: it comes back last and switched off,
+	// rather than silently taking the session at its old position.
+	restored := creds[len(creds)-1]
+	if restored.ID != retired {
+		t.Errorf("restored credential is at position %d, want last", restored.Position)
+	}
+	if restored.Enabled {
+		t.Error("a restored credential should come back disabled")
+	}
+
+	if err := store.RestoreCredential(ctx, retired, "test"); err == nil {
+		t.Error("restoring a credential already in the rotation should fail")
+	}
+}
+
+func TestTouchActiveLeavesADisabledCredentialAlone(t *testing.T) {
+	store, ctx := newTestStore(t)
+	addCredential(t, store, ctx, "other", "password-value")
+	id := addCredential(t, store, ctx, "holder", "password-value")
+
+	if _, err := store.RecordSuccess(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetCredentialEnabled(ctx, id, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	// Between the operator switching an account off and the session actually
+	// being released upstream, the next probe must not re-mark it "working".
+	if err := store.SetCredentialEnabled(ctx, id, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordFailure(ctx, id, StatusRejected, "wrong"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TouchActive(ctx); err != nil {
+		t.Fatal(err)
+	}
+	credential, err := store.Credential(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credential.LastStatus == StatusWorking {
+		t.Error("a disabled credential must not be refreshed to working")
+	}
+}
+
 func TestDuplicateUsernameRejected(t *testing.T) {
 	store, ctx := newTestStore(t)
 	addCredential(t, store, ctx, "user", "password-value")

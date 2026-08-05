@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,7 +37,10 @@ func (d *Daemon) registerHandlers() {
 	s.Handle(ipc.MethodToggleCredential, d.handleToggleCredential)
 	s.Handle(ipc.MethodArchiveCredential, d.handleArchiveCredential)
 	s.Handle(ipc.MethodMoveCredential, d.handleMoveCredential)
+	s.Handle(ipc.MethodReorderCredentials, d.handleReorderCredentials)
 	s.Handle(ipc.MethodPreferCredential, d.handlePreferCredential)
+	s.Handle(ipc.MethodArchivedCredentials, d.handleArchivedCredentials)
+	s.Handle(ipc.MethodRestoreCredential, d.handleRestoreCredential)
 
 	s.Handle(ipc.MethodSetEgressMode, d.handleSetEgressMode)
 	s.Handle(ipc.MethodRestartTunnel, d.handleRestartTunnel)
@@ -390,10 +394,90 @@ func (d *Daemon) handleToggleCredential(ctx context.Context, call *ipc.Call) (an
 	if err := call.Bind(&params); err != nil {
 		return nil, err
 	}
+
+	// Whether this credential holds the session has to be read before the
+	// change, because releasing it afterwards is the point.
+	holdsSession := !params.Enabled && d.holdsPortalSession(ctx, params.ID)
+
 	if err := d.store.SetCredentialEnabled(ctx, params.ID, params.Enabled, call.Actor()); err != nil {
 		return nil, asInvalid(err)
 	}
+
+	if holdsSession {
+		// Disabling used to flip a column and nothing else, which left the
+		// account still signed in upstream — no way to free it in order to use
+		// it somewhere else. Sign it out for real, then let the health loop
+		// hand the session to the next credential.
+		released := d.supervisor.ReleaseSession(ctx, params.ID)
+		if released != nil {
+			return map[string]string{"warning": released.Error()}, nil
+		}
+	}
 	return nil, nil
+}
+
+// holdsPortalSession reports whether this credential is the one currently
+// signed in to the captive portal.
+func (d *Daemon) holdsPortalSession(ctx context.Context, id int64) bool {
+	active, err := d.store.Runtime(ctx, store.RuntimeActiveCredential, "")
+	if err != nil {
+		return false
+	}
+	return active == strconv.FormatInt(id, 10)
+}
+
+func (d *Daemon) handleReorderCredentials(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	if len(params.IDs) == 0 {
+		return nil, ipc.Errorf(ipc.CodeInvalid, "an order needs at least one credential")
+	}
+	if err := d.store.ReorderCredentials(ctx, params.IDs, call.Actor()); err != nil {
+		return nil, asInvalid(err)
+	}
+	return nil, nil
+}
+
+func (d *Daemon) handleArchivedCredentials(ctx context.Context, _ *ipc.Call) (any, error) {
+	return d.store.ArchivedCredentials(ctx)
+}
+
+func (d *Daemon) handleRestoreCredential(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		ID int64 `json:"id"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	d.backupQuietly(ctx)
+	if err := d.store.RestoreCredential(ctx, params.ID, call.Actor()); err != nil {
+		return nil, asInvalid(err)
+	}
+	return nil, nil
+}
+
+// markCooldowns fills in when each credential becomes eligible again.
+//
+// The retry policy lives in the configuration and the arithmetic lives in the
+// store, but only this layer has both, so this is where the console's countdown
+// comes from. Credentials are silently skipped without it, which reads from the
+// outside as the router ignoring perfectly good accounts.
+func (d *Daemon) markCooldowns(credentials []store.Credential) {
+	retry := d.cfg.Captive.RetryCooldown.Or(5 * time.Minute)
+	transient := d.cfg.Captive.ErrorCooldown.Or(time.Minute)
+	now := time.Now()
+
+	for i := range credentials {
+		remaining := store.Cooldown(credentials[i], now, retry, transient)
+		if remaining <= 0 {
+			continue
+		}
+		credentials[i].CooldownUntil = now.Add(remaining).Unix()
+	}
 }
 
 func (d *Daemon) handleArchiveCredential(ctx context.Context, call *ipc.Call) (any, error) {

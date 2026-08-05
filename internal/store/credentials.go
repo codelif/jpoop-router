@@ -11,11 +11,18 @@ import (
 )
 
 // Credential status values recorded after each login attempt.
+//
+// These mirror the captive outcomes one for one. The column is free-form TEXT,
+// so adding a status needs no migration: rows written before it existed simply
+// keep the status they were written with.
 const (
 	StatusUnknown       = "unknown"
 	StatusWorking       = "working"
 	StatusRejected      = "rejected"
 	StatusQuotaExceeded = "quota_exceeded"
+	StatusTimeExpired   = "time_expired"
+	StatusSessionLimit  = "session_limit"
+	StatusAccountLocked = "account_locked"
 	StatusNetworkError  = "network_error"
 	StatusPortalError   = "portal_error"
 )
@@ -46,6 +53,13 @@ type Credential struct {
 	TodayTx    int64 `json:"today_tx"`
 	LifetimeRx int64 `json:"lifetime_rx"`
 	LifetimeTx int64 `json:"lifetime_tx"`
+
+	// CooldownUntil is when this credential becomes eligible again, or zero if
+	// it already is. It is derived from the retry policy rather than stored,
+	// and is filled in where the policy is known — see the snapshot builder.
+	// Without it the console cannot explain why a healthy-looking account is
+	// being skipped, which is most of what an operator wants to know.
+	CooldownUntil int64 `json:"cooldown_until"`
 }
 
 const credentialColumns = `
@@ -409,6 +423,169 @@ func (s *Store) ArchiveCredential(ctx context.Context, id int64, actor string) e
 	})
 }
 
+// ArchivedCredentials returns the retired credentials, newest first.
+//
+// Archiving used to be a one-way door: an archived row left every query in
+// this file and there was no way to see it again, let alone bring it back.
+func (s *Store) ArchivedCredentials(ctx context.Context) ([]Credential, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+credentialColumns+`,
+			0, 0,
+			COALESCE(l.rx_bytes, 0), COALESCE(l.tx_bytes, 0)
+		FROM credentials c
+		LEFT JOIN (
+			SELECT credential_id, SUM(rx_bytes) rx_bytes, SUM(tx_bytes) tx_bytes
+			FROM usage_daily GROUP BY credential_id
+		) l ON l.credential_id = c.id
+		WHERE c.archived = 1
+		ORDER BY c.updated_at DESC, c.id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	credentials := []Credential{}
+	for rows.Next() {
+		var cred Credential
+		var attempt, success, failure sql.NullInt64
+		var lastError sql.NullString
+		err := rows.Scan(
+			&cred.ID, &cred.Username, &cred.Enabled, &cred.Archived, &cred.Position,
+			&cred.CreatedAt, &cred.UpdatedAt, &attempt, &success, &failure,
+			&cred.LastStatus, &lastError,
+			&cred.TodayRx, &cred.TodayTx, &cred.LifetimeRx, &cred.LifetimeTx,
+		)
+		if err != nil {
+			return nil, err
+		}
+		cred.LastAttemptAt = nullInt(attempt)
+		cred.LastSuccessAt = nullInt(success)
+		cred.LastFailureAt = nullInt(failure)
+		cred.LastError = nullString(lastError)
+		credentials = append(credentials, cred)
+	}
+	return credentials, rows.Err()
+}
+
+// RestoreCredential returns an archived credential to the rotation.
+//
+// It comes back disabled and last in the order: it left for a reason, and
+// rejoining silently at its old position could hand it the session before
+// anyone has looked at it.
+func (s *Store) RestoreCredential(ctx context.Context, id int64, actor string) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		var (
+			username string
+			archived bool
+		)
+		err := tx.QueryRowContext(ctx,
+			`SELECT username, archived FROM credentials WHERE id = ?`, id).Scan(&username, &archived)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if !archived {
+			return errors.New("this credential is already in the rotation")
+		}
+
+		var position int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(position), 0) + 1 FROM credentials`).Scan(&position); err != nil {
+			return err
+		}
+		now := s.unix()
+		_, err = tx.ExecContext(ctx, `
+			UPDATE credentials
+			SET archived = 0, enabled = 0, position = ?, updated_at = ?,
+				last_status = ?, last_error = NULL, last_failure_at = NULL
+			WHERE id = ?`, position, now, StatusUnknown, id)
+		if err != nil {
+			return err
+		}
+		return addEventTx(ctx, tx, now, LevelInfo, "admin",
+			"Restored credential "+username, id, actor)
+	})
+}
+
+// ReorderCredentials rewrites the whole login order in one transaction.
+//
+// The console drags rows around, which produces a new order rather than a
+// sequence of swaps; sending it as one write means the list cannot be observed
+// half-reordered. The submitted set must match the rotation exactly, so a
+// stale page — one that still lists a credential archived in another tab —
+// is rejected rather than quietly dropping it to the end.
+func (s *Store) ReorderCredentials(ctx context.Context, ids []int64, actor string) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT id FROM credentials WHERE archived = 0`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		current := map[int64]bool{}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			current[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		seen := map[int64]bool{}
+		for _, id := range ids {
+			if !current[id] || seen[id] {
+				return errors.New(
+					"the order does not match the current rotation; reload and try again")
+			}
+			seen[id] = true
+		}
+		if len(seen) != len(current) {
+			return errors.New(
+				"the order does not match the current rotation; reload and try again")
+		}
+
+		// Park everything out of the way first. Positions carry no uniqueness
+		// constraint today, but renumbering in place would still walk through
+		// states where two rows share one, and this costs a single statement.
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE credentials SET position = -position - 1 WHERE archived = 0`); err != nil {
+			return err
+		}
+		now := s.unix()
+		for index, id := range ids {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE credentials SET position = ?, updated_at = ? WHERE id = ?`,
+				index+1, now, id); err != nil {
+				return err
+			}
+		}
+		return addEventTx(ctx, tx, now, LevelInfo, "admin",
+			"Reordered the login rotation", 0, actor)
+	})
+}
+
+// ClearActiveCredential forgets which credential holds the portal session.
+//
+// Called once the session has actually been ended upstream, so that nothing
+// keeps attributing traffic — or a healthy status — to an account that is no
+// longer signed in.
+func (s *Store) ClearActiveCredential(ctx context.Context) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		for _, key := range []string{RuntimeActiveCredential, RuntimeSessionStartedAt} {
+			if err := setRuntimeTx(ctx, tx, key, ""); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // MoveCredential shifts a credential one step earlier or later in the order.
 func (s *Store) MoveCredential(ctx context.Context, id int64, up bool) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
@@ -533,11 +710,14 @@ func (s *Store) TouchActive(ctx context.Context) error {
 		return nil
 	}
 	now := s.unix()
+	// The enabled check is what stops a credential the operator has just
+	// switched off from being re-marked "working" by the next probe, in the
+	// window before the session has actually been released upstream.
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE credentials
 		SET last_status = ?, last_error = NULL,
 			last_success_at = COALESCE(last_success_at, ?), updated_at = ?
-		WHERE id = ?`, StatusWorking, now, now, id)
+		WHERE id = ? AND enabled = 1 AND archived = 0`, StatusWorking, now, now, id)
 	return err
 }
 
@@ -552,9 +732,15 @@ func Cooldown(cred Credential, now time.Time, retry, transient time.Duration) ti
 	}
 	var penalty time.Duration
 	switch cred.LastStatus {
-	case StatusQuotaExceeded, StatusRejected:
+	case StatusQuotaExceeded, StatusRejected, StatusTimeExpired, StatusAccountLocked:
 		penalty = retry
 	case StatusNetworkError, StatusPortalError:
+		penalty = transient
+	case StatusSessionLimit:
+		// Somebody else's device holds the session. That is not a fault in the
+		// account and it can end at any moment, so wait the short penalty
+		// rather than the long one — but do wait, because retrying inside the
+		// same cycle would just collect the same refusal.
 		penalty = transient
 	default:
 		return 0

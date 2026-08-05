@@ -3,6 +3,7 @@ package captive
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -49,17 +50,57 @@ func (s *Sophos) Login(ctx context.Context, client *http.Client, username, passw
 		"username": {username},
 		"password": {password},
 		// A cache-busting nonce; the portal ignores stale-looking requests.
-		"a":           {strconv.FormatInt(time.Now().UnixMilli()*10, 10)},
+		"a":           {nonce()},
 		"producttype": {"0"},
 	}
 
+	body, result := s.post(ctx, client, "/login.xml", form)
+	if result != nil {
+		return *result
+	}
+	return Classify(body)
+}
+
+// Logout implements Driver.
+//
+// The opcode and the endpoint both differ from login — the portal's own page
+// posts mode=193 to logout.xml — and the request carries no password: the
+// gateway ends the session belonging to the source device, which is why this
+// works for the router's own session and cannot touch anybody else's.
+func (s *Sophos) Logout(ctx context.Context, client *http.Client, username string) error {
+	form := url.Values{
+		"mode":        {"193"}, // the vendor's opaque "log out" opcode
+		"username":    {username},
+		"a":           {nonce()},
+		"producttype": {"0"},
+	}
+
+	body, result := s.post(ctx, client, "/logout.xml", form)
+	if result != nil {
+		return errors.New(result.Message)
+	}
+
+	status, message := parsePortalXML(body)
+	// LOGIN is the vendor's name for "not signed in", which is exactly the
+	// state we asked for. An empty answer is the older firmware's way of
+	// saying the same thing.
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "login", "logout", "logged out", "":
+		return nil
+	}
+	return errors.New(fallback(message, status))
+}
+
+// post performs one form POST and returns the body, or a non-nil Result when
+// the exchange failed before a body could be classified.
+func (s *Sophos) post(ctx context.Context, client *http.Client, path string, form url.Values) (string, *Result) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		s.endpoint+"/login.xml", strings.NewReader(form.Encode()))
+		s.endpoint+path, strings.NewReader(form.Encode()))
 	if err != nil {
-		return Result{Outcome: OutcomeNetworkError, Message: err.Error()}
+		return "", &Result{Outcome: OutcomeNetworkError, Message: cleanError(err)}
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
@@ -67,14 +108,14 @@ func (s *Sophos) Login(ctx context.Context, client *http.Client, username, passw
 	if err != nil {
 		// The URL can embed the endpoint but never the password, since that
 		// travels in the body. Still, use only the error's own text.
-		return Result{Outcome: OutcomeNetworkError, Message: cleanError(err)}
+		return "", &Result{Outcome: OutcomeNetworkError, Message: cleanError(err)}
 	}
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusOK {
-		return Result{
+		return "", &Result{
 			Outcome: OutcomePortalError,
-			Message: fmt.Sprintf("portal returned HTTP %d", response.StatusCode),
+			Message: fmt.Sprintf("the portal answered HTTP %d", response.StatusCode),
 		}
 	}
 
@@ -82,33 +123,73 @@ func (s *Sophos) Login(ctx context.Context, client *http.Client, username, passw
 	// might answer with something enormous.
 	body, err := io.ReadAll(io.LimitReader(response.Body, 256*1024))
 	if err != nil {
-		return Result{Outcome: OutcomeNetworkError, Message: cleanError(err)}
+		return "", &Result{Outcome: OutcomeNetworkError, Message: cleanError(err)}
 	}
-	return Classify(string(body))
+	return string(body), nil
 }
 
-// quotaPhrases and rejectionPhrases are matched against the portal's message
-// only after its status field has been considered.
-var (
-	quotaPhrases = []string{
+// nonce is the cache-busting parameter the portal's own page sends.
+func nonce() string { return strconv.FormatInt(time.Now().UnixMilli()*10, 10) }
+
+// verdicts maps the portal's wording onto outcomes, in priority order.
+//
+// Every phrase here was either observed in this deployment's event log or is
+// a documented sibling from the same vendor string table. The vendor is not
+// consistent about tense or punctuation between firmware versions, so the
+// phrases are deliberately the shortest fragment that stays unambiguous —
+// "data transfer has been exceeded" rather than the full sentence, because
+// the trailing "Please contact the administrator" is not always there.
+//
+// Order matters where two tables could both match: an account that is out of
+// data and also signed in elsewhere should read as the thing the operator can
+// act on.
+var verdicts = []struct {
+	outcome Outcome
+	phrases []string
+}{
+	{OutcomeSessionLimit, []string{
+		// Observed: "Login failed. You have reached the maximum login limit."
+		"maximum login limit",
+		"maximum concurrent",
+		"already logged in",
+		"login limit reached",
+		"maximum number of user",
+	}},
+	{OutcomeQuotaExceeded, []string{
+		"data transfer has been exceeded", // observed
+		"data transfer limit has been exceeded",
+		"transfer limit has been exceeded",
 		"quota exceeded",
 		"quota has been exceeded",
-		"transfer limit has been exceeded",
 		"limit exceeded",
-		"data transfer limit has been exceeded",
-	}
-	rejectionPhrases = []string{
+	}},
+	{OutcomeTimeExpired, []string{
+		"periodic time over", // observed
+		"your time is over",
+		"time limit has been exceeded",
+		"surfing time",
+		"validity has expired",
+	}},
+	{OutcomeAccountLocked, []string{
+		"account has been disabled",
+		"account is disabled",
+		"account has expired",
+		"account is locked",
+		"user is inactive",
+	}},
+	{OutcomeRejected, []string{
 		"invalid",
 		"incorrect",
 		"authentication failed",
 		"could not be authenticated",
 		"wrong username",
-	}
-	// acceptedStatuses are the status values that mean a session was granted.
-	acceptedStatuses = map[string]bool{
-		"live": true, "success": true, "ok": true,
-	}
-)
+	}},
+}
+
+// acceptedStatuses are the status values that mean a session was granted.
+var acceptedStatuses = map[string]bool{
+	"live": true, "success": true, "ok": true,
+}
 
 // Classify turns a portal response body into an outcome.
 //
@@ -125,14 +206,11 @@ func Classify(body string) Result {
 	}
 
 	combined := strings.ToLower(status + " " + message)
-	for _, phrase := range quotaPhrases {
-		if strings.Contains(combined, phrase) {
-			return Result{Outcome: OutcomeQuotaExceeded, Message: fallback(message, status)}
-		}
-	}
-	for _, phrase := range rejectionPhrases {
-		if strings.Contains(combined, phrase) {
-			return Result{Outcome: OutcomeRejected, Message: fallback(message, status)}
+	for _, verdict := range verdicts {
+		for _, phrase := range verdict.phrases {
+			if strings.Contains(combined, phrase) {
+				return Result{Outcome: verdict.outcome, Message: fallback(message, status)}
+			}
 		}
 	}
 	return Result{
@@ -243,6 +321,28 @@ func fallback(message, status string) string {
 
 // cleanError renders a transport error without letting a multi-line or
 // oversized message into the audit log.
+//
+// Go's transport errors name the URL, the transport and the syscall — true,
+// but three layers deeper than the question the operator is asking, which is
+// whether the gateway is reachable. Recognised causes are restated in plain
+// words; anything unrecognised is passed through, because a message nobody
+// anticipated is still better than a message nobody wrote.
 func cleanError(err error) string {
-	return collapse(err.Error(), 300)
+	text := collapse(err.Error(), 300)
+	lower := strings.ToLower(text)
+	for _, known := range []struct{ needle, plain string }{
+		{"network is unreachable", "the campus network is unreachable from the uplink"},
+		{"no route to host", "there is no route to the campus gateway"},
+		{"connection refused", "the campus gateway refused the connection"},
+		{"connection reset", "the campus gateway reset the connection"},
+		{"no such host", "the campus gateway's name could not be resolved"},
+		{"i/o timeout", "the campus gateway did not answer in time"},
+		{"context deadline exceeded", "the campus gateway did not answer in time"},
+		{"tls handshake", "the campus gateway's TLS handshake failed"},
+	} {
+		if strings.Contains(lower, known.needle) {
+			return known.plain
+		}
+	}
+	return text
 }

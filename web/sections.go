@@ -62,10 +62,12 @@ var sectionFloor = map[string]time.Duration{
 // — Events.svelte calls api.events(400) directly — so on those views the
 // stream carries nothing but the identity the sidebar shows.
 var viewSections = map[string][]string{
-	"overview":    {secRouter, secHealth, secHistory, secRates, secUsage, secUplink, secClients, secEvents, secSystem},
-	"clients":     {secRouter, secRates, secUsage, secClients},
-	"uplink":      {secRouter, secHistory, secUplink, secLinks},
-	"credentials": {secRouter, secCredentials, secRuntime},
+	"overview": {secRouter, secHealth, secHistory, secRates, secUsage, secUplink, secClients, secEvents, secSystem},
+	"clients":  {secRouter, secRates, secUsage, secClients},
+	"uplink":   {secRouter, secHistory, secUplink, secLinks},
+	// Credentials shows the live session state alongside the rotation, and each
+	// account's own recent history, so it needs more than the list itself.
+	"credentials": {secRouter, secCredentials, secRuntime, secHealth, secEvents},
 	"control":     {secRouter, secHealth, secServices, secSystem},
 	"usage":       {secRouter},
 	"events":      {secRouter},

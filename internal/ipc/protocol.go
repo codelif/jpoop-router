@@ -102,11 +102,14 @@ const (
 	MethodSessions = "sessions"
 	MethodScan     = "uplink.scan"
 
-	MethodSaveCredential    = "credential.save"
-	MethodToggleCredential  = "credential.toggle"
-	MethodArchiveCredential = "credential.archive"
-	MethodMoveCredential    = "credential.move"
-	MethodPreferCredential  = "credential.prefer"
+	MethodSaveCredential      = "credential.save"
+	MethodToggleCredential    = "credential.toggle"
+	MethodArchiveCredential   = "credential.archive"
+	MethodMoveCredential      = "credential.move"
+	MethodReorderCredentials  = "credential.reorder"
+	MethodPreferCredential    = "credential.prefer"
+	MethodArchivedCredentials = "credential.archived"
+	MethodRestoreCredential   = "credential.restore"
 
 	MethodSetEgressMode = "egress.mode"
 	MethodRestartTunnel = "egress.restart"
@@ -173,18 +176,22 @@ var registry = map[string]Access{
 	MethodSessions: AccessRead,
 	MethodScan:     AccessRead,
 
-	MethodSaveCredential:    AccessMutate,
-	MethodToggleCredential:  AccessMutate,
-	MethodArchiveCredential: AccessMutate,
-	MethodMoveCredential:    AccessMutate,
-	MethodPreferCredential:  AccessMutate,
-	MethodSetEgressMode:     AccessMutate,
-	MethodRestartTunnel:     AccessMutate,
-	MethodRunHealth:         AccessMutate,
-	MethodCaptiveLogin:      AccessMutate,
-	MethodSelectUplink:      AccessMutate,
-	MethodLabelClient:       AccessMutate,
-	MethodBlockClient:       AccessMutate,
+	MethodArchivedCredentials: AccessRead,
+
+	MethodSaveCredential:     AccessMutate,
+	MethodToggleCredential:   AccessMutate,
+	MethodArchiveCredential:  AccessMutate,
+	MethodMoveCredential:     AccessMutate,
+	MethodReorderCredentials: AccessMutate,
+	MethodPreferCredential:   AccessMutate,
+	MethodRestoreCredential:  AccessMutate,
+	MethodSetEgressMode:      AccessMutate,
+	MethodRestartTunnel:      AccessMutate,
+	MethodRunHealth:          AccessMutate,
+	MethodCaptiveLogin:       AccessMutate,
+	MethodSelectUplink:       AccessMutate,
+	MethodLabelClient:        AccessMutate,
+	MethodBlockClient:        AccessMutate,
 
 	// Authentication methods are mutating because they issue and revoke
 	// sessions and rewrite the stored password.

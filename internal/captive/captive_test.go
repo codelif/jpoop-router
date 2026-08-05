@@ -84,6 +84,44 @@ func TestClassify(t *testing.T) {
 			wantOutcome: OutcomePortalError,
 			wantMessage: "Please wait",
 		},
+
+		// The four cases below are the exact strings this deployment's gateway
+		// has produced, copied out of the router's own event log. Every one of
+		// them used to fall through to portal_error, which is why the console
+		// could only ever say "portal error" about a perfectly diagnosable
+		// account. They are the regression tests that matter.
+		{
+			name: "the gateway's own out-of-data wording is quota, not a portal error",
+			body: `<requestresponse>
+				<status><![CDATA[LOGIN]]></status>
+				<message><![CDATA[Your data transfer has been exceeded, Please contact the administrator]]></message>
+			</requestresponse>`,
+			wantOutcome: OutcomeQuotaExceeded,
+			wantMessage: "Your data transfer has been exceeded, Please contact the administrator",
+		},
+		{
+			name: "the gateway's own concurrent-session wording is a session limit",
+			body: `<requestresponse>
+				<status><![CDATA[LOGIN]]></status>
+				<message><![CDATA[Login failed. You have reached the maximum login limit.]]></message>
+			</requestresponse>`,
+			wantOutcome: OutcomeSessionLimit,
+			wantMessage: "Login failed. You have reached the maximum login limit.",
+		},
+		{
+			name: "the gateway's own time wording is an expired allowance",
+			body: `<requestresponse>
+				<status><![CDATA[LOGIN]]></status>
+				<message><![CDATA[Periodic time over]]></message>
+			</requestresponse>`,
+			wantOutcome: OutcomeTimeExpired,
+			wantMessage: "Periodic time over",
+		},
+		{
+			name:        "a disabled account is not a wrong password",
+			body:        `<r><status>LOGIN</status><message>Your account has been disabled. Please contact the administrator</message></r>`,
+			wantOutcome: OutcomeAccountLocked,
+		},
 	}
 
 	for _, tt := range tests {
@@ -109,13 +147,94 @@ func TestOutcomeTerminal(t *testing.T) {
 	for outcome, want := range map[Outcome]bool{
 		OutcomeRejected:      true,
 		OutcomeQuotaExceeded: true,
+		OutcomeTimeExpired:   true,
+		OutcomeAccountLocked: true,
 		OutcomeNetworkError:  false,
 		OutcomePortalError:   false,
 		OutcomeAccepted:      false,
+		// An account signed in on another device is not a verdict on the
+		// account: it will work again the moment that device signs out.
+		OutcomeSessionLimit: false,
 	} {
 		if got := outcome.Terminal(); got != want {
 			t.Errorf("%s.Terminal() = %v, want %v", outcome, got, want)
 		}
+	}
+}
+
+func TestExplainCoversEveryOutcome(t *testing.T) {
+	// The console leads with this phrase, so an outcome with no phrase of its
+	// own would silently read as a generic portal error.
+	for _, outcome := range []Outcome{
+		OutcomeAccepted, OutcomeRejected, OutcomeQuotaExceeded, OutcomeTimeExpired,
+		OutcomeSessionLimit, OutcomeAccountLocked, OutcomeNetworkError,
+	} {
+		if got := Explain(outcome); got == "" || got == Explain(OutcomePortalError) {
+			t.Errorf("Explain(%s) = %q, want a phrase of its own", outcome, got)
+		}
+	}
+}
+
+func TestSophosLogoutPostsExpectedForm(t *testing.T) {
+	var got struct{ mode, username, path, password string }
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		got.mode = r.PostForm.Get("mode")
+		got.username = r.PostForm.Get("username")
+		got.password = r.PostForm.Get("password")
+		got.path = r.URL.Path
+		w.Write([]byte(`<requestresponse><status><![CDATA[LOGIN]]></status>` +
+			`<message><![CDATA[You have successfully logged off]]></message></requestresponse>`))
+	}))
+	defer server.Close()
+
+	driver, err := NewSophos(config.CaptiveConfig{Endpoint: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := driver.Logout(t.Context(), Client(5*time.Second), "2401030232"); err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+
+	// The portal's own page posts the logout opcode to a different endpoint
+	// than the login one, and without a password.
+	if got.path != "/logout.xml" {
+		t.Errorf("path = %q, want /logout.xml", got.path)
+	}
+	if got.mode != "193" {
+		t.Errorf("mode = %q, want 193", got.mode)
+	}
+	if got.username != "2401030232" {
+		t.Errorf("username = %q", got.username)
+	}
+	if got.password != "" {
+		t.Errorf("password = %q, want it never to be sent on logout", got.password)
+	}
+}
+
+func TestSophosLogoutReportsRefusal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`<r><status>LIVE</status><message>Session still active</message></r>`))
+	}))
+	defer server.Close()
+
+	driver, _ := NewSophos(config.CaptiveConfig{Endpoint: server.URL})
+	err := driver.Logout(t.Context(), Client(5*time.Second), "user")
+	if err == nil {
+		t.Fatal("a portal that kept the session up must report an error")
+	}
+	if !strings.Contains(err.Error(), "Session still active") {
+		t.Errorf("error = %q, want the portal's own wording", err)
+	}
+}
+
+func TestTransportErrorsAreReadable(t *testing.T) {
+	// Go's transport errors name the URL, the transport and the syscall. The
+	// operator is asking a simpler question than that.
+	driver, _ := NewSophos(config.CaptiveConfig{Endpoint: "http://127.0.0.1:1"})
+	result := driver.Login(t.Context(), Client(2*time.Second), "user", "pass")
+	if strings.Contains(result.Message, "dial tcp") || strings.Contains(result.Message, "Post \"") {
+		t.Errorf("message = %q, want it not to leak Go's transport wording", result.Message)
 	}
 }
 

@@ -207,7 +207,11 @@ func (d *Daemon) snapshot(ctx context.Context, params SnapshotParams) (*Snapshot
 		func() map[string]ServiceState { return d.serviceStates(ctx) })
 
 	credentials, err := cachedQuery(&cache.credentials, now, ttlCredentials, params.Cached,
-		func() ([]store.Credential, error) { return d.store.Credentials(ctx) })
+		func() ([]store.Credential, error) {
+			credentials, err := d.store.Credentials(ctx)
+			d.markCooldowns(credentials)
+			return credentials, err
+		})
 	if err != nil {
 		return nil, err
 	}

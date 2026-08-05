@@ -241,6 +241,15 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request, _ sessio
 	s.proxyRead(w, r, ipc.MethodSessions, nil)
 }
 
+// handleArchivedCredentials lists retired credentials.
+//
+// Deliberately not part of the snapshot: this is a drawer the operator opens
+// occasionally, and every section in the snapshot is paid for on every stream
+// frame by every open console.
+func (s *Server) handleArchivedCredentials(w http.ResponseWriter, r *http.Request, _ session) {
+	s.proxyRead(w, r, ipc.MethodArchivedCredentials, nil)
+}
+
 // handleFirmwareStatus reports installed firmware and any pending change.
 //
 // Read-only. The operations themselves — apply, confirm, revert — remain on
@@ -368,6 +377,16 @@ func (s *Server) handleMoveCredential(w http.ResponseWriter, r *http.Request, _ 
 	s.proxyWrite(w, r, ipc.MethodMoveCredential, body)
 }
 
+func (s *Server) handleReorderCredentials(w http.ResponseWriter, r *http.Request, _ session) {
+	var body struct {
+		IDs []int64 `json:"ids"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.proxyWrite(w, r, ipc.MethodReorderCredentials, body)
+}
+
 func (s *Server) handlePreferCredential(w http.ResponseWriter, r *http.Request, _ session) {
 	var body struct {
 		ID int64 `json:"id"`
@@ -376,6 +395,16 @@ func (s *Server) handlePreferCredential(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	s.proxyWrite(w, r, ipc.MethodPreferCredential, body)
+}
+
+func (s *Server) handleRestoreCredential(w http.ResponseWriter, r *http.Request, _ session) {
+	var body struct {
+		ID int64 `json:"id"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.proxyWrite(w, r, ipc.MethodRestoreCredential, body)
 }
 
 func (s *Server) handleSetEgressMode(w http.ResponseWriter, r *http.Request, _ session) {

@@ -411,6 +411,19 @@ func (s *Supervisor) attemptLogin(ctx context.Context) bool {
 		}
 		s.store.AddEvent(ctx, level, "credentials",
 			candidate.Username+": "+result.Message, candidate.ID, "")
+
+		// A transport failure is not a verdict on this account — the gateway
+		// is unreachable for every account. Walking the rest of the list would
+		// mark a dozen healthy credentials as failed and put all of them into
+		// cooldown, so the next cycle has nothing left to try. Stop here and
+		// let the caller's backoff handle it.
+		if result.Outcome == captive.OutcomeNetworkError {
+			s.log.Warn("the campus gateway is unreachable; not trying further credentials",
+				"error", result.Message)
+			s.store.AddEvent(ctx, store.LevelError, "captive",
+				"The campus gateway is unreachable: "+result.Message, 0, "")
+			return false
+		}
 	}
 
 	if skipped == len(candidates) {
@@ -422,6 +435,49 @@ func (s *Supervisor) attemptLogin(ctx context.Context) bool {
 	s.store.AddEvent(ctx, store.LevelError, "captive",
 		"Captive login failed for all enabled credentials", 0, "")
 	return false
+}
+
+// ReleaseSession signs the given credential out of the captive portal.
+//
+// This exists so that an account can be freed for use somewhere else: the
+// gateway grants one session per account, and until this router gives its
+// session up, signing in on a phone across campus is refused. Only the device
+// that opened a session can end it, so this works precisely because the router
+// is the one holding it.
+//
+// The runtime pointers are cleared whatever the portal says. A gateway that
+// will not take the logout is worth reporting, but the operator has already
+// decided this account is not ours to hold, and leaving the router believing
+// it still owns a session it has disowned is worse than a stale session
+// upstream — which the portal will time out on its own anyway.
+func (s *Supervisor) ReleaseSession(ctx context.Context, id int64) error {
+	cred, err := s.store.Credential(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	client := captive.Client(s.cfg.Captive.LoginTimeout.Or(15 * time.Second))
+	logoutErr := s.captive.Logout(ctx, client, cred.Username)
+
+	if clearErr := s.store.ClearActiveCredential(ctx); clearErr != nil {
+		s.log.Error("clearing the active credential", "error", clearErr)
+	}
+
+	if logoutErr != nil {
+		s.log.Warn("the portal did not confirm the sign-out",
+			"credential", cred.Username, "error", logoutErr)
+		s.store.AddEvent(ctx, store.LevelWarning, "captive",
+			"The portal did not confirm signing "+cred.Username+" out: "+logoutErr.Error(),
+			id, "")
+	} else {
+		s.store.AddEvent(ctx, store.LevelInfo, "captive",
+			"Signed "+cred.Username+" out of the campus portal", id, "")
+	}
+
+	// The router has just given up its own internet access. Take the next
+	// credential immediately rather than waiting out the probe interval.
+	s.Trigger()
+	return logoutErr
 }
 
 // confirmOnline re-probes a few times after a reported login success.
@@ -727,11 +783,20 @@ func outcomeToStatus(outcome captive.Outcome) string {
 	switch outcome {
 	case captive.OutcomeQuotaExceeded:
 		return store.StatusQuotaExceeded
+	case captive.OutcomeTimeExpired:
+		return store.StatusTimeExpired
+	case captive.OutcomeSessionLimit:
+		return store.StatusSessionLimit
+	case captive.OutcomeAccountLocked:
+		return store.StatusAccountLocked
 	case captive.OutcomeRejected:
 		return store.StatusRejected
 	case captive.OutcomeNetworkError:
 		return store.StatusNetworkError
 	default:
+		// Genuinely unclassifiable: the portal answered with something no
+		// phrase in the driver recognises. Worth an operator's attention,
+		// which is exactly why everything else above has been taken out of it.
 		return store.StatusPortalError
 	}
 }

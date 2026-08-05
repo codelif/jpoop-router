@@ -128,20 +128,9 @@ export function signalQuality(dbm) {
   return { label: 'very weak', status: 'critical' };
 }
 
-/** Maps a credential's last portal verdict to a display label and status. */
-export function credentialStatus(status) {
-  switch (status) {
-    case 'working':
-      return { label: 'working', status: 'good' };
-    case 'quota_exceeded':
-      return { label: 'quota spent', status: 'warning' };
-    case 'rejected':
-      return { label: 'rejected', status: 'critical' };
-    case 'network_error':
-      return { label: 'unreachable', status: 'serious' };
-    case 'portal_error':
-      return { label: 'portal error', status: 'serious' };
-    default:
-      return { label: 'untried', status: 'muted' };
-  }
-}
+/*
+ * A credential's own vocabulary — what the gateway's verdicts mean, which
+ * account is next, how long one is cooling — lives in ./credentials.js. It is
+ * the router's rotation logic mirrored, not formatting, and it grew past the
+ * one function that used to sit here.
+ */

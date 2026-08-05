@@ -49,6 +49,11 @@
 
   --good: oklch(0.79 0.13 190);
   --warning: oklch(0.79 0.14 72);
+  /* Between warning and critical: something is wrong upstream rather than with
+     this router. status.svelte has always drawn this dot; until now the token
+     did not exist, so it fell back to muted grey and every "serious" state was
+     rendered as if it were unremarkable. */
+  --serious: oklch(0.73 0.16 42);
   --critical: oklch(0.68 0.19 22);
 
   /* shadcn's contract, mapped onto the instrument. The vendored primitives
@@ -115,6 +120,7 @@
 
   --good: oklch(0.53 0.12 190);
   --warning: oklch(0.60 0.13 62);
+  --serious: oklch(0.57 0.16 40);
   --critical: oklch(0.55 0.20 25);
 
   --primary: oklch(0.26 0.014 250);
@@ -174,6 +180,7 @@
   --color-exposed: var(--exposed);
   --color-good: var(--good);
   --color-warning: var(--warning);
+  --color-serious: var(--serious);
   --color-critical: var(--critical);
 
   --font-sans: 'IBM Plex Sans Variable', ui-sans-serif, system-ui, sans-serif;
@@ -352,6 +359,33 @@
 [data-slot='dropdown-menu-content'],
 [data-slot='command-dialog-content'] {
   border-radius: var(--radius);
+}
+
+/*
+ * The switch, which arrives from the registry unable to show its own state.
+ *
+ * The vendored component styles `data-checked:` and `data-unchecked:` variants,
+ * but bits-ui reports the state as `data-state="checked|unchecked"` — an
+ * attribute those variants never match. The result is a transparent track and a
+ * thumb that does not travel: a toggle that looks identical on and off. Colour
+ * and movement belong here anyway, with the rest of the registry, where a
+ * re-vendor cannot quietly undo them.
+ */
+[data-slot='switch'] {
+  background: var(--input);
+}
+
+[data-slot='switch'][data-state='checked'] {
+  background: var(--primary);
+}
+
+[data-slot='switch-thumb'] {
+  background: var(--ground);
+  transform: translateX(0);
+}
+
+[data-slot='switch'][data-state='checked'] [data-slot='switch-thumb'] {
+  transform: translateX(calc(100% - 2px));
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -36,10 +36,13 @@ export const api = {
   backups: () => request('GET', '/api/backups'),
   fileserver: () => request('GET', '/api/fileserver'),
 
+  archivedCredentials: () => request('GET', '/api/credentials/archived'),
   saveCredential: (credential) => request('POST', '/api/credentials', credential),
   toggleCredential: (id, enabled) => request('POST', '/api/credentials/toggle', { id, enabled }),
   archiveCredential: (id) => request('POST', '/api/credentials/archive', { id }),
+  restoreCredential: (id) => request('POST', '/api/credentials/restore', { id }),
   moveCredential: (id, direction) => request('POST', '/api/credentials/move', { id, direction }),
+  reorderCredentials: (ids) => request('POST', '/api/credentials/reorder', { ids }),
   preferCredential: (id) => request('POST', '/api/credentials/prefer', { id }),
 
   setEgressMode: (mode) => request('POST', '/api/egress/mode', { mode }),

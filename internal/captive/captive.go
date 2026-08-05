@@ -28,8 +28,19 @@ const (
 	OutcomeAccepted Outcome = "accepted"
 	// OutcomeRejected means the credentials were refused.
 	OutcomeRejected Outcome = "rejected"
-	// OutcomeQuotaExceeded means the account is out of allowance.
+	// OutcomeQuotaExceeded means the account is out of data allowance.
 	OutcomeQuotaExceeded Outcome = "quota_exceeded"
+	// OutcomeTimeExpired means the account's time allowance is spent. The
+	// gateway keeps this separate from the data allowance and so do we: one
+	// resets on the billing cycle, the other on the clock.
+	OutcomeTimeExpired Outcome = "time_expired"
+	// OutcomeSessionLimit means the account is signed in on another device and
+	// the portal will not grant a second session. Nothing is wrong with the
+	// account, and the router cannot fix it: the gateway binds a session to
+	// the MAC that opened it, so only that device can sign it out.
+	OutcomeSessionLimit Outcome = "session_limit"
+	// OutcomeAccountLocked means the account is disabled or expired upstream.
+	OutcomeAccountLocked Outcome = "account_locked"
 	// OutcomePortalError means the portal answered, but not intelligibly.
 	OutcomePortalError Outcome = "portal_error"
 	// OutcomeNetworkError means the portal could not be reached at all.
@@ -40,7 +51,38 @@ const (
 // rather than a transient condition. Terminal outcomes should move on to the
 // next credential; non-terminal ones are worth retrying with the same one.
 func (o Outcome) Terminal() bool {
-	return o == OutcomeRejected || o == OutcomeQuotaExceeded
+	switch o {
+	case OutcomeRejected, OutcomeQuotaExceeded, OutcomeTimeExpired, OutcomeAccountLocked:
+		return true
+	default:
+		return false
+	}
+}
+
+// Explain renders an outcome as the short, stable phrase the console shows.
+//
+// The portal's own wording is kept alongside it as detail, but it is not fit
+// to lead with: it is vendor English written for a student staring at a login
+// page, not for an operator scanning a list of twelve accounts.
+func Explain(outcome Outcome) string {
+	switch outcome {
+	case OutcomeAccepted:
+		return "signed in"
+	case OutcomeRejected:
+		return "wrong password"
+	case OutcomeQuotaExceeded:
+		return "out of data"
+	case OutcomeTimeExpired:
+		return "out of time"
+	case OutcomeSessionLimit:
+		return "in use elsewhere"
+	case OutcomeAccountLocked:
+		return "account locked"
+	case OutcomeNetworkError:
+		return "gateway unreachable"
+	default:
+		return "portal error"
+	}
 }
 
 // Result is a driver's verdict on one login attempt.
@@ -58,6 +100,12 @@ type Driver interface {
 	// Login attempts to authenticate. It must not return an error for a
 	// refused login: that is a Result, not a failure.
 	Login(ctx context.Context, client *http.Client, username, password string) Result
+	// Logout ends the session this router holds for the account.
+	//
+	// Only the device that opened a session can end it, so this is meaningful
+	// exactly when the router itself is the one signed in. An error means the
+	// portal was not persuaded; the caller decides whether that is fatal.
+	Logout(ctx context.Context, client *http.Client, username string) error
 }
 
 // New builds the driver named by the configuration.
@@ -84,6 +132,9 @@ func (NoneDriver) Name() string { return "none" }
 func (NoneDriver) Login(context.Context, *http.Client, string, string) Result {
 	return Result{Outcome: OutcomeAccepted, Message: "no captive portal is configured"}
 }
+
+// Logout implements Driver. There is no session to end.
+func (NoneDriver) Logout(context.Context, *http.Client, string) error { return nil }
 
 // Client builds an HTTP client for portal and probe traffic.
 //

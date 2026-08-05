@@ -86,10 +86,13 @@ func (s *Server) routes(version string) (http.Handler, error) {
 	mux.Handle("POST /api/totp/confirm", s.authenticated(s.handleTOTPConfirm))
 	mux.Handle("POST /api/totp/disable", s.authenticated(s.handleTOTPDisable))
 
+	mux.Handle("GET /api/credentials/archived", s.authenticated(s.handleArchivedCredentials))
 	mux.Handle("POST /api/credentials", s.authenticated(s.handleSaveCredential))
 	mux.Handle("POST /api/credentials/toggle", s.authenticated(s.handleToggleCredential))
 	mux.Handle("POST /api/credentials/archive", s.authenticated(s.handleArchiveCredential))
+	mux.Handle("POST /api/credentials/restore", s.authenticated(s.handleRestoreCredential))
 	mux.Handle("POST /api/credentials/move", s.authenticated(s.handleMoveCredential))
+	mux.Handle("POST /api/credentials/reorder", s.authenticated(s.handleReorderCredentials))
 	mux.Handle("POST /api/credentials/prefer", s.authenticated(s.handlePreferCredential))
 
 	mux.Handle("POST /api/egress/mode", s.authenticated(s.handleSetEgressMode))
