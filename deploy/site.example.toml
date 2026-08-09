@@ -102,9 +102,20 @@ secret_ref  = "xray.uuid"
 # Resolved through the tunnel, so client DNS cannot leak to the campus resolver.
 upstream_dns = "1.1.1.1"
 
-# Reject UDP/443 so browsers fall back to TCP, which the transparent proxy can
-# actually carry. Without this, QUIC silently bypasses the tunnel.
-block_quic = true
+# Carry client UDP through the tunnel instead of refusing it. Without this,
+# anything that needs UDP — voice chat, most games, WireGuard — fails on this
+# network, and Discord in particular reports "No Route".
+#
+# The health check is TCP only, so a UDP path that breaks is invisible to it
+# and will never fail the router open. Clearing this is the way back.
+tunnel_udp = true
+
+# Reject UDP/443 so browsers fall back to TCP. With tunnel_udp set the proxy
+# can carry QUIC perfectly well, so this is now a choice rather than a
+# necessity: leaving it on costs every QUIC connection a fallback round trip,
+# turning it off means each connection becomes its own stream to the tunnel
+# server, and a browser opens many.
+block_quic = false
 
 failure_threshold = 2
 check_interval    = "30s"

@@ -565,6 +565,21 @@ func (s *Supervisor) ensureTunnel(ctx context.Context) {
 		return
 	}
 
+	// A check that answered through the tunnel without naming an address
+	// proves the tunnel is carrying traffic — see egress.Probe.Inconclusive.
+	// It leaves the egress address unconfirmed, so it cannot count as health
+	// either: the failure counter is left exactly where it was, and the next
+	// cycle decides. Counting it as a failure is what fails a working router
+	// open the moment its check endpoint starts rate-limiting.
+	if probe.Inconclusive {
+		s.mu.Lock()
+		s.state.LastError = probe.Err.Error()
+		s.mu.Unlock()
+		s.log.Warn("tunnel check did not report an address; tunnel carried the "+
+			"request, so interception stays", "error", probe.Err)
+		return
+	}
+
 	// A single failed probe is not enough: a transient packet loss on a
 	// campus link is common, and tearing down the tunnel on every blip would
 	// flap the whole network.

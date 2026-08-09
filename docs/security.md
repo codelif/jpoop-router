@@ -242,39 +242,61 @@ is thin protection for a device that routes other people's traffic.
 totp = true
 ```
 
-### Client UDP is refused, not tunnelled
+### Client UDP is tunnelled, when `tunnel_udp` is set
 
-Only DNS survives, and only because it takes a different path — a redirect to
-the tunnel's own resolver rather than transparent interception.
+This section previously stated that UDP transparent proxying "does not deliver
+on this kernel", and that a wildcard-bound `IP_TRANSPARENT` listener received
+nothing. That is wrong, and the record is worth keeping straight because the
+conclusion cost the network every UDP application it had.
 
-UDP transparent proxying does not deliver on this kernel. The rule matches and
-counts, the mark is set, the packet routes locally and reaches the input hook,
-and no socket ever receives it. This is not the proxy's doing: a minimal
-listener with `IP_TRANSPARENT` bound to a wildcard address, with reverse-path
-filtering disabled, gets nothing either — while TCP through the identical
-nftables statement works.
+Measured on the router, with a socket bound to the router's *own* address —
+not a wildcard — and a client sending to a foreign destination:
 
-Given that, three options were available and two are worse:
+```
+RECEIVED from 192.168.50.179:49270 -> original destination 8.8.8.8:12399
+```
 
-- **Attempt it anyway.** The packets vanish and applications wait out their own
-  timeouts with no indication why. This is what the previous implementation
-  did, and it is why UDP appeared to work while never working.
-- **Let it past.** Client UDP would leave in the clear across a WEP segment,
-  which is precisely what the tunnel exists to prevent.
-- **Refuse it**, as QUIC already is, so the failure is immediate and visible.
+Three datagrams sent, three delivered, with the destination the client aimed
+at intact in `IP_RECVORIGDSTADDR`, which is the part a transparent proxy
+actually needs. What the original attempt was missing is not recorded. What
+matters is that the wildcard bind it concluded was necessary is not — so the
+proxy port stays bound to the LAN address and is never exposed to the uplink.
 
-The cost is real: VoIP, games, and WireGuard from LAN clients do not work while
-tunnelling. `routerctl egress direct` restores them, at the price of the
-tunnel. Fixing this properly means either finding why the kernel drops the
-delivery or moving UDP to a conntrack-based redirect, and neither should be
-guessed at on a live gateway.
+With `tunnel_udp` set, client UDP is tproxied to the same inbound as TCP and
+leaves through the tunnel:
 
-### QUIC is rejected, not tunnelled
+```
+from 192.168.50.179:52287 accepted udp:104.29.138.187:19325 [tproxy-in -> tunnel]
+```
 
-The transparent proxy cannot carry QUIC, so UDP/443 is rejected with an ICMP
-port-unreachable. Browsers fall back to TCP immediately rather than stalling.
-Without this rule QUIC would silently bypass the tunnel entirely — which is
-worse than a small latency cost on the first connection.
+That is a voice call being carried. Broadcast and multicast are returned before
+interception: they are local by definition, and handing mDNS or SSDP to a
+tunnel publishes the shape of the LAN for nothing.
+
+A warning about verifying this, learned the hard way: the acceptance lines are
+sparse, and a `journalctl --since -2min | grep tproxy-in` that happens to fall
+between calls shows nothing at all. That reads exactly like a black hole and is
+not one. Check the rule counter and a wide log window together before
+concluding that UDP is not being carried.
+
+Clearing `tunnel_udp` restores the previous behaviour — an explicit ICMP
+port-unreachable, so applications fail fast and visibly rather than hanging.
+That remains the right failure if UDP ever cannot be carried, and it is the
+rollback if the path breaks: the health check is TCP over the SOCKS inbound, so
+a broken UDP path is invisible to it and will never fail the router open.
+
+### QUIC is a choice, not a limitation
+
+`block_quic` rejects UDP/443 with an ICMP port-unreachable — measured at about
+two milliseconds on this router, so browsers fall back to TCP immediately
+rather than stalling.
+
+It is no longer about capability. With `tunnel_udp` the proxy carries QUIC
+perfectly well. The trade is that multiplexing is disabled on the outbound, so
+each QUIC connection becomes its own stream to the tunnel server and a browser
+opens many; blocking it spends one fallback round trip per connection instead.
+When both settings are on, blocking wins — the QUIC rule is matched first, or
+the setting would read as enabled and do nothing.
 
 ### Fail-open is a deliberate confidentiality trade
 

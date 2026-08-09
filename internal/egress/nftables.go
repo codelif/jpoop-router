@@ -124,11 +124,11 @@ func RenderRuleset(cfg *config.Config, tunnelling bool, blocked, exits []string)
 		b.WriteString("  }\n")
 	}
 
-	// The transparent-proxy port is bound on every interface, because the
-	// kernel will not deliver tproxied UDP to a socket bound to one address.
-	// That includes the uplink, where it would be an open proxy for anyone on
-	// the campus segment — so direct access to it is dropped from everywhere
-	// except the LAN.
+	// The transparent-proxy port is bound on the router's own address, so it
+	// is not reachable from the uplink to begin with. These drops are the
+	// second line: they cost nothing, they survive somebody widening the bind
+	// later, and an open proxy on a campus segment is not a mistake worth
+	// leaving to a single line in another package.
 	//
 	// This does not touch intercepted traffic. A tproxied packet keeps its
 	// original destination — that is what makes it transparent — so it never
@@ -222,9 +222,15 @@ func RenderRuleset(cfg *config.Config, tunnelling bool, blocked, exits []string)
 		b.WriteString("    ip daddr @bypass counter return\n")
 
 		if xray.BlockQUIC {
-			// The transparent proxy cannot carry QUIC. Rejecting it — rather
-			// than dropping — makes browsers fall back to TCP immediately
-			// instead of stalling for a timeout on every connection.
+			// Rejecting rather than dropping makes browsers fall back to TCP
+			// immediately instead of stalling for a timeout on every
+			// connection. Measured on this router, the ICMP comes back in
+			// about two milliseconds.
+			//
+			// This is no longer about capability — with TunnelUDP the proxy
+			// carries QUIC perfectly well — so it stays ahead of the UDP rule
+			// below deliberately: when both are set, blocking wins, or the
+			// setting would be a lie.
 			b.WriteString("    udp dport 443 counter reject with icmp type port-unreachable\n")
 		}
 
@@ -232,26 +238,39 @@ func RenderRuleset(cfg *config.Config, tunnelling bool, blocked, exits []string)
 			"    meta l4proto tcp counter tproxy ip to %s:%d meta mark set 0x%x accept\n",
 			routerIP, xray.TProxyPort, xray.FWMark)
 
-		// Client UDP is rejected, not tproxied, and not let out either.
-		//
-		// UDP tproxy does not deliver on this kernel. The rule matches, the
-		// mark is set, the packet routes locally and reaches the input hook —
-		// and then no socket ever receives it. That is not the proxy's doing:
-		// a minimal listener with IP_TRANSPARENT bound to a wildcard address,
-		// with reverse-path filtering disabled, gets nothing either, while
-		// TCP through the identical statement works.
-		//
-		// Attempting it anyway is the worst option: the packets vanish, and
-		// an application waits out its own timeout with no indication why.
-		// Letting them past would be worse still — client UDP would leave in
-		// the clear across a WEP segment, which is the exact thing the tunnel
-		// exists to prevent.
-		//
-		// So it is refused explicitly, as QUIC already is, and for the same
-		// reason: a fast, visible failure beats a silent black hole. DNS is
-		// unaffected — it returned above, and is carried by the redirect to
-		// the tunnel's own resolver.
-		b.WriteString("    meta l4proto udp counter reject with icmp type port-unreachable\n")
+		if xray.TunnelUDP {
+			// Client UDP, carried rather than refused.
+			//
+			// This chain used to say UDP tproxy "does not deliver on this
+			// kernel". It does. A socket bound to the router's own address
+			// with IP_TRANSPARENT receives tproxied UDP, and the destination
+			// the client aimed at survives in IP_RECVORIGDSTADDR — verified
+			// here against a foreign destination, three datagrams sent and
+			// three delivered. What the earlier attempt was missing is not
+			// recorded; what matters is that the wildcard bind it concluded
+			// was necessary is not, so the proxy port stays off the uplink.
+			//
+			// Broadcast and multicast must never reach a transparent proxy.
+			// mDNS, SSDP and their neighbours are local by definition, and
+			// handing them to a tunnel is pointless at best and a way to
+			// publish the shape of the LAN at worst. The bypass set covers
+			// 224/4 and 240/4, but a site that replaces the default set
+			// loses that, and UDP is where the loss would be felt.
+			b.WriteString("    meta pkttype != unicast counter return\n")
+			fmt.Fprintf(&b,
+				"    meta l4proto udp counter tproxy ip to %s:%d meta mark set 0x%x accept\n",
+				routerIP, xray.TProxyPort, xray.FWMark)
+		} else {
+			// Refused explicitly, as QUIC is, and for the same reason: a
+			// fast, visible failure beats a silent black hole. Letting it
+			// past would be worse still — client UDP would leave in the
+			// clear across a WEP segment, which is the exact thing the
+			// tunnel exists to prevent.
+			//
+			// DNS is unaffected either way: it returned above, and is
+			// carried by the redirect to the tunnel's own resolver.
+			b.WriteString("    meta l4proto udp counter reject with icmp type port-unreachable\n")
+		}
 		b.WriteString("  }\n")
 	}
 

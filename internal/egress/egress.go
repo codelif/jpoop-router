@@ -226,11 +226,43 @@ type Probe struct {
 	// tunnel silently stopped carrying traffic — the failure this catches
 	// that a simple "is the process running" check never would.
 	Healthy bool
-	Err     error
+	// Inconclusive marks a check that answered through the tunnel but did not
+	// answer with an address.
+	//
+	// This is not a tunnel failure, and treating it as one is how a healthy
+	// router ends up failing open. The check is reached over the SOCKS
+	// inbound, and the tunnel's routing sends that inbound to the `tunnel`
+	// outbound unconditionally — there is no rule that could send it out
+	// natively (see internal/converge/xray.go, the single routing rule). So a
+	// complete HTTP response arriving at all is itself proof that the tunnel
+	// carried it end to end; the only thing left unproven is which address
+	// the far end saw, which is what the body was supposed to say.
+	//
+	// In practice this is the check endpoint rate-limiting a datacentre
+	// address: a free service asked the same question every thirty seconds
+	// from one IP eventually answers with an error page instead of an
+	// address. That page travelled through the tunnel to get here.
+	Inconclusive bool
+	Err          error
 }
 
 // ProbeTunnel checks that traffic really leaves through the tunnel.
+//
+// A transport failure is retried once before it is reported. The supervisor's
+// failure threshold already tolerates a blip, but it spans two probe intervals
+// — a minute of a possibly-tunnelled network on the strength of one dropped
+// packet on a wireless uplink. Retrying immediately separates "the link
+// hiccuped" from "the tunnel is gone" in under a second, and only the second
+// one should cost the network its interception.
 func (c *Controller) ProbeTunnel(ctx context.Context) Probe {
+	probe := c.probeOnce(ctx)
+	if probe.Err != nil && !probe.Inconclusive && probe.EgressIP == "" {
+		return c.probeOnce(ctx)
+	}
+	return probe
+}
+
+func (c *Controller) probeOnce(ctx context.Context) Probe {
 	xray := c.cfg.Egress.Xray
 	timeout := xray.CheckTimeout.Or(15 * time.Second)
 
@@ -263,6 +295,7 @@ func (c *Controller) ProbeTunnel(ctx context.Context) Probe {
 		Latency:  time.Since(started),
 	}
 	if net.ParseIP(probe.EgressIP) == nil {
+		probe.Inconclusive = true
 		probe.Err = fmt.Errorf("egress: check returned %q, which is not an address",
 			truncate(probe.EgressIP, 60))
 		probe.EgressIP = ""

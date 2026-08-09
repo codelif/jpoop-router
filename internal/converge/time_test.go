@@ -124,51 +124,86 @@ func TestTimeIsANoopWhenUnmanaged(t *testing.T) {
 	}
 }
 
-// The transparent inbound carries TCP only, and binds the router's own
-// address. UDP is refused in the ruleset rather than tproxied, because the
-// kernel never delivers tproxied UDP here — so there is nothing to gain from
-// listening more widely than the LAN.
-func TestTproxyInboundIsTCPOnlyOnTheRouterAddress(t *testing.T) {
-	cfg := load(t, tunnelSite+timeSection)
-	secrets := config.NewSecrets(map[string]string{
-		"xray.uuid":        "00000000-0000-4000-8000-000000000000",
-		"uplink.ap-5g.key": "unused",
-	})
+// The transparent inbound accepts whatever the ruleset sends it, and always
+// binds the router's own address — for UDP as much as for TCP, because nft
+// looks the receiving socket up on the address in the tproxy statement. A
+// wider bind would put the proxy port on the uplink for nothing.
+//
+// The pairing is the point: an inbound that refuses UDP behind a chain that
+// tproxies it black-holes every datagram, and neither side logs a thing.
+func TestTproxyInboundFollowsTheTunnelUDPFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		site        string
+		wantNetwork string
+	}{
+		{"tcp only", tunnelSite + timeSection, "tcp"},
+		{"tcp and udp", strings.Replace(tunnelSite,
+			`secret_ref = "xray.uuid"`,
+			`secret_ref = "xray.uuid"
+tunnel_udp = true`, 1) + timeSection, "tcp,udp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := load(t, tc.site)
+			secrets := config.NewSecrets(map[string]string{
+				"xray.uuid":        "00000000-0000-4000-8000-000000000000",
+				"uplink.ap-5g.key": "unused",
+			})
 
-	document, err := New(cfg, secrets, nil).renderXray()
-	if err != nil {
-		t.Fatalf("renderXray: %v", err)
-	}
+			document, err := New(cfg, secrets, nil).renderXray()
+			if err != nil {
+				t.Fatalf("renderXray: %v", err)
+			}
 
-	var parsed struct {
-		Inbounds []struct {
-			Tag      string `json:"tag"`
-			Listen   string `json:"listen"`
-			Settings struct {
-				Network string `json:"network"`
-			} `json:"settings"`
-		} `json:"inbounds"`
-	}
-	if err := json.Unmarshal(document, &parsed); err != nil {
-		t.Fatal(err)
-	}
+			var parsed struct {
+				Inbounds []struct {
+					Tag      string `json:"tag"`
+					Listen   string `json:"listen"`
+					Settings struct {
+						Network        string `json:"network"`
+						FollowRedirect bool   `json:"followRedirect"`
+					} `json:"settings"`
+					StreamSettings struct {
+						Sockopt struct {
+							TProxy string `json:"tproxy"`
+						} `json:"sockopt"`
+					} `json:"streamSettings"`
+				} `json:"inbounds"`
+			}
+			if err := json.Unmarshal(document, &parsed); err != nil {
+				t.Fatal(err)
+			}
 
-	found := false
-	for _, inbound := range parsed.Inbounds {
-		if inbound.Tag != "tproxy-in" {
-			continue
-		}
-		found = true
-		if inbound.Listen != "192.168.50.1" {
-			t.Errorf("tproxy-in listens on %q, want the router address",
-				inbound.Listen)
-		}
-		if inbound.Settings.Network != "tcp" {
-			t.Errorf("tproxy-in network = %q, want tcp: UDP never arrives",
-				inbound.Settings.Network)
-		}
-	}
-	if !found {
-		t.Fatal("no tproxy-in inbound was rendered")
+			found := false
+			for _, inbound := range parsed.Inbounds {
+				if inbound.Tag != "tproxy-in" {
+					continue
+				}
+				found = true
+				// The router address in both arms: UDP does not need a wider
+				// bind, and a wider bind would expose the port to the uplink.
+				if inbound.Listen != "192.168.50.1" {
+					t.Errorf("tproxy-in listens on %q, want the router address",
+						inbound.Listen)
+				}
+				if inbound.Settings.Network != tc.wantNetwork {
+					t.Errorf("tproxy-in network = %q, want %q",
+						inbound.Settings.Network, tc.wantNetwork)
+				}
+				// Both are what make the inbound transparent at all: without
+				// followRedirect it forwards to a fixed address, and without
+				// the sockopt the socket is not transparent to begin with.
+				if !inbound.Settings.FollowRedirect {
+					t.Error("tproxy-in must follow the original destination")
+				}
+				if inbound.StreamSettings.Sockopt.TProxy != "tproxy" {
+					t.Errorf("tproxy-in sockopt.tproxy = %q, want tproxy",
+						inbound.StreamSettings.Sockopt.TProxy)
+				}
+			}
+			if !found {
+				t.Fatal("no tproxy-in inbound was rendered")
+			}
+		})
 	}
 }

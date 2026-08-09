@@ -281,10 +281,23 @@ permanent fix is the ssh keepalive policy the relay installer writes.
 
 ### A UDP application does not work through the tunnel
 
-Expected, and refused deliberately rather than silently dropped — see
-[security.md](security.md). DNS works; everything else UDP is answered with an
-ICMP port-unreachable while tunnelling, so applications fail fast instead of
-hanging.
+Check `tunnel_udp` in `[egress.xray]` first. Without it, every client datagram
+except DNS is answered with an ICMP port-unreachable while tunnelling, so
+applications fail fast rather than hanging — Discord reports "No Route", games
+never connect. Setting it carries UDP through the tunnel instead; see
+[security.md](security.md).
+
+With it set, confirm the traffic is being intercepted and is reaching the
+tunnel rather than going nowhere:
+
+```bash
+sudo nft list chain ip pi_router tproxy_prerouting   # the udp tproxy counter climbs
+sudo journalctl -u xray -f | grep 'udp:'             # accepted udp:... [tproxy-in -> tunnel]
+```
+
+If the counter climbs but nothing is accepted, the ruleset and the tunnel
+configuration disagree about UDP — both come from `tunnel_udp`, so a converge
+that applied one and not the other is the thing to look for.
 
 If a client needs UDP more than it needs the tunnel:
 

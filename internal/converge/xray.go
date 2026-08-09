@@ -133,6 +133,16 @@ func (c *Converger) renderXray() ([]byte, error) {
 
 	router := c.cfg.Downstream.Address().String()
 
+	// The transparent inbound carries whatever the ruleset sends it, and the
+	// ruleset only sends UDP when the site asked for it. Deriving both from
+	// one setting is what stops the two from disagreeing — an inbound that
+	// refuses UDP behind a chain that tproxies it is a black hole with no
+	// error anywhere.
+	tproxyNetwork := "tcp"
+	if x.TunnelUDP {
+		tproxyNetwork = "tcp,udp"
+	}
+
 	document := xrayConfig{
 		Log: xrayLog{LogLevel: "warning"},
 		Inbounds: []xrayInbound{
@@ -148,15 +158,18 @@ func (c *Converger) renderXray() ([]byte, error) {
 			},
 			{
 				Tag: "tproxy-in",
-				// The router's own address, not a wildcard. This inbound
-				// carries TCP only — see the note on UDP in internal/egress —
-				// and TCP tproxy delivers to an address-bound socket, so
-				// there is nothing to gain from listening on the uplink too.
+				// The router's own address, not a wildcard — for UDP as much
+				// as for TCP. nft looks the receiving socket up on the address
+				// named in the `tproxy ip to` statement, which is this one, so
+				// an address-bound socket is found for both protocols. Binding
+				// wider would put the proxy port on the uplink, where the
+				// campus segment could reach it, and buy nothing: UDP was
+				// measured arriving on this bind.
 				Listen:   router,
 				Port:     x.TProxyPort,
 				Protocol: "dokodemo-door",
 				Settings: xrayDokodemoSettings{
-					Network:        "tcp",
+					Network:        tproxyNetwork,
 					FollowRedirect: true,
 				},
 				StreamSettings: &xrayStreamOpts{

@@ -191,9 +191,28 @@ type XrayConfig struct {
 	// name resolution cannot leak to the campus resolver.
 	UpstreamDNS string `toml:"upstream_dns"`
 
-	// BlockQUIC rejects UDP/443 so browsers fall back to TCP, which the
-	// transparent proxy can actually carry.
+	// BlockQUIC rejects UDP/443 so browsers fall back to TCP.
+	//
+	// This was once a necessity: nothing carried client UDP, so QUIC had to be
+	// refused or it would have gone nowhere. With TunnelUDP it is a choice.
+	// Leaving it on costs every QUIC connection a fallback round trip; turning
+	// it off means the tunnel carries QUIC too, and with multiplexing disabled
+	// each connection is its own stream to the server — which a browser opens
+	// many of.
 	BlockQUIC bool `toml:"block_quic"`
+
+	// TunnelUDP carries client UDP through the tunnel instead of refusing it.
+	//
+	// Refusing it was a workaround for a conclusion that turned out to be
+	// wrong — that this kernel would not deliver tproxied UDP to a local
+	// socket. It does, to a socket bound to the router's own address, with the
+	// original destination intact. See internal/egress/nftables.go.
+	//
+	// The flag remains because nothing else can turn this off. The health
+	// probe is TCP over the SOCKS inbound, so a UDP path that breaks is
+	// invisible to it and will never fail the router open; clearing this is
+	// the one rollback that does not need a new build.
+	TunnelUDP bool `toml:"tunnel_udp"`
 
 	// FailureThreshold is how many consecutive failed egress checks are
 	// tolerated before routing fails open to native.

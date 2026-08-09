@@ -246,6 +246,25 @@ func TestRenderRulesetRespectsBlockQUIC(t *testing.T) {
 	}
 }
 
+// With UDP carried, blocking QUIC only means anything if the block is matched
+// first. Ordered the other way the general rule swallows UDP/443 and tunnels
+// it, and block_quic becomes a setting that reads as enabled and does nothing.
+func TestBlockQUICStillWinsWhenUDPIsTunnelled(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Egress.Xray.BlockQUIC = true
+	cfg.Egress.Xray.TunnelUDP = true
+
+	ruleset := RenderRuleset(cfg, true, nil, nil)
+	quic := strings.Index(ruleset, "udp dport 443 counter reject")
+	udp := strings.Index(ruleset, "meta l4proto udp counter tproxy")
+	if quic < 0 || udp < 0 {
+		t.Fatalf("expected both rules in:\n%s", ruleset)
+	}
+	if quic > udp {
+		t.Error("the QUIC rejection must precede the general UDP rule")
+	}
+}
+
 // recordingRunner captures commands instead of running them.
 type recordingRunner struct {
 	calls  []call
@@ -363,16 +382,24 @@ func TestRenderedRulesetIsAcceptedByNft(t *testing.T) {
 		name       string
 		tunnelling bool
 		blocked    []string
+		tunnelUDP  bool
 	}{
-		{"tunnelled", true, nil},
-		{"native", false, nil},
-		{"tunnelled with blocked devices", true, []string{"aa:bb:cc:dd:ee:ff", "02:11:22:33:44:55"}},
-		{"native with blocked devices", false, []string{"aa:bb:cc:dd:ee:ff"}},
+		{"tunnelled", true, nil, false},
+		{"native", false, nil, false},
+		{"tunnelled with blocked devices", true, []string{"aa:bb:cc:dd:ee:ff", "02:11:22:33:44:55"}, false},
+		{"native with blocked devices", false, []string{"aa:bb:cc:dd:ee:ff"}, false},
+		// The UDP arm emits two statements nothing else does — a tproxy on
+		// meta l4proto udp, and a pkttype match — and a parse error in either
+		// takes the whole table down rather than just that rule.
+		{"tunnelled with udp", true, nil, true},
+		{"tunnelled with udp and blocked devices", true, []string{"aa:bb:cc:dd:ee:ff"}, true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ruleset := RenderRuleset(testConfig(t), tc.tunnelling, tc.blocked, nil)
+			cfg := testConfig(t)
+			cfg.Egress.Xray.TunnelUDP = tc.tunnelUDP
+			ruleset := RenderRuleset(cfg, tc.tunnelling, tc.blocked, nil)
 
 			// --check parses and validates against the kernel's abilities
 			// without committing anything, so this needs no privileges and
@@ -487,32 +514,73 @@ func TestProxyPortsAreClosedToEverythingButTheLAN(t *testing.T) {
 	}
 }
 
-// UDP tproxy does not deliver on this kernel: the rule matches, the packet
-// routes locally and reaches the input hook, and no socket ever receives it —
-// including a minimal IP_TRANSPARENT listener, so it is not the proxy's doing.
-// Attempting it anyway black-holes client UDP, and letting it past would send
-// it out in the clear across the segment the tunnel exists to protect. It is
-// refused instead, as QUIC already is.
-func TestClientUDPIsRefusedRatherThanBlackHoled(t *testing.T) {
-	ruleset := RenderRuleset(testConfig(t), true, nil, nil)
+// Client UDP follows one setting, and the two outcomes are opposites: carried
+// through the tunnel, or refused outright. What must never appear is a third
+// one — tproxied into an inbound that is not listening, or let past into the
+// clear — so both arms are asserted against the same configuration.
+func TestClientUDPFollowsTheTunnelUDPFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		tunnelUDP bool
+	}{
+		{"refused", false},
+		{"carried", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(t)
+			cfg.Egress.Xray.TunnelUDP = tc.tunnelUDP
+			ruleset := RenderRuleset(cfg, true, nil, nil)
 
-	if strings.Contains(ruleset, "meta l4proto udp counter tproxy") {
-		t.Error("UDP must not be tproxied: the kernel never delivers it")
-	}
-	if !strings.Contains(ruleset,
-		"meta l4proto udp counter reject with icmp type port-unreachable") {
-		t.Errorf("client UDP should be refused explicitly:\n%s", ruleset)
-	}
+			tproxyUDP := "meta l4proto udp counter tproxy ip to 192.168.50.1:12345 " +
+				"meta mark set 0x1 accept"
+			rejectUDP := "meta l4proto udp counter reject with icmp type port-unreachable"
 
-	// TCP is unaffected and must still be intercepted.
-	if !strings.Contains(ruleset, "meta l4proto tcp counter tproxy ip to") {
-		t.Error("TCP interception must remain")
-	}
+			want, unwanted := rejectUDP, tproxyUDP
+			if tc.tunnelUDP {
+				want, unwanted = tproxyUDP, rejectUDP
+			}
+			if !strings.Contains(ruleset, want) {
+				t.Errorf("expected %q in:\n%s", want, ruleset)
+			}
+			if strings.Contains(ruleset, unwanted) {
+				t.Errorf("did not expect %q in:\n%s", unwanted, ruleset)
+			}
 
-	// DNS returns before any of this, and reaches the tunnel's own resolver.
-	dnsReturn := strings.Index(ruleset, "th dport 53 counter return")
-	udpReject := strings.Index(ruleset, "meta l4proto udp counter reject")
-	if dnsReturn < 0 || udpReject < 0 || dnsReturn > udpReject {
-		t.Error("DNS must return before UDP is refused, or name resolution breaks")
+			// TCP is unaffected either way, and must be matched before UDP:
+			// a reordering that sent TCP down the UDP rule would be silent.
+			tcpRule := strings.Index(ruleset, "meta l4proto tcp counter tproxy ip to")
+			udpRule := strings.Index(ruleset, want)
+			if tcpRule < 0 {
+				t.Fatal("TCP interception must remain")
+			}
+			if tcpRule > udpRule {
+				t.Error("the TCP rule must precede the UDP rule")
+			}
+
+			// DNS returns before either, and reaches the tunnel's resolver.
+			dnsReturn := strings.Index(ruleset, "th dport 53 counter return")
+			if dnsReturn < 0 || dnsReturn > udpRule {
+				t.Error("DNS must return before UDP is handled, or resolution breaks")
+			}
+		})
+	}
+}
+
+// Broadcast and multicast are local by definition. Handing them to a
+// transparent proxy is pointless, and it publishes the shape of the LAN to
+// whatever is on the far end of the tunnel. The guard only matters once UDP is
+// intercepted, which is exactly when nobody would think to look for it.
+func TestBroadcastAndMulticastAreNeverTunnelled(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Egress.Xray.TunnelUDP = true
+	ruleset := RenderRuleset(cfg, true, nil, nil)
+
+	guard := strings.Index(ruleset, "meta pkttype != unicast counter return")
+	udpRule := strings.Index(ruleset, "meta l4proto udp counter tproxy")
+	if guard < 0 {
+		t.Fatalf("expected a non-unicast guard in:\n%s", ruleset)
+	}
+	if udpRule < 0 || guard > udpRule {
+		t.Error("the guard must precede the UDP tproxy rule to have any effect")
 	}
 }
