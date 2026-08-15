@@ -26,14 +26,19 @@ name above is what the router calls itself to the people using it.
 ## What it does
 
 - **Captive portal authentication** with credential rotation. Accounts are
-  tried in order from the last one that worked; quota and rejection each get
-  their own cooldown; the portal's own message is recorded so you can tell why
-  an account stopped working.
+  tried in order from the last one that worked; a verdict that clears by itself
+  is retried in seconds while one that needs a human waits; the portal's own
+  message is recorded so you can tell why an account stopped working.
+- **Daily allowances, enforced.** A cap per account and a cap per device, both
+  resetting at midnight, both adjustable per row. Accounts whose owner has a lab
+  that day are marked, and the router signs out of them for the hours their
+  owner needs them — a session it holds is one they cannot open.
 - **Transparent egress** through a tunnel, with DNS redirected so lookups
   cannot leak — and **automatic fail-open** when the tunnel stops carrying
   traffic, so clients keep working.
 - **Per-device and per-credential accounting**, measured in the kernel with
-  nftables counters rather than sampled from userspace.
+  nftables counters rather than sampled from userspace — and the number the
+  allowances above are enforced against.
 - **A public file browser** on the router's own hostname: a read-only view of a
   campus SMB share, with sizes and dates, downloads checked a megabyte at a
   time, and a daily budget on the only bytes that cost anything. The dashboard

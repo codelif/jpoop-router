@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os/user"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -100,6 +101,18 @@ func New(ctx context.Context, opts Options) (*Daemon, error) {
 		database.PinCredential(opts.Config.Fileserver.Account)
 	}
 
+	// Tell it the site's daily allowances, so per-row overrides have something
+	// to be resolved against. Handed in rather than read there, which keeps the
+	// store free of a configuration import.
+	limits := opts.Config.Limits
+	database.SetLimits(store.Limits{
+		Credential:  limits.Credential(),
+		Client:      limits.Client(),
+		LowUsage:    limits.LowUsage(),
+		WindowStart: limits.WindowStart(),
+		WindowEnd:   limits.WindowEnd(),
+	})
+
 	d := &Daemon{
 		cfg:         opts.Config,
 		secrets:     opts.Secrets,
@@ -139,24 +152,42 @@ func New(ctx context.Context, opts Options) (*Daemon, error) {
 	// not know about. Handing it a reader keeps the packet filter rendered
 	// from one source of truth without inverting that dependency.
 	//
+	// Two lists go into one set: devices an operator has blocked, and devices
+	// that have spent today's allowance. They stay separate everywhere else so
+	// the console can say which is which, and so that a cap lifting at midnight
+	// cannot quietly unblock a device somebody blocked on purpose.
+	//
 	// The last good answer is retained because the alternative is worse: a
 	// transient database error would otherwise render an empty set, and the
 	// next apply would silently restore access to every blocked device. A
 	// stale list keeps them blocked, which is the safer way to be wrong.
-	var lastBlocked []string
-	var blockedMu sync.Mutex
+	var lastDenied []string
+	var deniedMu sync.Mutex
 	d.egress.Blocked = func() []string {
-		blockedMu.Lock()
-		defer blockedMu.Unlock()
+		deniedMu.Lock()
+		defer deniedMu.Unlock()
 
-		macs, err := d.store.BlockedMACs(context.Background())
+		ctx := context.Background()
+		blocked, err := d.store.BlockedMACs(ctx)
 		if err != nil {
 			d.log.Error("reading the blocked device list; keeping the last known one",
-				"error", err, "devices", len(lastBlocked))
-			return lastBlocked
+				"error", err, "devices", len(lastDenied))
+			return lastDenied
 		}
-		lastBlocked = macs
-		return macs
+		capped, err := d.store.CappedMACs(ctx)
+		if err != nil {
+			d.log.Error("reading the over-allowance device list; keeping the last known one",
+				"error", err, "devices", len(lastDenied))
+			return lastDenied
+		}
+
+		// Sorted and deduplicated: the ruleset digest is a hash of the
+		// rendered text, so an unstable order would look like a changed
+		// ruleset and re-apply — which resets every per-device counter.
+		denied := slices.Concat(blocked, capped)
+		slices.Sort(denied)
+		lastDenied = slices.Compact(denied)
+		return lastDenied
 	}
 
 	// The tunnel's own server and the relay host, joined to the bypass set so

@@ -18,10 +18,47 @@ test('client identity patches preserve separately streamed counters', () => {
   state = mergeStreamFrame(state, { clients: [{ mac: 'aa', label: 'laptop' }] }, counters);
 
   assert.deepEqual(state.clients, [
-    { mac: 'aa', label: 'laptop', rx_bps: 10, tx_bps: 20, today_rx: 30, today_tx: 40 },
+    {
+      mac: 'aa',
+      label: 'laptop',
+      rx_bps: 10,
+      tx_bps: 20,
+      today_rx: 30,
+      today_tx: 40,
+      over_allowance: false,
+    },
   ]);
   assert.equal('rates' in state, false);
   assert.equal('usage' in state, false);
+});
+
+test('the allowance verdict is re-derived as today"s totals stream in', () => {
+  const counters = { rates: {}, usage: {} };
+
+  // Under the allowance: the device is fine and the badge stays off.
+  let state = mergeStreamFrame(
+    {},
+    {
+      clients: [{ mac: 'aa', limit_bytes: 100, over_allowance: false }],
+      rates: { aa: [0, 0] },
+      usage: { aa: [40, 40] },
+    },
+    counters,
+  );
+  assert.equal(state.clients[0].over_allowance, false);
+
+  // Over it. The totals arrive on the stream and the verdict does not, so a
+  // carried-over false here would leave a cut-off device looking healthy.
+  state = mergeStreamFrame(state, { usage: { aa: [60, 60] } }, counters);
+  assert.equal(state.clients[0].over_allowance, true);
+
+  // A device with no cap is never over it, however much it moves.
+  state = mergeStreamFrame(
+    {},
+    { clients: [{ mac: 'bb', limit_bytes: 0 }], usage: { bb: [9e9, 9e9] } },
+    { rates: {}, usage: {} },
+  );
+  assert.equal(state.clients[0].over_allowance, false);
 });
 
 test('history patches append and remain bounded', () => {

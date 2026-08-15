@@ -8,12 +8,15 @@
   import { Label } from '$lib/components/ui/label/index.js';
   import { Progress } from '$lib/components/ui/progress/index.js';
   import { Badge } from '$lib/components/ui/badge/index.js';
+  import { Switch } from '$lib/components/ui/switch/index.js';
   import Status from '$lib/components/status.svelte';
   import PageHeader from '$lib/components/page-header.svelte';
   import EmptyState from '$lib/components/empty-state.svelte';
+  import AllowanceField from '$lib/components/allowance-field.svelte';
   import ArrowUpDownIcon from '@lucide/svelte/icons/arrow-up-down';
   import { api } from '$lib/api.js';
   import { bytes, bitrateShort, dateTime, since } from '$lib/format.js';
+  import { share, unlimited } from '$lib/allowance.js';
 
   let { snapshot, act } = $props();
 
@@ -27,6 +30,14 @@
 
   const total = (c) => (c.today_rx ?? 0) + (c.today_tx ?? 0);
   const busiest = $derived(Math.max(1, ...clients.map(total)));
+  const defaultAllowance = $derived(snapshot.router?.limits?.client_daily ?? 0);
+
+  // Against its own allowance where it has one, against the busiest device
+  // otherwise. The allowance is the more useful denominator by far — it is the
+  // number that decides whether the device keeps working — but a router with
+  // no caps configured still wants the column to mean something.
+  const progress = (c) =>
+    unlimited(c.limit_bytes) ? (total(c) / busiest) * 100 : share(total(c), c.limit_bytes);
 
   const SORTS = {
     today: { label: 'Today', next: 'rate', compare: (a, b) => total(b) - total(a) },
@@ -127,6 +138,9 @@
                     <Status status={client.online ? 'good' : 'muted'} />
                     <span class="font-medium">{client.label || client.hostname || 'unknown'}</span>
                     {#if client.blocked}<Badge variant="outline">blocked</Badge>{/if}
+                    {#if client.over_allowance && !client.blocked}
+                      <Badge variant="outline">over allowance</Badge>
+                    {/if}
                   </div>
                 </Table.Cell>
                 <Table.Cell data-label="Address" class="font-mono text-xs leading-tight">
@@ -142,8 +156,12 @@
                 <Table.Cell data-label="Today">
                   <!-- One series, one colour. A ramp keyed to size would
                        double-encode the bar length as hue. -->
-                  <Progress value={(total(client) / busiest) * 100} class="mb-1" />
-                  <span class="tnum text-xs">{bytes(total(client))}</span>
+                  <Progress value={progress(client)} class="mb-1" />
+                  <span class="tnum text-xs">
+                    {bytes(total(client))}{#if !unlimited(client.limit_bytes)}<span
+                        class="text-muted-foreground"> / {bytes(client.limit_bytes)}</span
+                      >{/if}
+                  </span>
                 </Table.Cell>
                 <Table.Cell data-label="Last seen" class="text-muted-foreground whitespace-nowrap">
                   {client.online ? 'now' : since(client.last_seen_at)}
@@ -221,6 +239,44 @@
             <dd class="tnum">{dateTime(detail.last_seen_at)}</dd>
           </div>
         </dl>
+
+        <div class="space-y-3 border-t pt-4">
+          <AllowanceField
+            id="device-allowance"
+            limit={detail.daily_limit ?? null}
+            inherited={defaultAllowance}
+            label="Daily allowance"
+            description="Past this, the device loses everything beyond the router until midnight."
+            onSave={(limit) =>
+              act(() => api.clientLimits(detail.mac, limit, detail.uncapped), 'Allowance saved')}
+          />
+
+          <div class="flex items-start justify-between gap-4">
+            <div>
+              <p class="text-sm font-medium">Never cap this device</p>
+              <p class="text-muted-foreground text-xs">
+                For the ones that must keep working whatever the day has cost — the router's own
+                administrator, a printer, anything on the far end of a support call.
+              </p>
+            </div>
+            <Switch
+              checked={Boolean(detail.uncapped)}
+              onCheckedChange={(uncapped) =>
+                act(
+                  () => api.clientLimits(detail.mac, detail.daily_limit ?? null, uncapped),
+                  uncapped ? 'Allowance lifted' : 'Allowance restored',
+                )}
+              aria-label="Never cap this device"
+            />
+          </div>
+
+          {#if detail.over_allowance}
+            <p class="text-muted-foreground text-sm">
+              This device has spent today's allowance and is not being forwarded. It comes back at
+              midnight, or as soon as you raise the number above.
+            </p>
+          {/if}
+        </div>
 
         <div class="border-t pt-4">
           {#if detail.blocked}

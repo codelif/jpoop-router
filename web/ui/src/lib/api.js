@@ -44,6 +44,10 @@ export const api = {
   moveCredential: (id, direction) => request('POST', '/api/credentials/move', { id, direction }),
   reorderCredentials: (ids) => request('POST', '/api/credentials/reorder', { ids }),
   preferCredential: (id) => request('POST', '/api/credentials/prefer', { id }),
+  // A null limit restores the site default; 0 means this account is never
+  // capped. The distinction is why this takes a value rather than a number.
+  credentialLimits: (id, limit, lowUsageDays) =>
+    request('POST', '/api/credentials/limits', { id, limit, low_usage_days: lowUsageDays }),
 
   setEgressMode: (mode) => request('POST', '/api/egress/mode', { mode }),
   restartTunnel: () => request('POST', '/api/egress/restart'),
@@ -52,6 +56,8 @@ export const api = {
   selectUplink: (profile) => request('POST', '/api/uplink/select', { profile }),
   labelClient: (mac, label) => request('POST', '/api/clients/label', { mac, label }),
   blockClient: (mac, blocked) => request('POST', '/api/clients/block', { mac, blocked }),
+  clientLimits: (mac, limit, uncapped) =>
+    request('POST', '/api/clients/limits', { mac, limit, uncapped }),
 };
 
 /** Fifteen minutes at one sample per second, matching the router's own ring. */
@@ -126,7 +132,19 @@ export function mergeStreamFrame(state, frame, counters) {
     next.clients = next.clients.map((client) => {
       const [rx = 0, tx = 0] = rates[client.mac] ?? [];
       const [todayRx = 0, todayTx = 0] = usage[client.mac] ?? [];
-      return { ...client, rx_bps: rx, tx_bps: tx, today_rx: todayRx, today_tx: todayTx };
+      // The allowance verdict is re-derived here rather than carried over.
+      // Today's totals arrive on this fast path and the verdict does not, so
+      // keeping the old one would leave a device sitting at 15.4 of 15 GB
+      // without the badge that says why it stopped working.
+      const limit = client.limit_bytes ?? 0;
+      return {
+        ...client,
+        rx_bps: rx,
+        tx_bps: tx,
+        today_rx: todayRx,
+        today_tx: todayTx,
+        over_allowance: limit > 0 && todayRx + todayTx >= limit,
+      };
     });
   }
 

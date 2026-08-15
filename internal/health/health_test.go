@@ -212,6 +212,29 @@ func (h *harness) addCredential(t *testing.T, username string) int64 {
 	return id
 }
 
+func int64Ptr(value int64) *int64 { return &value }
+
+// spendCredential charges bytes to one account, through the same path the
+// router uses: the account takes the session, the uplink counters move, and
+// the delta lands on whoever was holding it.
+func (h *harness) spendCredential(id, bytes int64) error {
+	if _, err := h.store.RecordSuccess(h.ctx, id); err != nil {
+		return err
+	}
+	at := time.Now()
+	// The first reading is only a baseline — a delta needs two of them from
+	// the same boot, which is what stops a reboot being charged as traffic.
+	if _, err := h.store.SampleWAN(h.ctx, store.Counters{BootID: "boot", At: at}); err != nil {
+		return err
+	}
+	if _, err := h.store.SampleWAN(h.ctx, store.Counters{
+		Rx: bytes, BootID: "boot", At: at.Add(time.Second),
+	}); err != nil {
+		return err
+	}
+	return h.store.ClearActiveCredential(h.ctx)
+}
+
 func TestLoginRotatesPastExhaustedAccounts(t *testing.T) {
 	h := newHarness(t, map[string]captive.Result{
 		"spent":   {Outcome: captive.OutcomeQuotaExceeded, Message: "data transfer limit exceeded"},
@@ -235,7 +258,7 @@ func TestLoginRotatesPastExhaustedAccounts(t *testing.T) {
 		}
 	}()
 
-	if !h.supervisor.attemptLogin(h.ctx) {
+	if ok, _ := h.supervisor.attemptLogin(h.ctx); !ok {
 		t.Fatal("login should have succeeded on the third credential")
 	}
 	if got := h.driver.order; len(got) != 3 {
@@ -273,13 +296,176 @@ func TestLoginSkipsCredentialsInCooldown(t *testing.T) {
 	}
 
 	h.online.Store(true)
-	if !h.supervisor.attemptLogin(h.ctx) {
+	if ok, _ := h.supervisor.attemptLogin(h.ctx); !ok {
 		t.Fatal("login should have succeeded")
 	}
 	for _, tried := range h.driver.order {
 		if tried == "cooling" {
 			t.Error("a credential in cooldown should have been skipped")
 		}
+	}
+}
+
+func TestLoginSkipsAccountsThatHaveSpentTheirAllowance(t *testing.T) {
+	h := newHarness(t, map[string]captive.Result{
+		"fresh": {Outcome: captive.OutcomeAccepted},
+	})
+	h.store.SetLimits(store.Limits{Credential: 4e9})
+	spent := h.addCredential(t, "spent")
+	h.addCredential(t, "fresh")
+
+	// This is the router's own allowance, not the portal's: nothing has failed
+	// and nothing is in cooldown, so without the allowance check the rotation
+	// would reach for this account first and keep spending it.
+	if err := h.store.SetCredentialLimits(
+		h.ctx, spent, int64Ptr(1e9), nil, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.spendCredential(spent, 2e9); err != nil {
+		t.Fatal(err)
+	}
+
+	h.online.Store(true)
+	if ok, _ := h.supervisor.attemptLogin(h.ctx); !ok {
+		t.Fatal("login should have succeeded on the account with allowance left")
+	}
+	for _, tried := range h.driver.order {
+		if tried == "spent" {
+			t.Error("an account that has spent its allowance should have been skipped")
+		}
+	}
+
+	// Skipping is not failing. An account parked by the allowance must not
+	// come back looking like one the gateway refused — nothing was recorded
+	// against it, so nothing about it needs clearing at midnight either.
+	credentials, _ := h.store.Credentials(h.ctx)
+	if credentials[0].Username != "spent" {
+		t.Fatalf("expected the spent account first, got %q", credentials[0].Username)
+	}
+	if credentials[0].LastFailureAt != 0 {
+		t.Errorf("a skipped account should carry no failure, got one at %d",
+			credentials[0].LastFailureAt)
+	}
+	if !credentials[0].AllowanceSpent {
+		t.Error("the console needs the spent account flagged, or it cannot say why it is idle")
+	}
+}
+
+func TestAnAccountEnteringItsWindowIsSignedOut(t *testing.T) {
+	// The rule that matters most: the gateway grants one session per account
+	// and only the device that opened it can end it, so an account the router
+	// stays signed in with is one its owner cannot use. Spending nothing on it
+	// is not enough — the session itself has to go.
+	// The supervisor reads the real clock, so the window is pinned through its
+	// bounds rather than through the hour: a window spanning the whole day is
+	// open whenever the suite runs, and an account with no low-usage days has
+	// no window at all.
+	cases := []struct {
+		name     string
+		days     []string
+		inWindow bool
+	}{
+		{"inside its window", []string{
+			"sun", "mon", "tue", "wed", "thu", "fri", "sat"}, true},
+		{"not a low-usage day", nil, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, map[string]captive.Result{
+				"lab":  {Outcome: captive.OutcomeAccepted},
+				"free": {Outcome: captive.OutcomeAccepted},
+			})
+			h.store.SetLimits(store.Limits{
+				Credential: 4e9, LowUsage: 1e9, WindowStart: 0, WindowEnd: 24 * 60,
+			})
+
+			lab := h.addCredential(t, "lab")
+			h.addCredential(t, "free")
+
+			// It holds the session, as it would if the window had opened
+			// around a login made at breakfast.
+			if _, err := h.store.RecordSuccess(h.ctx, lab); err != nil {
+				t.Fatal(err)
+			}
+			days, err := store.ParseDayNames(tc.days)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.store.SetCredentialLimits(h.ctx, lab, nil, days, "test"); err != nil {
+				t.Fatal(err)
+			}
+
+			h.supervisor.releaseUnavailableSession(h.ctx)
+
+			active, _ := h.store.Runtime(h.ctx, store.RuntimeActiveCredential, "")
+			if tc.inWindow {
+				if active != "" {
+					t.Errorf("active credential = %q, want the session released", active)
+				}
+				if len(h.driver.loggedOut) != 1 || h.driver.loggedOut[0] != "lab" {
+					t.Errorf("signed out %v, want the portal told about \"lab\"",
+						h.driver.loggedOut)
+				}
+			} else {
+				// An ordinary account must be left holding its session, which
+				// is just as much a part of the rule.
+				if active != itoa(lab) {
+					t.Errorf("active credential = %q, want it left alone", active)
+				}
+				if len(h.driver.loggedOut) != 0 {
+					t.Errorf("signed out %v with no window open", h.driver.loggedOut)
+				}
+			}
+
+			// The login loop must agree with the sign-out, or the next cycle
+			// would hand the account straight back.
+			order, err := h.store.LoginOrder(h.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, candidate := range order {
+				if candidate.Username != "lab" {
+					continue
+				}
+				if candidate.Available() == tc.inWindow {
+					t.Errorf("lab available = %v while inside window = %v",
+						candidate.Available(), tc.inWindow)
+				}
+			}
+		})
+	}
+}
+
+func TestARetryablePassAsksToComeStraightBack(t *testing.T) {
+	// The login limit ends the moment the other device signs out, so a pass
+	// that failed only on that is worth retrying in seconds. Under the old
+	// policy it cost five minutes of no internet.
+	h := newHarness(t, map[string]captive.Result{
+		"one": {Outcome: captive.OutcomeSessionLimit, Message: "maximum login limit"},
+		"two": {Outcome: captive.OutcomeSessionLimit, Message: "maximum login limit"},
+	})
+	h.addCredential(t, "one")
+	h.addCredential(t, "two")
+
+	ok, retryable := h.supervisor.attemptLogin(h.ctx)
+	if ok {
+		t.Fatal("login cannot succeed when every account is in use elsewhere")
+	}
+	if !retryable {
+		t.Error("a pass that failed only on login limits should ask to be retried")
+	}
+
+	// A wrong password is not retryable: hammering it is what trips lockout.
+	h = newHarness(t, map[string]captive.Result{
+		"one": {Outcome: captive.OutcomeSessionLimit, Message: "maximum login limit"},
+		"two": {Outcome: captive.OutcomeRejected, Message: "invalid credentials"},
+	})
+	h.addCredential(t, "one")
+	h.addCredential(t, "two")
+
+	if _, retryable := h.supervisor.attemptLogin(h.ctx); retryable {
+		t.Error("a rejected password in the pass should rule out the fast retry")
 	}
 }
 
@@ -296,7 +482,7 @@ func TestUnreachableGatewayStopsTheRotation(t *testing.T) {
 	h.addCredential(t, "second")
 	h.addCredential(t, "third")
 
-	if h.supervisor.attemptLogin(h.ctx) {
+	if ok, _ := h.supervisor.attemptLogin(h.ctx); ok {
 		t.Fatal("login cannot succeed against an unreachable gateway")
 	}
 	if got := h.driver.order; len(got) != 1 {
@@ -319,7 +505,7 @@ func TestReleaseSessionSignsOutAndHandsOver(t *testing.T) {
 	id := h.addCredential(t, "holder")
 
 	h.online.Store(true)
-	if !h.supervisor.attemptLogin(h.ctx) {
+	if ok, _ := h.supervisor.attemptLogin(h.ctx); !ok {
 		t.Fatal("the first login should have succeeded")
 	}
 
@@ -372,7 +558,7 @@ func TestReportedSuccessMustBeConfirmed(t *testing.T) {
 	// router convinced it is online while every client sees the portal.
 	h.online.Store(false)
 
-	if h.supervisor.attemptLogin(h.ctx) {
+	if ok, _ := h.supervisor.attemptLogin(h.ctx); ok {
 		t.Fatal("an unconfirmed login should not be treated as success")
 	}
 	credential, err := h.store.Credential(h.ctx, id)
@@ -390,7 +576,7 @@ func TestReportedSuccessMustBeConfirmed(t *testing.T) {
 func TestLoginWithNoCredentialsIsLogged(t *testing.T) {
 	h := newHarness(t, nil)
 
-	if h.supervisor.attemptLogin(h.ctx) {
+	if ok, _ := h.supervisor.attemptLogin(h.ctx); ok {
 		t.Fatal("login cannot succeed with no credentials")
 	}
 	events, err := h.store.Events(h.ctx, 10)
@@ -408,7 +594,7 @@ func TestAllCredentialsCoolingIsNotAnError(t *testing.T) {
 	h.store.RecordFailure(h.ctx, id, store.StatusRejected, "invalid")
 
 	before, _ := h.store.Events(h.ctx, 100)
-	if h.supervisor.attemptLogin(h.ctx) {
+	if ok, _ := h.supervisor.attemptLogin(h.ctx); ok {
 		t.Fatal("login should not succeed while everything is cooling")
 	}
 	after, _ := h.store.Events(h.ctx, 100)

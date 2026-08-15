@@ -18,6 +18,13 @@ type Client struct {
 	LastSeenAt  int64  `json:"last_seen_at"`
 	Blocked     bool   `json:"blocked"`
 
+	// DailyLimit is this device's own allowance in bytes. Nil takes the site
+	// default; zero means it is never capped.
+	DailyLimit *int64 `json:"daily_limit"`
+	// Uncapped exempts the device from the allowance while remembering
+	// whatever DailyLimit was set alongside it.
+	Uncapped bool `json:"uncapped"`
+
 	// Live rates, filled from the daemon's in-memory counters rather than
 	// the database.
 	RxBps int64 `json:"rx_bps"`
@@ -26,6 +33,12 @@ type Client struct {
 	TodayRx int64 `json:"today_rx"`
 	TodayTx int64 `json:"today_tx"`
 	Online  bool  `json:"online"`
+
+	// Derived from the allowance policy rather than stored, and filled in
+	// where the policy is known — see the snapshot builder. LimitBytes is
+	// zero when the device is uncapped.
+	LimitBytes    int64 `json:"limit_bytes"`
+	OverAllowance bool  `json:"over_allowance"`
 }
 
 // Lease is one DHCP lease as read from the server's lease file.
@@ -139,7 +152,7 @@ func (s *Store) Clients(ctx context.Context, seenWithin time.Duration) ([]Client
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT c.mac, c.hostname, c.label, c.ip, c.first_seen_at, c.last_seen_at,
-			c.blocked,
+			c.blocked, c.daily_limit_bytes, c.uncapped,
 			COALESCE(u.rx_bytes, 0), COALESCE(u.tx_bytes, 0)
 		FROM clients c
 		LEFT JOIN client_usage_daily u ON u.mac = c.mac AND u.day = ?
@@ -158,9 +171,11 @@ func (s *Store) Clients(ctx context.Context, seenWithin time.Duration) ([]Client
 			label    sql.NullString
 			hostname sql.NullString
 			ip       sql.NullString
+			limit    sql.NullInt64
 		)
 		err := rows.Scan(&client.MAC, &hostname, &label, &ip,
 			&client.FirstSeenAt, &client.LastSeenAt, &client.Blocked,
+			&limit, &client.Uncapped,
 			&client.TodayRx, &client.TodayTx)
 		if err != nil {
 			return nil, err
@@ -168,6 +183,10 @@ func (s *Store) Clients(ctx context.Context, seenWithin time.Duration) ([]Client
 		client.Hostname = nullString(hostname)
 		client.Label = nullString(label)
 		client.IP = nullString(ip)
+		if limit.Valid {
+			value := limit.Int64
+			client.DailyLimit = &value
+		}
 		clients = append(clients, client)
 	}
 	return clients, rows.Err()

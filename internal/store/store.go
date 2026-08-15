@@ -32,6 +32,10 @@ type Store struct {
 	// which no operation here may disable or archive. Set once at startup from
 	// configuration; see PinCredential.
 	pinned string
+
+	// limits are the site's default daily allowances, which per-row overrides
+	// are resolved against. Set once at startup; see SetLimits.
+	limits Limits
 }
 
 // Options configures Open.
@@ -248,6 +252,31 @@ var migrations = []migration{
 				updated_at INTEGER NOT NULL,
 				PRIMARY KEY (day, host, relayed)
 			)`,
+		},
+	},
+	{
+		version: 3,
+		name:    "allowances",
+		stmts: []string{
+			// Three states, and they are all meaningful. NULL takes the site
+			// default from the configuration; 0 means this one is never capped;
+			// anything else is an override in bytes.
+			//
+			// The alternative — a single number with 0 meaning "default" —
+			// would have left no way to say "never cap this device", which is
+			// exactly what the router's owner wants for their own laptop.
+			`ALTER TABLE credentials ADD COLUMN daily_limit_bytes INTEGER`,
+			`ALTER TABLE clients ADD COLUMN daily_limit_bytes INTEGER`,
+
+			// The weekdays on which this account's owner needs it themselves.
+			// Stored as "mon,wed" rather than as a bitmask so that the column
+			// still says what it means when the database is opened by hand.
+			`ALTER TABLE credentials ADD COLUMN low_usage_days TEXT NOT NULL DEFAULT ''`,
+
+			// Kept separate from a 0 limit so that switching a device back
+			// under the cap restores the number the operator had set, rather
+			// than making them type it again.
+			`ALTER TABLE clients ADD COLUMN uncapped INTEGER NOT NULL DEFAULT 0`,
 		},
 	},
 }

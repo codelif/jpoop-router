@@ -71,32 +71,22 @@ func (s *Store) NamedLogin(ctx context.Context, username string) (LoginCandidate
 	}
 
 	var (
-		cred      Credential
-		attempt   sql.NullInt64
-		success   sql.NullInt64
-		failure   sql.NullInt64
-		lastError sql.NullString
-		secret    []byte
+		cred   Credential
+		secret []byte
 	)
 	row := s.db.QueryRowContext(ctx, `
 		SELECT `+credentialColumns+`, c.secret
 		FROM credentials c
 		WHERE c.username = ? AND c.archived = 0`, username)
-	err := row.Scan(
-		&cred.ID, &cred.Username, &cred.Enabled, &cred.Archived, &cred.Position,
-		&cred.CreatedAt, &cred.UpdatedAt, &attempt, &success, &failure,
-		&cred.LastStatus, &lastError, &secret,
-	)
+	dest, finish := credentialDest(&cred)
+	err := row.Scan(append(dest, &secret)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LoginCandidate{}, ErrNotFound
 	}
 	if err != nil {
 		return LoginCandidate{}, err
 	}
-	cred.LastAttemptAt = nullInt(attempt)
-	cred.LastSuccessAt = nullInt(success)
-	cred.LastFailureAt = nullInt(failure)
-	cred.LastError = nullString(lastError)
+	finish()
 
 	password, err := s.sealer.Open(secret, cred.Username)
 	if err != nil {

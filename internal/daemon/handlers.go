@@ -41,6 +41,7 @@ func (d *Daemon) registerHandlers() {
 	s.Handle(ipc.MethodPreferCredential, d.handlePreferCredential)
 	s.Handle(ipc.MethodArchivedCredentials, d.handleArchivedCredentials)
 	s.Handle(ipc.MethodRestoreCredential, d.handleRestoreCredential)
+	s.Handle(ipc.MethodCredentialLimits, d.handleCredentialLimits)
 
 	s.Handle(ipc.MethodSetEgressMode, d.handleSetEgressMode)
 	s.Handle(ipc.MethodRestartTunnel, d.handleRestartTunnel)
@@ -50,6 +51,7 @@ func (d *Daemon) registerHandlers() {
 
 	s.Handle(ipc.MethodLabelClient, d.handleLabelClient)
 	s.Handle(ipc.MethodBlockClient, d.handleBlockClient)
+	s.Handle(ipc.MethodClientLimits, d.handleClientLimits)
 
 	s.Handle(ipc.MethodAuthVerify, d.handleAuthVerify)
 	s.Handle(ipc.MethodAuthSetPass, d.handleSetPassword)
@@ -336,6 +338,13 @@ func (d *Daemon) enrichClients(clients []store.Client, now time.Time) {
 		if expiry, ok := leaseExpiry[clients[i].MAC]; ok {
 			clients[i].Online = expiry > now.Unix()
 		}
+
+		// The allowance and whether it has been spent, so the console can say
+		// "over its allowance" rather than leaving a device that has quietly
+		// lost forwarding looking like any other.
+		clients[i].LimitBytes = d.store.ClientLimit(clients[i])
+		clients[i].OverAllowance = clients[i].LimitBytes > 0 &&
+			clients[i].TodayRx+clients[i].TodayTx >= clients[i].LimitBytes
 	}
 }
 
@@ -466,17 +475,18 @@ func (d *Daemon) handleRestoreCredential(ctx context.Context, call *ipc.Call) (a
 // store, but only this layer has both, so this is where the console's countdown
 // comes from. Credentials are silently skipped without it, which reads from the
 // outside as the router ignoring perfectly good accounts.
+//
+// The allowance fields beside it are already filled by the store, which has
+// today's spend in the same query it read the row with.
 func (d *Daemon) markCooldowns(credentials []store.Credential) {
-	retry := d.cfg.Captive.RetryCooldown.Or(5 * time.Minute)
-	transient := d.cfg.Captive.ErrorCooldown.Or(time.Minute)
+	account, transient := d.cfg.Captive.Cooldowns()
+	policy := store.RetryPolicy{Account: account, Transient: transient}
 	now := time.Now()
 
 	for i := range credentials {
-		remaining := store.Cooldown(credentials[i], now, retry, transient)
-		if remaining <= 0 {
-			continue
+		if remaining := store.Cooldown(credentials[i], now, policy); remaining > 0 {
+			credentials[i].CooldownUntil = now.Add(remaining).Unix()
 		}
-		credentials[i].CooldownUntil = now.Add(remaining).Unix()
 	}
 }
 
@@ -648,6 +658,61 @@ func (d *Daemon) handleBlockClient(ctx context.Context, call *ipc.Call) (any, er
 		d.log.Error("applying the ruleset after a block change", "error", err)
 		return nil, ipc.Errorf(ipc.CodeUnavailable,
 			"the device was recorded but the packet filter could not be updated")
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+// handleClientLimits sets a device's own daily allowance.
+//
+// A null limit restores the site default; zero, or the uncapped switch, takes
+// the device out of the cap entirely.
+func (d *Daemon) handleClientLimits(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		MAC      string `json:"mac"`
+		Limit    *int64 `json:"limit"`
+		Uncapped bool   `json:"uncapped"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	if err := d.store.SetClientLimits(
+		ctx, params.MAC, params.Limit, params.Uncapped, call.Actor()); err != nil {
+		return nil, asInvalid(err)
+	}
+
+	// Same reasoning as blocking: raising an allowance should let the device
+	// back on now, and lowering one below what it has already spent should take
+	// it off now. Both are the ruleset, so both need it re-applied.
+	if err := d.supervisor.ReapplyRuleset(ctx); err != nil {
+		d.log.Error("applying the ruleset after an allowance change", "error", err)
+		return nil, ipc.Errorf(ipc.CodeUnavailable,
+			"the allowance was recorded but the packet filter could not be updated")
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+// handleCredentialLimits sets an account's own daily allowance and the
+// weekdays its owner needs it themselves.
+//
+// Nothing is applied here: unlike a device, an account is not enforced by the
+// packet filter. The next login pass reads the allowance fresh, and a session
+// already running is handed on by the health cycle once its account is spent.
+func (d *Daemon) handleCredentialLimits(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		ID           int64    `json:"id"`
+		Limit        *int64   `json:"limit"`
+		LowUsageDays []string `json:"low_usage_days"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	days, err := store.ParseDayNames(params.LowUsageDays)
+	if err != nil {
+		return nil, asInvalid(err)
+	}
+	if err := d.store.SetCredentialLimits(
+		ctx, params.ID, params.Limit, days, call.Actor()); err != nil {
+		return nil, asInvalid(err)
 	}
 	return map[string]bool{"ok": true}, nil
 }

@@ -94,6 +94,7 @@ func (s *Server) routes(version string) (http.Handler, error) {
 	mux.Handle("POST /api/credentials/move", s.authenticated(s.handleMoveCredential))
 	mux.Handle("POST /api/credentials/reorder", s.authenticated(s.handleReorderCredentials))
 	mux.Handle("POST /api/credentials/prefer", s.authenticated(s.handlePreferCredential))
+	mux.Handle("POST /api/credentials/limits", s.authenticated(s.handleCredentialLimits))
 
 	mux.Handle("POST /api/egress/mode", s.authenticated(s.handleSetEgressMode))
 	mux.Handle("POST /api/egress/restart", s.authenticated(s.handleRestartTunnel))
@@ -102,6 +103,7 @@ func (s *Server) routes(version string) (http.Handler, error) {
 	mux.Handle("POST /api/uplink/select", s.authenticated(s.handleSelectUplink))
 	mux.Handle("POST /api/clients/label", s.authenticated(s.handleLabelClient))
 	mux.Handle("POST /api/clients/block", s.authenticated(s.handleBlockClient))
+	mux.Handle("POST /api/clients/limits", s.authenticated(s.handleClientLimits))
 
 	// --- static UI ---
 	mux.Handle("GET /", s.staticHandler(assets))

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strconv"
 	"sync"
 	"time"
 
@@ -69,11 +70,23 @@ type Supervisor struct {
 	state        State
 	captiveFails int
 
+	// retryBursts counts consecutive cycles that failed only on conditions
+	// which end by themselves, and so were retried immediately instead of
+	// backed off. Capped, because a gateway stuck on "login limit" would
+	// otherwise turn a five-second courtesy into a permanent poll.
+	retryBursts int
+	retryTimer  *time.Timer
+
 	// appliedRuleset is the digest of the ruleset last installed. The
 	// configuration can change the rules without changing the mode — a new
-	// bypass prefix, the NTP redirects — and a mode that never flips would
-	// otherwise leave those changes rendered but never applied. Empty after a
-	// restart, so the first cycle re-applies once and settles.
+	// bypass prefix, the NTP redirects, a device running out of allowance — and
+	// a mode that never flips would otherwise leave those changes rendered but
+	// never applied. Empty after a restart, so the first cycle re-applies once
+	// and settles.
+	//
+	// Guarded by mu: the health loop writes it, and so does an operator
+	// blocking a device on the socket goroutine. Reach it through
+	// appliedDigest and setAppliedDigest rather than directly.
 	appliedRuleset string
 
 	leaseMu sync.RWMutex
@@ -98,7 +111,14 @@ const (
 	reasonManual  reason = "manual"
 	reasonModeSet reason = "mode-change"
 	reasonStartup reason = "startup"
+	reasonRetry   reason = "retry"
 )
+
+// maxRetryBursts caps how many cycles in a row may skip the backoff because
+// the failure looked like it would clear on its own. About a minute of trying
+// at the transient cooldown, after which the ordinary backoff takes over —
+// long enough to ride out a device signing out, short of a busy loop.
+const maxRetryBursts = 12
 
 // State is the supervisor's view of the router.
 type State struct {
@@ -205,6 +225,40 @@ func (s *Supervisor) Trigger() {
 	}
 }
 
+// appliedDigest returns the digest of the ruleset last installed.
+func (s *Supervisor) appliedDigest() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.appliedRuleset
+}
+
+// setAppliedDigest records the digest of the ruleset just installed.
+func (s *Supervisor) setAppliedDigest(digest string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.appliedRuleset = digest
+}
+
+// scheduleRetry asks for another cycle after the given delay.
+//
+// The health ticker runs on its own slow cadence and the backoff can only
+// make it slower — nothing in Run brings a cycle *forward*. Without this, a
+// five-second cooldown would mean "at the next thirty-second tick", which is
+// not what anybody configuring five seconds is asking for.
+func (s *Supervisor) scheduleRetry(after time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retryTimer != nil {
+		s.retryTimer.Stop()
+	}
+	s.retryTimer = time.AfterFunc(after, func() {
+		select {
+		case s.trigger <- reasonRetry:
+		default:
+		}
+	})
+}
+
 // Run drives the supervisor until the context is cancelled.
 //
 // Two cadences run concurrently: a fast sampling tick that only reads counters,
@@ -289,16 +343,38 @@ func (s *Supervisor) runCycle(ctx context.Context, why reason) time.Time {
 		s.notify()
 	}()
 
-	online := s.ensureCaptive(ctx)
+	online, retryable := s.ensureCaptive(ctx)
 	if !online {
 		// No internet at all. Interception must come down: leaving clients
 		// pointed at a proxy that cannot reach its server means they cannot
 		// even see the portal to authenticate against.
 		s.failOpen(ctx, "no upstream connectivity")
+
+		// A pass that failed only on conditions which end by themselves —
+		// the gateway's login limit is the one that happens — is worth coming
+		// straight back to. Growing the exponential backoff over it would
+		// leave the network down for minutes over something that clears in
+		// seconds, which is what the old policy did.
+		if retryable && s.retryBursts < maxRetryBursts {
+			s.retryBursts++
+			_, transient := s.cfg.Captive.Cooldowns()
+			s.scheduleRetry(transient)
+			return time.Time{}
+		}
+
+		s.retryBursts = 0
 		s.captiveFails++
 		return time.Now().Add(s.backoff())
 	}
 	s.captiveFails = 0
+	s.retryBursts = 0
+
+	// A credential that spends its allowance mid-session, or whose low-usage
+	// window opens while it is signed in, would otherwise keep the session
+	// forever: the probe goes on succeeding, so nothing ever looks for a
+	// different account. Handing the session on is the only thing that makes
+	// either rule bind at all.
+	s.releaseUnavailableSession(ctx)
 
 	requested := s.requestedMode(ctx)
 	if requested == string(config.EgressNative) {
@@ -326,8 +402,8 @@ func (s *Supervisor) backoff() time.Duration {
 
 // ensureCaptive makes sure the router has real internet access, logging in if
 // the portal has expired.
-func (s *Supervisor) ensureCaptive(ctx context.Context) bool {
-	online := s.prober.Online(ctx)
+func (s *Supervisor) ensureCaptive(ctx context.Context) (online, retryable bool) {
+	online = s.prober.Online(ctx)
 	now := time.Now()
 
 	s.store.SetRuntime(ctx, RuntimeCaptiveCheckAt, fmt.Sprint(now.Unix()))
@@ -335,7 +411,7 @@ func (s *Supervisor) ensureCaptive(ctx context.Context) bool {
 	if online {
 		s.setCaptive(ctx, true)
 		s.store.TouchActive(ctx)
-		return true
+		return true, false
 	}
 
 	// The portal intercepts by answering requests it did not originate, so a
@@ -345,39 +421,56 @@ func (s *Supervisor) ensureCaptive(ctx context.Context) bool {
 	s.failOpen(ctx, "captive session expired")
 	s.setCaptive(ctx, false)
 
-	if s.attemptLogin(ctx) {
+	ok, retryable := s.attemptLogin(ctx)
+	if ok {
 		s.setCaptive(ctx, true)
-		return true
+		return true, false
 	}
-	return false
+	return false, retryable
 }
 
 // attemptLogin tries each enabled credential in turn.
-func (s *Supervisor) attemptLogin(ctx context.Context) bool {
+//
+// The second return value says whether the pass failed only for reasons that
+// can clear on their own — a login limit, a portal that answered badly. The
+// caller uses it to decide between trying again in seconds and backing off,
+// because those two cases used to be indistinguishable from up here and both
+// got the exponential backoff.
+func (s *Supervisor) attemptLogin(ctx context.Context) (ok, retryable bool) {
 	candidates, err := s.store.LoginOrder(ctx)
 	if err != nil {
 		s.log.Error("could not read credentials", "error", err)
 		s.store.AddEvent(ctx, store.LevelError, "captive",
 			"Could not read stored credentials", 0, "")
-		return false
+		return false, false
 	}
 	if len(candidates) == 0 {
 		s.store.AddEvent(ctx, store.LevelError, "captive",
 			"No enabled captive credentials are available", 0, "")
-		return false
+		return false, false
 	}
 
 	client := captive.Client(s.cfg.Captive.LoginTimeout.Or(15 * time.Second))
-	retry := s.cfg.Captive.RetryCooldown.Or(5 * time.Minute)
-	transient := s.cfg.Captive.ErrorCooldown.Or(time.Minute)
+	account, transient := s.cfg.Captive.Cooldowns()
+	policy := store.RetryPolicy{Account: account, Transient: transient}
 
-	var skipped int
+	var skipped, tried, transientFailures int
 	for _, candidate := range candidates {
-		if remaining := store.Cooldown(candidate.Credential, time.Now(), retry, transient); remaining > 0 {
+		// An account that has spent the allowance this router gives it, or that
+		// is inside a low-usage window, is not a failure to record — nothing is
+		// wrong with either, and both come back by themselves. Skipping them
+		// here rather than filtering them out of LoginOrder keeps the count
+		// below honest.
+		if !candidate.Available() {
+			skipped++
+			continue
+		}
+		if remaining := store.Cooldown(candidate.Credential, time.Now(), policy); remaining > 0 {
 			skipped++
 			continue
 		}
 
+		tried++
 		s.store.RecordAttempt(ctx, candidate.ID)
 		result := s.captive.Login(ctx, client, candidate.Username, candidate.Password)
 
@@ -399,11 +492,14 @@ func (s *Supervisor) attemptLogin(ctx context.Context) bool {
 				message = "Captive login switched to " + candidate.Username
 			}
 			s.store.AddEvent(ctx, store.LevelInfo, "captive", message, candidate.ID, "")
-			return true
+			return true, false
 		}
 
 		status := outcomeToStatus(result.Outcome)
 		s.store.RecordFailure(ctx, candidate.ID, status, result.Message)
+		if store.Retryable(status) {
+			transientFailures++
+		}
 
 		level := store.LevelWarning
 		if !result.Outcome.Terminal() {
@@ -422,19 +518,23 @@ func (s *Supervisor) attemptLogin(ctx context.Context) bool {
 				"error", result.Message)
 			s.store.AddEvent(ctx, store.LevelError, "captive",
 				"The campus gateway is unreachable: "+result.Message, 0, "")
-			return false
+			return false, false
 		}
 	}
 
 	if skipped == len(candidates) {
-		// Everything is in cooldown; that is the retry policy working, not a
-		// new failure, so it does not deserve an error event of its own.
-		s.log.Info("every credential is in cooldown", "count", skipped)
-		return false
+		// Everything is waiting — cooling down, or out of allowance until
+		// midnight. That is the policy working, not a new failure, so it does
+		// not deserve an error event of its own.
+		s.log.Info("every credential is waiting", "count", skipped)
+		return false, false
 	}
 	s.store.AddEvent(ctx, store.LevelError, "captive",
 		"Captive login failed for all enabled credentials", 0, "")
-	return false
+
+	// Every account we actually reached failed for something that can end on
+	// its own. Worth coming straight back rather than backing off.
+	return false, tried > 0 && transientFailures == tried
 }
 
 // ReleaseSession signs the given credential out of the captive portal.
@@ -478,6 +578,63 @@ func (s *Supervisor) ReleaseSession(ctx context.Context, id int64) error {
 	// credential immediately rather than waiting out the probe interval.
 	s.Trigger()
 	return logoutErr
+}
+
+// releaseUnavailableSession hands the session on when the account holding it
+// may no longer be used — its allowance is spent, or its low-usage window has
+// opened around it.
+//
+// Checked on every cycle rather than only at login, because neither rule would
+// otherwise bind: a session opened at breakfast keeps answering the probe all
+// day, so nothing ever goes looking for a different account. The window case is
+// the one that has to be right. The gateway grants one session per account and
+// only the device that opened it can end it, so an account this router stays
+// signed in with is one its owner cannot sign in with at all — leaving it held
+// through their lab is precisely the harm the window exists to prevent.
+//
+// The lag is at most one cycle, the probe interval, thirty seconds by default.
+func (s *Supervisor) releaseUnavailableSession(ctx context.Context) {
+	active, err := s.store.Runtime(ctx, store.RuntimeActiveCredential, "")
+	if err != nil || active == "" {
+		return
+	}
+	id, err := strconv.ParseInt(active, 10, 64)
+	if err != nil || id <= 0 {
+		return
+	}
+	cred, err := s.store.Credential(ctx, id)
+	if err != nil {
+		return
+	}
+
+	limit, state := s.store.CredentialLimit(cred, time.Now())
+
+	var reason string
+	switch {
+	case state == store.LowUsageBlackout:
+		reason = "is in its low-usage hours and must not be signed in"
+	case limit > 0:
+		spent, err := s.store.CredentialSpentToday(ctx, id)
+		if err != nil || spent < limit {
+			return
+		}
+		reason = "has spent its daily allowance"
+		s.log.Info("the active credential has spent its allowance; handing the session on",
+			"credential", cred.Username, "spent", spent, "allowance", limit)
+	default:
+		return
+	}
+
+	if state == store.LowUsageBlackout {
+		s.log.Info("the active credential is inside its low-usage window; signing it out",
+			"credential", cred.Username)
+	}
+	s.store.AddEvent(ctx, store.LevelInfo, "captive",
+		cred.Username+" "+reason+"; handing the session to the next account", id, "")
+	if err := s.ReleaseSession(ctx, id); err != nil {
+		s.log.Warn("releasing an unavailable session",
+			"credential", cred.Username, "error", err)
+	}
 }
 
 // confirmOnline re-probes a few times after a reported login success.
@@ -547,7 +704,7 @@ func (s *Supervisor) ensureTunnel(ctx context.Context) {
 			store.LevelInfo, "egress", "Tunnel is healthy")
 
 		desired := s.egress.Digest(true)
-		if !s.egress.InterceptActive(ctx) || s.appliedRuleset != desired {
+		if !s.egress.InterceptActive(ctx) || s.appliedDigest() != desired {
 			if err := s.egress.Apply(ctx, egress.ModeTunnelled); err != nil {
 				s.log.Error("enabling tunnelled egress", "error", err)
 				s.store.AddEvent(ctx, store.LevelError, "egress",
@@ -559,7 +716,7 @@ func (s *Supervisor) ensureTunnel(ctx context.Context) {
 				"Transparent routing enabled", 0, "")
 			// The ruleset was replaced, which zeroes the per-device counters.
 			s.meter.Reset()
-			s.appliedRuleset = desired
+			s.setAppliedDigest(desired)
 		}
 		s.setEffectiveMode(ctx, string(egress.ModeTunnelled), true)
 		return
@@ -629,7 +786,7 @@ func (s *Supervisor) failOpen(ctx context.Context, why string) {
 		return
 	}
 	s.meter.Reset()
-	s.appliedRuleset = s.egress.Digest(false)
+	s.setAppliedDigest(s.egress.Digest(false))
 
 	changed, _ := s.store.Transition(ctx, RuntimeTunnelHealthy, "0",
 		store.LevelWarning, "egress", "Failing open to direct routing: "+why)
@@ -648,7 +805,7 @@ func (s *Supervisor) failOpen(ctx context.Context, why string) {
 // a sample of every device's accounting every thirty seconds.
 func (s *Supervisor) applyNative(ctx context.Context, why string) {
 	desired := s.egress.Digest(false)
-	if s.appliedRuleset == desired && !s.egress.InterceptActive(ctx) {
+	if s.appliedDigest() == desired && !s.egress.InterceptActive(ctx) {
 		s.setEffectiveMode(ctx, string(egress.ModeNative), false)
 		return
 	}
@@ -660,19 +817,46 @@ func (s *Supervisor) applyNative(ctx context.Context, why string) {
 		return
 	}
 	s.meter.Reset()
-	s.appliedRuleset = s.egress.Digest(false)
+	s.setAppliedDigest(s.egress.Digest(false))
 	s.setEffectiveMode(ctx, string(egress.ModeNative), false)
 	s.store.Transition(ctx, RuntimeEffectiveMode, string(egress.ModeNative),
 		store.LevelInfo, "egress", "Native routing active: "+why)
 }
 
+// syncDenied re-applies the ruleset when the set of devices denied forwarding
+// has changed, and does nothing at all otherwise.
+//
+// The comparison is the whole point. This is called from the one-second
+// sampling path, and ReapplyRuleset replaces the nftables table — which zeroes
+// every per-device counter. Applying unconditionally here would destroy the
+// accounting the allowance is computed from, once a second, forever.
+//
+// Two things move the set on their own: a device crossing its allowance, and
+// local midnight, when the day's usage rows stop matching and the set empties
+// itself.
+func (s *Supervisor) syncDenied(ctx context.Context) {
+	s.mu.RLock()
+	tunnelling := s.state.EffectiveMode == string(egress.ModeTunnelled)
+	applied := s.appliedRuleset
+	s.mu.RUnlock()
+
+	// Empty means nothing has been applied yet, and the first health cycle
+	// will do it. Applying from here instead would race that cycle for no gain.
+	if applied == "" || s.egress.Digest(tunnelling) == applied {
+		return
+	}
+	if err := s.ReapplyRuleset(ctx); err != nil {
+		s.log.Error("applying the ruleset after an allowance change", "error", err)
+	}
+}
+
 // ReapplyRuleset re-installs the packet filter in whatever mode is currently
 // effective.
 //
-// For changes that alter the ruleset without altering the mode — blocking a
-// device is the one that exists today. It reads the effective mode rather than
-// the requested one, so re-applying while failed open does not quietly drag the
-// router back into tunnelling a tunnel that is still broken.
+// For changes that alter the ruleset without altering the mode: blocking a
+// device, and a device running out of allowance. It reads the effective mode
+// rather than the requested one, so re-applying while failed open does not
+// quietly drag the router back into tunnelling a tunnel that is still broken.
 func (s *Supervisor) ReapplyRuleset(ctx context.Context) error {
 	s.mu.Lock()
 	tunnelling := s.state.EffectiveMode == string(egress.ModeTunnelled)
@@ -690,7 +874,7 @@ func (s *Supervisor) ReapplyRuleset(ctx context.Context) error {
 	// meter has to be told, or the next sample reads the reset as an enormous
 	// negative delta.
 	s.meter.Reset()
-	s.appliedRuleset = s.egress.Digest(tunnelling)
+	s.setAppliedDigest(s.egress.Digest(tunnelling))
 	return nil
 }
 

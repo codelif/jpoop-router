@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ type Config struct {
 	Downstream DownstreamConfig `toml:"downstream"`
 	Uplink     UplinkConfig     `toml:"uplink"`
 	Captive    CaptiveConfig    `toml:"captive"`
+	Limits     LimitsConfig     `toml:"limits"`
 	Egress     EgressConfig     `toml:"egress"`
 	Remote     RemoteConfig     `toml:"remote"`
 	Web        WebConfig        `toml:"web"`
@@ -147,6 +149,94 @@ type CaptiveConfig struct {
 	// MaxBackoff caps the exponential backoff applied when every credential
 	// fails, so a portal outage does not turn into a probe flood.
 	MaxBackoff Duration `toml:"max_backoff"`
+}
+
+// Cooldowns resolves the retry policy from configuration.
+//
+// It exists because there are two callers — the loop that enforces the policy
+// and the snapshot that displays it — and they used to carry a literal default
+// each. A console counting down from one number while the router waited for
+// another is the kind of disagreement nobody notices until it matters.
+func (c CaptiveConfig) Cooldowns() (account, transient time.Duration) {
+	return c.RetryCooldown.Or(5 * time.Minute), c.ErrorCooldown.Or(5 * time.Second)
+}
+
+// The allowances and hours a site gets without saying anything.
+const (
+	DefaultCredentialDaily     = 4e9
+	DefaultClientDaily         = 15e9
+	DefaultLowUsageDaily       = 1e9
+	DefaultLowUsageWindowStart = 8 * 60
+	DefaultLowUsageWindowEnd   = 17 * 60
+)
+
+// LimitsConfig caps what the router will spend in one local day.
+//
+// The two byte figures measure different things and are not meant to add up. A
+// credential's spend is read off the uplink interface, so it includes the
+// router's own traffic and any tunnel overhead; a device's spend comes from
+// nftables counters keyed on its address. Presenting one as the sum of the
+// others would be wrong in both directions.
+type LimitsConfig struct {
+	// CredentialDaily is what one captive account may carry before the router
+	// stops using it. Per-account overrides live in the database.
+	CredentialDaily *Size `toml:"credential_daily"`
+	// ClientDaily is what one downstream device may move before it loses
+	// forwarding for the rest of the day.
+	ClientDaily *Size `toml:"client_daily"`
+
+	// A low-usage day is one where the account's owner needs it themselves — a
+	// lab, a class, an exam. Three periods, and they are not the same:
+	//
+	//   midnight .. start   LowUsageDaily, and tried last
+	//   start .. end        not used at all, and signed out if it holds the
+	//                       session — the gateway grants one session per
+	//                       account, so a session this router is holding is a
+	//                       session its owner cannot open
+	//   end .. midnight     the ordinary allowance, ordinary position
+	//
+	// The middle period is the load-bearing one. Spending little is not the
+	// same as staying out of the way: an account the router is signed in with
+	// is one the person sitting in the lab cannot use at all.
+	LowUsageDaily *Size `toml:"low_usage_daily"`
+	// LowUsageWindowStart is when the router signs out and stops using the
+	// account.
+	LowUsageWindowStart DayTime `toml:"low_usage_window_start"`
+	// LowUsageWindowEnd is when it becomes ordinary again for the rest of the
+	// day. Whatever was spent before the window counts toward that allowance.
+	LowUsageWindowEnd DayTime `toml:"low_usage_window_end"`
+}
+
+// The byte accessors below exist because these are the one group of settings
+// where an absent key and a zero must mean different things. Everywhere else
+// in this file zero means "not set, use the default"; here "0" is a site
+// deliberately asking for no cap at all, and a pointer is the only honest way
+// to tell the two apart. Reading through these keeps the nil out of every
+// caller.
+
+// Credential is the default per-account daily allowance, 0 when uncapped.
+func (l LimitsConfig) Credential() int64 { return sizeOr(l.CredentialDaily, DefaultCredentialDaily) }
+
+// Client is the default per-device daily allowance, 0 when uncapped.
+func (l LimitsConfig) Client() int64 { return sizeOr(l.ClientDaily, DefaultClientDaily) }
+
+// LowUsage is the allowance before a low-usage window opens, 0 when uncapped.
+func (l LimitsConfig) LowUsage() int64 { return sizeOr(l.LowUsageDaily, DefaultLowUsageDaily) }
+
+// WindowStart is when a low-usage window opens and the account is signed out,
+// in minutes since local midnight.
+func (l LimitsConfig) WindowStart() int {
+	return l.LowUsageWindowStart.Or(DefaultLowUsageWindowStart)
+}
+
+// WindowEnd is when a low-usage window closes, in minutes since local midnight.
+func (l LimitsConfig) WindowEnd() int { return l.LowUsageWindowEnd.Or(DefaultLowUsageWindowEnd) }
+
+func sizeOr(size *Size, fallback int64) int64 {
+	if size == nil {
+		return fallback
+	}
+	return max(size.Bytes, 0)
 }
 
 // EgressMode selects how downstream traffic leaves the router.
@@ -492,6 +582,49 @@ func (d Duration) Or(fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d.Duration
+}
+
+// DayTime is a time of day, written "17:00", held as minutes since local
+// midnight.
+//
+// A Duration would have read as "17h", which invites the question "seventeen
+// hours after what" — and the answer, local midnight, is exactly the thing a
+// daily allowance resets on.
+type DayTime struct{ Minutes int }
+
+var dayTimePattern = regexp.MustCompile(`^([0-9]{1,2}):([0-9]{2})$`)
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (d *DayTime) UnmarshalText(text []byte) error {
+	raw := strings.TrimSpace(string(text))
+	if raw == "" {
+		d.Minutes = 0
+		return nil
+	}
+	match := dayTimePattern.FindStringSubmatch(raw)
+	if match == nil {
+		return fmt.Errorf("%q is not a time of day like \"17:00\"", raw)
+	}
+	hours, _ := strconv.Atoi(match[1])
+	minutes, _ := strconv.Atoi(match[2])
+	if hours > 24 || minutes > 59 || (hours == 24 && minutes > 0) {
+		return fmt.Errorf("%q is not a time of day like \"17:00\"", raw)
+	}
+	d.Minutes = hours*60 + minutes
+	return nil
+}
+
+// MarshalText implements encoding.TextMarshaler.
+func (d DayTime) MarshalText() ([]byte, error) {
+	return fmt.Appendf(nil, "%02d:%02d", d.Minutes/60, d.Minutes%60), nil
+}
+
+// Or returns the time of day, or fallback when unset.
+func (d DayTime) Or(fallback int) int {
+	if d.Minutes <= 0 {
+		return fallback
+	}
+	return d.Minutes
 }
 
 // Load reads, defaults, and validates the configuration at path.
@@ -951,6 +1084,15 @@ func (c *Config) Validate() error {
 		if !filepath.IsAbs(path) {
 			add("%s %q must be an absolute path", name, path)
 		}
+	}
+
+	// A window that ends before it starts would silently never open, and the
+	// accounts it was meant to protect would be used all day with nothing in
+	// the log to say why.
+	if start, end := c.Limits.WindowStart(), c.Limits.WindowEnd(); start >= end {
+		add("limits.low_usage_window_start (%02d:%02d) must be before "+
+			"limits.low_usage_window_end (%02d:%02d)",
+			start/60, start%60, end/60, end%60)
 	}
 
 	c.validateFileserver(add)

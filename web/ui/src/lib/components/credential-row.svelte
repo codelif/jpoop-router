@@ -2,11 +2,14 @@
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu/index.js';
   import { Button } from '$lib/components/ui/button/index.js';
   import { Switch } from '$lib/components/ui/switch/index.js';
+  import { Progress } from '$lib/components/ui/progress/index.js';
   import Status from '$lib/components/status.svelte';
+  import AllowanceField from '$lib/components/allowance-field.svelte';
   import EllipsisIcon from '@lucide/svelte/icons/ellipsis';
   import GripIcon from '@lucide/svelte/icons/grip-vertical';
   import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
   import { bytes, dateTime, since } from '$lib/format.js';
+  import { WEEKDAYS, parseDays, share, unlimited } from '$lib/allowance.js';
 
   /**
    * One account in the login rotation.
@@ -24,10 +27,13 @@
     expanded = false,
     events = [],
     reorderable = true,
+    defaultAllowance = 0,
+    window = null,
     onToggle,
     onPrefer,
     onArchive,
     onChangePassword,
+    onSetLimits,
     onExpand,
     onNudge,
     onDragStart,
@@ -66,6 +72,33 @@
 
   const usage = $derived((credential.today_rx ?? 0) + (credential.today_tx ?? 0));
   const lifetime = $derived((credential.lifetime_rx ?? 0) + (credential.lifetime_tx ?? 0));
+
+  // A negative limit means the account is signed out for its low-usage hours,
+  // which is not a cap and must not be drawn as one — a bar against a limit
+  // that does not exist would read as "nearly out of data".
+  const blackout = $derived(credential.low_usage === 'blackout');
+  const capped = $derived(!blackout && !unlimited(credential.limit_bytes));
+  const spentShare = $derived(share(usage, credential.limit_bytes));
+
+  // The low-usage days as the selector holds them, re-read whenever the stored
+  // value changes rather than copied once, so a change made in another tab is
+  // not silently overwritten by whatever this row was showing. `synced` starts
+  // null so the first run seeds the selector.
+  const storedDays = $derived(credential.low_usage_days ?? '');
+  let days = $state([]);
+  let syncedDays = $state(null);
+  $effect(() => {
+    if (syncedDays !== storedDays) {
+      syncedDays = storedDays;
+      days = parseDays(storedDays);
+    }
+  });
+
+  function toggleDay(value) {
+    const next = days.includes(value) ? days.filter((d) => d !== value) : [...days, value];
+    days = next;
+    onSetLimits?.(credential.daily_limit ?? null, next);
+  }
 
   // The portal's own sentence is worth showing only when it says more than the
   // state line already does — otherwise it is the same fact twice, in worse
@@ -163,13 +196,21 @@
     {/if}
   </div>
 
-  <!-- An account that has moved nothing today shows nothing rather than a dash
-       under a label: on a phone that pair costs more width than it is worth,
-       and the column is self-evident where there is room for the label. -->
-  <div class="text-right">
-    {#if usage}
-      <div class="readout text-ink-dim text-[12px]">{bytes(usage)}</div>
-      <div class="silk hidden sm:block">today</div>
+  <!-- An account that has moved nothing today and has no cap shows nothing
+       rather than a dash under a label: on a phone that pair costs more width
+       than it is worth. Once there is an allowance the figure is only half the
+       answer — "1.2 GB" means nothing without the number it is counting
+       towards — so the cap and a bar come with it. -->
+  <div class="w-20 text-right sm:w-24">
+    {#if usage || capped}
+      <div class="readout text-ink-dim text-[12px]">
+        {bytes(usage)}{#if capped}<span class="text-ink-faint"> / {bytes(credential.limit_bytes)}</span>{/if}
+      </div>
+      {#if capped}
+        <Progress value={spentShare} class="mt-1 h-1" />
+      {:else}
+        <div class="silk hidden sm:block">today</div>
+      {/if}
     {/if}
   </div>
 
@@ -236,8 +277,51 @@
           </div>
         </dl>
 
+        <div class="mt-3 max-w-sm space-y-3 border-t pt-3">
+          <AllowanceField
+            id={`allowance-${credential.id}`}
+            limit={credential.daily_limit ?? null}
+            inherited={defaultAllowance}
+            label="Daily allowance"
+            description="What the router will spend on this account in a day."
+            onSave={(limit) => onSetLimits?.(limit, days)}
+          />
+
+          <div class="space-y-1.5">
+            <p class="text-[11px] font-medium">Low-usage days</p>
+            <div class="flex gap-1">
+              {#each WEEKDAYS as weekday (weekday.value)}
+                {@const on = days.includes(weekday.value)}
+                <button
+                  type="button"
+                  class="size-7 rounded-md border text-[11px] transition-colors {on
+                    ? 'bg-primary text-primary-foreground border-primary'
+                    : 'text-ink-faint hover:bg-etch-soft'}"
+                  aria-pressed={on}
+                  aria-label={`${weekday.name}${on ? ' is' : ' is not'} a low-usage day`}
+                  title={weekday.name}
+                  onclick={() => toggleDay(weekday.value)}
+                >
+                  {weekday.label}
+                </button>
+              {/each}
+            </div>
+            <p class="text-ink-faint max-w-prose text-[11px]">
+              Days its owner needs it themselves. On these days the router
+              {#if window}
+                signs out of this account between <span class="readout">{window.start}</span> and
+                <span class="readout">{window.end}</span> and will not log in with it at all;
+              {:else}
+                signs out of this account for the low-usage hours and will not log in with it;
+              {/if}
+              before that it keeps to a small allowance and tries every other account first, and
+              afterwards the ordinary allowance applies to the rest of the day.
+            </p>
+          </div>
+        </div>
+
         {#if events.length > 0}
-          <ul class="mt-2 space-y-0.5">
+          <ul class="mt-3 space-y-0.5 border-t pt-3">
             {#each events as event (event.id)}
               <li class="text-ink-faint flex gap-2 text-[11px]">
                 <span class="readout w-24 flex-none">{since(event.created_at)}</span>

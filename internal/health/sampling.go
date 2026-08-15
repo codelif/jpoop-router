@@ -180,6 +180,12 @@ func (s *Supervisor) sampleClients(ctx context.Context) {
 	s.liveMu.Lock()
 	s.liveClients = live
 	s.liveMu.Unlock()
+
+	// A device that has just crossed its allowance should lose forwarding now,
+	// not at the next health cycle — thirty seconds is a great deal of traffic
+	// on a link this small. This is also what lifts the cap at midnight, when
+	// the day's usage rows stop matching and the set empties itself.
+	s.syncDenied(ctx)
 }
 
 // LiveClientRates returns the most recent per-device throughput.

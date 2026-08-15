@@ -133,6 +133,22 @@ type RouterInfo struct {
 	// can offer to enrol or remove one. The secret itself never leaves the
 	// daemon.
 	TOTPEnrolled bool `json:"totp_enrolled"`
+	// Limits are the site's default daily allowances, so the console can show
+	// what a row inherits when it has no override of its own. Without them an
+	// empty allowance field would be a blank where a number belongs.
+	Limits LimitsInfo `json:"limits"`
+}
+
+// LimitsInfo is the configured allowance policy, as the console needs it.
+type LimitsInfo struct {
+	CredentialDaily int64 `json:"credential_daily"`
+	ClientDaily     int64 `json:"client_daily"`
+	LowUsageDaily   int64 `json:"low_usage_daily"`
+	// The window bounds are minutes since local midnight, so the console can
+	// name the hours in the operator's own wording rather than repeating
+	// figures from a configuration file they may not have open.
+	LowUsageWindowStart int `json:"low_usage_window_start"`
+	LowUsageWindowEnd   int `json:"low_usage_window_end"`
 }
 
 // UplinkProfileInfo is one configured uplink, as the console needs it.
@@ -200,6 +216,13 @@ func (d *Daemon) snapshot(ctx context.Context, params SnapshotParams) (*Snapshot
 				RemoteHost:     d.cfg.Remote.Hostname,
 				UplinkProfiles: uplinkProfiles(d.cfg),
 				TOTPEnrolled:   d.totpEnrolled(),
+				Limits: LimitsInfo{
+					CredentialDaily:     d.cfg.Limits.Credential(),
+					ClientDaily:         d.cfg.Limits.Client(),
+					LowUsageDaily:       d.cfg.Limits.LowUsage(),
+					LowUsageWindowStart: d.cfg.Limits.WindowStart(),
+					LowUsageWindowEnd:   d.cfg.Limits.WindowEnd(),
+				},
 			}
 		})
 

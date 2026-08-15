@@ -110,6 +110,7 @@ const (
 	MethodPreferCredential    = "credential.prefer"
 	MethodArchivedCredentials = "credential.archived"
 	MethodRestoreCredential   = "credential.restore"
+	MethodCredentialLimits    = "credential.limits"
 
 	MethodSetEgressMode = "egress.mode"
 	MethodRestartTunnel = "egress.restart"
@@ -117,8 +118,9 @@ const (
 	MethodCaptiveLogin  = "captive.login"
 	MethodSelectUplink  = "uplink.select"
 
-	MethodLabelClient = "client.label"
-	MethodBlockClient = "client.block"
+	MethodLabelClient  = "client.label"
+	MethodBlockClient  = "client.block"
+	MethodClientLimits = "client.limits"
 
 	MethodAuthVerify    = "auth.verify"
 	MethodAuthSetPass   = "auth.password"
@@ -185,6 +187,8 @@ var registry = map[string]Access{
 	MethodReorderCredentials: AccessMutate,
 	MethodPreferCredential:   AccessMutate,
 	MethodRestoreCredential:  AccessMutate,
+	MethodCredentialLimits:   AccessMutate,
+	MethodClientLimits:       AccessMutate,
 	MethodSetEgressMode:      AccessMutate,
 	MethodRestartTunnel:      AccessMutate,
 	MethodRunHealth:          AccessMutate,

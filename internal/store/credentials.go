@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,10 +50,31 @@ type Credential struct {
 	LastStatus    string `json:"last_status"`
 	LastError     string `json:"last_error"`
 
+	// DailyLimit is this account's own allowance in bytes. Nil takes the site
+	// default; zero means it is never capped.
+	DailyLimit *int64 `json:"daily_limit"`
+	// LowUsageDays are the weekdays its owner needs it themselves, stored as
+	// "mon,wed". See CredentialLimit for what that costs the router.
+	LowUsageDays string `json:"low_usage_days"`
+
 	TodayRx    int64 `json:"today_rx"`
 	TodayTx    int64 `json:"today_tx"`
 	LifetimeRx int64 `json:"lifetime_rx"`
 	LifetimeTx int64 `json:"lifetime_tx"`
+
+	// The four fields below are derived from the allowance policy rather than
+	// stored, and are filled in where the policy is known — the snapshot
+	// builder, for the same reason CooldownUntil is.
+	//
+	// LimitBytes is the allowance in force right now: zero when uncapped, and
+	// LimitUnusable when the account is inside a low-usage window and must not
+	// be used at all.
+	LimitBytes int64 `json:"limit_bytes"`
+	// LowUsageToday says today is one of this account's low-usage days,
+	// whatever the hour; LowUsage says what that means at this moment.
+	LowUsageToday  bool          `json:"low_usage_today"`
+	LowUsage       LowUsageState `json:"low_usage"`
+	AllowanceSpent bool          `json:"allowance_spent"`
 
 	// CooldownUntil is when this credential becomes eligible again, or zero if
 	// it already is. It is derived from the retry policy rather than stored,
@@ -65,34 +87,64 @@ type Credential struct {
 const credentialColumns = `
 	c.id, c.username, c.enabled, c.archived, c.position,
 	c.created_at, c.updated_at, c.last_attempt_at, c.last_success_at,
-	c.last_failure_at, c.last_status, c.last_error`
+	c.last_failure_at, c.last_status, c.last_error,
+	c.daily_limit_bytes, c.low_usage_days`
 
-func scanCredential(scan func(...any) error) (Credential, error) {
+// credentialDest returns scan targets for credentialColumns and a function
+// that folds the nullable ones into the struct once the row has been read.
+//
+// Every query over these columns goes through here. They used to each carry
+// their own copy of the destination list, which meant adding a column was a
+// five-place edit where missing one produced a scan-arity panic at runtime and
+// nothing at all at compile time. Callers that select extra columns append
+// their own targets to the returned slice.
+func credentialDest(cred *Credential) ([]any, func()) {
 	var (
-		cred      Credential
 		attempt   sql.NullInt64
 		success   sql.NullInt64
 		failure   sql.NullInt64
+		limit     sql.NullInt64
 		lastError sql.NullString
 	)
-	err := scan(
+	dest := []any{
 		&cred.ID, &cred.Username, &cred.Enabled, &cred.Archived, &cred.Position,
 		&cred.CreatedAt, &cred.UpdatedAt, &attempt, &success, &failure,
-		&cred.LastStatus, &lastError,
-	)
-	if err != nil {
+		&cred.LastStatus, &lastError, &limit, &cred.LowUsageDays,
+	}
+	return dest, func() {
+		cred.LastAttemptAt = nullInt(attempt)
+		cred.LastSuccessAt = nullInt(success)
+		cred.LastFailureAt = nullInt(failure)
+		cred.LastError = nullString(lastError)
+		if limit.Valid {
+			value := limit.Int64
+			cred.DailyLimit = &value
+		}
+	}
+}
+
+func scanCredential(scan func(...any) error) (Credential, error) {
+	var cred Credential
+	dest, finish := credentialDest(&cred)
+	if err := scan(dest...); err != nil {
 		return Credential{}, err
 	}
-	cred.LastAttemptAt = nullInt(attempt)
-	cred.LastSuccessAt = nullInt(success)
-	cred.LastFailureAt = nullInt(failure)
-	cred.LastError = nullString(lastError)
+	finish()
 	return cred, nil
 }
 
-// Credentials returns every non-archived credential with usage totals attached.
+// Credentials returns every non-archived credential with usage totals and the
+// allowance in force attached.
+//
+// The allowance is resolved here rather than left to callers because this
+// query already has today's spend in hand, and because a Credential that
+// answers "what is my limit" differently depending on who asked for it is a
+// bug waiting to happen. The cooldown is the exception: that one needs the
+// retry policy from the configuration, which this package deliberately cannot
+// see.
 func (s *Store) Credentials(ctx context.Context) ([]Credential, error) {
-	today := Day(s.now())
+	now := s.now()
+	today := Day(now)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+credentialColumns+`,
 			COALESCE(t.rx_bytes, 0), COALESCE(t.tx_bytes, 0),
@@ -114,35 +166,42 @@ func (s *Store) Credentials(ctx context.Context) ([]Credential, error) {
 	var credentials []Credential
 	for rows.Next() {
 		var cred Credential
-		var attempt, success, failure sql.NullInt64
-		var lastError sql.NullString
-		err := rows.Scan(
-			&cred.ID, &cred.Username, &cred.Enabled, &cred.Archived, &cred.Position,
-			&cred.CreatedAt, &cred.UpdatedAt, &attempt, &success, &failure,
-			&cred.LastStatus, &lastError,
-			&cred.TodayRx, &cred.TodayTx, &cred.LifetimeRx, &cred.LifetimeTx,
-		)
-		if err != nil {
+		dest, finish := credentialDest(&cred)
+		dest = append(dest,
+			&cred.TodayRx, &cred.TodayTx, &cred.LifetimeRx, &cred.LifetimeTx)
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		cred.LastAttemptAt = nullInt(attempt)
-		cred.LastSuccessAt = nullInt(success)
-		cred.LastFailureAt = nullInt(failure)
-		cred.LastError = nullString(lastError)
+		finish()
+		s.applyAllowance(&cred, cred.TodayRx+cred.TodayTx, now)
 		credentials = append(credentials, cred)
 	}
 	return credentials, rows.Err()
 }
 
-// Credential returns one credential by ID.
+// Credential returns one credential by ID, with today's spend and the
+// allowance in force attached.
 func (s *Store) Credential(ctx context.Context, id int64) (Credential, error) {
-	row := s.db.QueryRowContext(ctx,
-		`SELECT `+credentialColumns+` FROM credentials c WHERE c.id = ?`, id)
-	cred, err := scanCredential(row.Scan)
+	now := s.now()
+	var cred Credential
+	row := s.db.QueryRowContext(ctx, `
+		SELECT `+credentialColumns+`,
+			COALESCE(u.rx_bytes, 0), COALESCE(u.tx_bytes, 0)
+		FROM credentials c
+		LEFT JOIN usage_daily u ON u.credential_id = c.id AND u.day = ?
+		WHERE c.id = ?`, Day(now), id)
+
+	dest, finish := credentialDest(&cred)
+	err := row.Scan(append(dest, &cred.TodayRx, &cred.TodayTx)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Credential{}, ErrNotFound
 	}
-	return cred, err
+	if err != nil {
+		return Credential{}, err
+	}
+	finish()
+	s.applyAllowance(&cred, cred.TodayRx+cred.TodayTx, now)
+	return cred, nil
 }
 
 // LoginCandidate is a credential paired with its decrypted password, handed to
@@ -158,12 +217,22 @@ type LoginCandidate struct {
 // Starting at the last credential that worked matters: captive portals commonly
 // bind a session to one account, and cycling from the top every time would keep
 // re-authenticating as a different user and churning the session.
+//
+// Two things bend that order. An account inside its low-usage window goes to
+// the back, because its owner is in a lab and the router should reach for
+// anything else first. An account that has spent today's allowance stays in the
+// list with AllowanceSpent set rather than being dropped, so the caller can
+// tell "every account is spent" — a state that ends at midnight — apart from
+// "there are no accounts", which is a configuration fault.
 func (s *Store) LoginOrder(ctx context.Context) ([]LoginCandidate, error) {
+	now := s.now()
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT `+credentialColumns+`, c.secret
+		SELECT `+credentialColumns+`, c.secret,
+			COALESCE(u.rx_bytes, 0) + COALESCE(u.tx_bytes, 0)
 		FROM credentials c
+		LEFT JOIN usage_daily u ON u.credential_id = c.id AND u.day = ?
 		WHERE c.enabled = 1 AND c.archived = 0
-		ORDER BY c.position, c.id`)
+		ORDER BY c.position, c.id`, Day(now))
 	if err != nil {
 		return nil, err
 	}
@@ -175,25 +244,17 @@ func (s *Store) LoginOrder(ctx context.Context) ([]LoginCandidate, error) {
 	)
 	for rows.Next() {
 		var (
-			cred      Credential
-			attempt   sql.NullInt64
-			success   sql.NullInt64
-			failure   sql.NullInt64
-			lastError sql.NullString
-			secret    []byte
+			cred   Credential
+			secret []byte
+			spent  int64
 		)
-		err := rows.Scan(
-			&cred.ID, &cred.Username, &cred.Enabled, &cred.Archived, &cred.Position,
-			&cred.CreatedAt, &cred.UpdatedAt, &attempt, &success, &failure,
-			&cred.LastStatus, &lastError, &secret,
-		)
-		if err != nil {
+		dest, finish := credentialDest(&cred)
+		if err := rows.Scan(append(dest, &secret, &spent)...); err != nil {
 			return nil, err
 		}
-		cred.LastAttemptAt = nullInt(attempt)
-		cred.LastSuccessAt = nullInt(success)
-		cred.LastFailureAt = nullInt(failure)
-		cred.LastError = nullString(lastError)
+		finish()
+
+		s.applyAllowance(&cred, spent, now)
 		candidates = append(candidates, LoginCandidate{Credential: cred})
 		sealed = append(sealed, secret)
 	}
@@ -216,19 +277,46 @@ func (s *Store) LoginOrder(ctx context.Context) ([]LoginCandidate, error) {
 	if err != nil {
 		return nil, err
 	}
-	start := 0
+	wanted := int64(0)
 	if preferred != "" {
-		wanted, convErr := strconv.ParseInt(preferred, 10, 64)
-		if convErr == nil {
-			for i, candidate := range candidates {
-				if candidate.ID == wanted {
-					start = i
-					break
-				}
-			}
+		wanted, _ = strconv.ParseInt(preferred, 10, 64)
+	}
+
+	// Partition first, then rotate inside the ordinary group only. Rotating
+	// the combined list instead would let a preferred account drag itself back
+	// to the front on the very day it is meant to be left alone.
+	//
+	// A restrained account is deferred but still offered, because using it
+	// sparingly is the point. One inside its window goes to the very back and
+	// is left for Available to refuse — kept in the list for the same reason a
+	// spent one is, so that "every account is waiting", which ends by itself,
+	// stays distinguishable from "there are no accounts", which does not.
+	var ordinary, restrained, blackout []LoginCandidate
+	for _, candidate := range candidates {
+		switch candidate.LowUsage {
+		case LowUsageBlackout:
+			blackout = append(blackout, candidate)
+		case LowUsageRestrained:
+			restrained = append(restrained, candidate)
+		default:
+			ordinary = append(ordinary, candidate)
 		}
 	}
-	return append(candidates[start:], candidates[:start]...), nil
+	ordered := append(rotateTo(ordinary, wanted), rotateTo(restrained, wanted)...)
+	return append(ordered, blackout...), nil
+}
+
+// rotateTo moves the named credential to the front, wrapping the rest around
+// it. An id that is not in the slice leaves the order alone.
+func rotateTo(candidates []LoginCandidate, id int64) []LoginCandidate {
+	if id == 0 || len(candidates) == 0 {
+		return candidates
+	}
+	start := slices.IndexFunc(candidates, func(c LoginCandidate) bool { return c.ID == id })
+	if start <= 0 {
+		return candidates
+	}
+	return append(candidates[start:], candidates[:start]...)
 }
 
 // SaveCredentialRequest describes a create-or-update.
@@ -447,21 +535,13 @@ func (s *Store) ArchivedCredentials(ctx context.Context) ([]Credential, error) {
 	credentials := []Credential{}
 	for rows.Next() {
 		var cred Credential
-		var attempt, success, failure sql.NullInt64
-		var lastError sql.NullString
-		err := rows.Scan(
-			&cred.ID, &cred.Username, &cred.Enabled, &cred.Archived, &cred.Position,
-			&cred.CreatedAt, &cred.UpdatedAt, &attempt, &success, &failure,
-			&cred.LastStatus, &lastError,
-			&cred.TodayRx, &cred.TodayTx, &cred.LifetimeRx, &cred.LifetimeTx,
-		)
-		if err != nil {
+		dest, finish := credentialDest(&cred)
+		dest = append(dest,
+			&cred.TodayRx, &cred.TodayTx, &cred.LifetimeRx, &cred.LifetimeTx)
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		cred.LastAttemptAt = nullInt(attempt)
-		cred.LastSuccessAt = nullInt(success)
-		cred.LastFailureAt = nullInt(failure)
-		cred.LastError = nullString(lastError)
+		finish()
 		credentials = append(credentials, cred)
 	}
 	return credentials, rows.Err()
@@ -721,35 +801,79 @@ func (s *Store) TouchActive(ctx context.Context) error {
 	return err
 }
 
+// RetryPolicy is how long each class of failure is left alone.
+//
+// Two durations rather than one, because the portal's verdicts fall into
+// groups that want opposite treatment and used to get the same one.
+type RetryPolicy struct {
+	// Account applies to verdicts about the account itself that only a human
+	// can clear. Retrying these quickly burns attempts and can trip lockout on
+	// the gateway side, so they wait.
+	Account time.Duration
+	// Transient applies to conditions that can end at any moment — including
+	// the gateway's login limit, which ends the instant the other device signs
+	// out. These want the shortest wait that is not a busy loop.
+	Transient time.Duration
+}
+
+// Retryable reports whether a status is one that can clear on its own, and so
+// is worth trying again shortly rather than waiting out a penalty.
+func Retryable(status string) bool {
+	switch status {
+	case StatusSessionLimit, StatusNetworkError, StatusPortalError:
+		return true
+	default:
+		return false
+	}
+}
+
 // Cooldown reports how long remains before a credential should be retried.
 //
-// A definitive rejection — wrong password, quota spent — deserves a long
-// penalty, because retrying immediately just burns attempts and can trip
-// lockout on the portal side. A transient network error deserves a short one.
-func Cooldown(cred Credential, now time.Time, retry, transient time.Duration) time.Duration {
+// Three classes, and the middle one is the reason this is not a single number.
+// A gateway saying the account is out of data will say it again in five
+// seconds and again in five minutes; the only thing that changes it is the
+// portal's own reset, so the account waits until midnight rather than being
+// asked several thousand more times today. A gateway saying somebody else is
+// signed in is telling us about a condition that ends without anybody doing
+// anything, so that one is retried hard. Only a wrong password or a locked
+// account — the two a human has to fix — get a long penalty, and they get it
+// because hammering them is what trips lockout upstream.
+func Cooldown(cred Credential, now time.Time, policy RetryPolicy) time.Duration {
 	if cred.LastFailureAt == 0 {
 		return 0
 	}
+	failedAt := time.Unix(cred.LastFailureAt, 0)
+
 	var penalty time.Duration
 	switch cred.LastStatus {
-	case StatusQuotaExceeded, StatusRejected, StatusTimeExpired, StatusAccountLocked:
-		penalty = retry
-	case StatusNetworkError, StatusPortalError:
-		penalty = transient
-	case StatusSessionLimit:
-		// Somebody else's device holds the session. That is not a fault in the
-		// account and it can end at any moment, so wait the short penalty
-		// rather than the long one — but do wait, because retrying inside the
-		// same cycle would just collect the same refusal.
-		penalty = transient
+	case StatusSessionLimit, StatusNetworkError, StatusPortalError:
+		penalty = policy.Transient
+	case StatusRejected, StatusAccountLocked:
+		penalty = policy.Account
+	case StatusQuotaExceeded, StatusTimeExpired:
+		// The portal's own allowance, not ours. It resets on the calendar, so
+		// a failure recorded on an earlier day tells us nothing about today.
+		if Day(failedAt) != Day(now) {
+			return 0
+		}
+		return midnightAfter(now).Sub(now)
 	default:
 		return 0
 	}
-	elapsed := now.Sub(time.Unix(cred.LastFailureAt, 0))
+
+	elapsed := now.Sub(failedAt)
 	if elapsed >= penalty {
 		return 0
 	}
 	return penalty - elapsed
+}
+
+// midnightAfter is the start of the next local day, which is when every
+// allowance in this system resets.
+func midnightAfter(now time.Time) time.Time {
+	local := now.Local()
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0,
+		local.Location()).AddDate(0, 0, 1)
 }
 
 func credentialTx(ctx context.Context, tx *sql.Tx, id int64) (Credential, error) {

@@ -226,37 +226,88 @@ func TestChangingPasswordClearsCooldown(t *testing.T) {
 	if cred.LastStatus != StatusUnknown {
 		t.Errorf("status = %q, want %q", cred.LastStatus, StatusUnknown)
 	}
-	if remaining := Cooldown(cred, time.Now(), 5*time.Minute, time.Minute); remaining != 0 {
+	if remaining := Cooldown(cred, time.Now(), testPolicy); remaining != 0 {
 		t.Errorf("cooldown = %v, want 0", remaining)
 	}
 }
 
+// testPolicy is the shipped default: a long wait for the two verdicts a human
+// has to clear, and a very short one for everything that clears itself.
+var testPolicy = RetryPolicy{Account: 5 * time.Minute, Transient: 5 * time.Second}
+
 func TestCooldownDependsOnFailureKind(t *testing.T) {
 	now := time.Now()
-	recent := now.Add(-30 * time.Second).Unix()
+	recent := now.Add(-time.Second).Unix()
 
 	tests := []struct {
 		status string
 		want   bool // whether a cooldown should still be pending
 	}{
 		{StatusRejected, true},
+		{StatusAccountLocked, true},
 		{StatusQuotaExceeded, true},
+		{StatusTimeExpired, true},
 		{StatusNetworkError, true},
+		{StatusSessionLimit, true},
+		{StatusPortalError, true},
 		{StatusWorking, false},
 		{StatusUnknown, false},
 	}
 	for _, tt := range tests {
 		cred := Credential{LastStatus: tt.status, LastFailureAt: recent}
-		got := Cooldown(cred, now, 5*time.Minute, time.Minute) > 0
+		got := Cooldown(cred, now, testPolicy) > 0
 		if got != tt.want {
 			t.Errorf("%s: pending = %v, want %v", tt.status, got, tt.want)
 		}
 	}
 
-	// A transient error clears much sooner than a definitive rejection.
-	stale := Credential{LastStatus: StatusNetworkError, LastFailureAt: now.Add(-90 * time.Second).Unix()}
-	if remaining := Cooldown(stale, now, 5*time.Minute, time.Minute); remaining != 0 {
-		t.Errorf("a 90s-old network error should have cleared a 60s cooldown, got %v", remaining)
+	// The whole point of the short penalty: a login limit ends when the other
+	// device signs out, so ten seconds later the account is worth trying again.
+	// Under the old policy this was still a minute from being retried.
+	limited := Credential{
+		LastStatus:    StatusSessionLimit,
+		LastFailureAt: now.Add(-10 * time.Second).Unix(),
+	}
+	if remaining := Cooldown(limited, now, testPolicy); remaining != 0 {
+		t.Errorf("a 10s-old login limit should have cleared a 5s cooldown, got %v", remaining)
+	}
+
+	// A wrong password does not, because retrying it fast is what trips
+	// lockout upstream.
+	wrong := Credential{
+		LastStatus:    StatusRejected,
+		LastFailureAt: now.Add(-10 * time.Second).Unix(),
+	}
+	if remaining := Cooldown(wrong, now, testPolicy); remaining <= 0 {
+		t.Error("a 10s-old rejection should still be waiting out the 5m penalty")
+	}
+}
+
+func TestSpentQuotaWaitsUntilMidnight(t *testing.T) {
+	// Mid-afternoon, so "until midnight" is unambiguously more than any
+	// penalty in the policy and unambiguously less than a day.
+	now := time.Date(2026, 8, 15, 14, 30, 0, 0, time.Local)
+
+	for _, status := range []string{StatusQuotaExceeded, StatusTimeExpired} {
+		cred := Credential{
+			LastStatus:    status,
+			LastFailureAt: now.Add(-time.Minute).Unix(),
+		}
+		remaining := Cooldown(cred, now, testPolicy)
+		if want := 9*time.Hour + 30*time.Minute; remaining != want {
+			t.Errorf("%s: cooldown = %v, want %v", status, remaining, want)
+		}
+	}
+
+	// Yesterday's exhaustion says nothing about today's allowance: the
+	// portal's own quota has reset in between. Without this the account would
+	// be parked until tonight's midnight over a failure that is already stale.
+	stale := Credential{
+		LastStatus:    StatusQuotaExceeded,
+		LastFailureAt: now.AddDate(0, 0, -1).Unix(),
+	}
+	if remaining := Cooldown(stale, now, testPolicy); remaining != 0 {
+		t.Errorf("yesterday's exhaustion = %v, want 0", remaining)
 	}
 }
 

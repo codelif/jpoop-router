@@ -117,15 +117,86 @@ observed public address matches the configured one catches that; checking
 
 ### Retry policy
 
-The portal's verdict decides what happens next. A definitive rejection — wrong
-password, quota spent — puts that account in a long cooldown, because retrying
-immediately burns attempts and can trip lockout upstream. A transient network
-error gets a short one. When every credential is cooling, that is the policy
-working, not a new fault, so it does not generate an event each cycle.
+The portal's verdict decides what happens next, and it falls into three groups
+that want opposite treatment. They used to get two, and the middle group was
+the one that suffered.
+
+| verdict | wait | why |
+|---|---|---|
+| in use elsewhere, gateway unreachable, portal error | `error_cooldown`, 5 s | these end without anybody doing anything |
+| out of data, out of time | until local midnight | the gateway's own allowance; asking again today gets the same answer |
+| wrong password, account locked | `retry_cooldown`, 5 m | a human has to fix these, and hammering trips lockout upstream |
+
+The first row is the one worth explaining. "You have reached the maximum login
+limit" means somebody else's device holds the session, and it stops being true
+the instant they sign out. Under the old policy that cost five minutes of no
+internet for a condition that clears in seconds.
+
+Five seconds only means five seconds if something acts on it. The health tick
+is thirty seconds and the backoff can only make it slower, so a pass that failed
+*only* on this group arms a one-shot timer instead of growing the backoff. That
+is capped at a dozen consecutive cycles, after which the ordinary exponential
+backoff takes over — long enough to ride out a device signing out, short of
+turning a stuck gateway into a permanent poll.
+
+When every credential is waiting — cooling, or out of allowance — that is the
+policy working, not a new fault, so it does not generate an event each cycle.
 
 A portal reporting success is not the same as having internet: some gateways
 answer optimistically and only then bind the session, or fail to. Success is
 confirmed by re-probing before it is believed.
+
+### Daily allowances
+
+Two caps, both reset at local midnight, both overridable per row from the
+console: what one captive account may carry in a day, and what one device may
+move. Defaults live in `[limits]` in the site configuration; an override of `0`
+means never capped, and an absent override inherits.
+
+Neither cap is stored as a flag. Both are recomputed from the current local
+day's usage rows on every reading, which is the whole reset mechanism — nothing
+runs at midnight, the day simply stops matching. It also means raising an
+allowance takes effect on the next reading rather than needing whatever set a
+flag to come back and clear it.
+
+**Accounts.** `LoginOrder` resolves each candidate's allowance against today's
+spend and marks the spent ones rather than dropping them, so "everything is
+spent" — a state that ends at midnight — stays distinguishable from "there are
+no accounts", which is a configuration fault. Nothing is recorded against a
+skipped account: it has not failed, and there is nothing to clear later.
+
+A rule that only bound at login time would never bind at all, because a session
+opened at breakfast keeps answering the probe all day and nothing goes looking
+for another account. So each cycle also checks the account holding the session
+and hands it on when it is spent or has entered a low-usage window, through the
+same `ReleaseSession` an operator uses.
+
+**Low-usage days.** Some accounts belong to people with a lab on particular
+weekdays, who need the account themselves. Those days are marked per account,
+and split into three periods:
+
+| period | what the router does |
+|---|---|
+| midnight → `low_usage_window_start` | keeps to `low_usage_daily`, and tries every other account first |
+| `start` → `low_usage_window_end` | **signs out, and does not use the account at all** |
+| `end` → midnight | ordinary again, with what was spent earlier counted against the normal allowance |
+
+The middle period is not a cap, and the difference matters. The gateway grants
+one session per account and only the device that opened a session can end it,
+so an account this router stays signed in with is one its owner *cannot sign in
+with*. Spending nothing on it would still lock them out of their own account
+for the whole lab. So `CredentialLimit` reports `LimitUnusable` — a sentinel
+distinct from `0`, which already means "no cap" — `LoginOrder` puts those
+accounts at the very back for `Available` to refuse, and the cycle check signs
+one out if the window opens around a session it is already holding. Worst-case
+lag is one probe interval, thirty seconds by default.
+
+The partition happens before the preferred-credential rotation, so a preferred
+account cannot drag itself back to the front on the one day it is meant to be
+left alone.
+
+**Devices.** These are enforced by the packet filter, through the same `blocked`
+set an operator's own block uses — see below.
 
 ## Telemetry
 
@@ -206,6 +277,26 @@ every egress mode change), not that traffic was negative, so the sample is
 discarded rather than recorded. The same reasoning applies to interface
 counters across a reboot, which is why every reading records the boot ID it
 came from.
+
+### Enforcing a device's allowance
+
+A device over its allowance joins the same nftables `blocked` set an operator's
+own block uses — the union is assembled where the ruleset is rendered, and the
+two lists stay separate everywhere else so the console can say "over its
+allowance" rather than "blocked", and so a cap lifting at midnight cannot
+quietly unblock a device somebody blocked on purpose.
+
+The sampling loop re-applies the ruleset when that set changes, and **only**
+when it changes. This guard is load-bearing rather than an optimisation:
+applying replaces the table, which zeroes every per-device counter, so an
+unconditional apply on a one-second path would destroy the accounting the
+allowance is computed from. The ruleset digest already covers the set, so
+comparing it is enough — the same comparison that stops native mode
+re-applying itself every thirty seconds.
+
+A capped device keeps its lease and can still reach the router, exactly like a
+blocked one: it reports a working connection with no internet rather than
+dropping off the network and starting a support call.
 
 ## State
 

@@ -137,3 +137,78 @@ test('an empty paste yields nothing rather than a blank credential', () => {
   assert.deepEqual(parseAccountList(''), []);
   assert.deepEqual(parseAccountList(undefined), []);
 });
+
+test('an account that has spent its allowance says so rather than looking idle', () => {
+  const state = credentialState(account({ allowance_spent: true }), {}, NOW);
+  assert.equal(state.headline, 'allowance spent');
+  assert.equal(state.detail, 'resets at midnight');
+  assert.notEqual(state.hint, '');
+
+  // The router's own allowance and the gateway's quota are different things,
+  // and an operator needs to be able to tell which one stopped the account.
+  const refused = credentialState(account({ last_status: 'quota_exceeded' }), {}, NOW);
+  assert.notEqual(refused.headline, 'allowance spent');
+});
+
+test('a low-usage day is named, not silently reordered', () => {
+  const window = { start: '08:00', end: '17:00' };
+
+  // Before the window: usable, but kept for its owner and tried last.
+  const early = credentialState(account({ low_usage: 'restrained' }), { window }, NOW);
+  assert.equal(early.headline, 'low-usage day');
+  assert.equal(early.detail, 'signed out at 08:00');
+
+  // Inside it: not a cap at all. The router holds no session, and the console
+  // has to say that rather than implying the account merely has little left.
+  const lab = credentialState(account({ low_usage: 'blackout' }), { window }, NOW);
+  assert.equal(lab.headline, 'signed out for the day');
+  assert.equal(lab.detail, 'until 17:00');
+  assert.equal(lab.tone, 'off');
+  assert.match(lab.hint, /08:00/);
+
+  // Blackout outranks a spent allowance and a cooldown: it is the reason the
+  // account is idle, and the more useful thing to read.
+  const both = credentialState(
+    account({ low_usage: 'blackout', allowance_spent: true, cooldown_until: NOW + 60 }),
+    { window },
+    NOW,
+  );
+  assert.equal(both.headline, 'signed out for the day');
+});
+
+test('the next account mirrors the router: restrained last, blackout never', () => {
+  const credentials = [
+    account({ id: 1, username: 'lab', low_usage: 'restrained' }),
+    account({ id: 2, username: 'spent', allowance_spent: true }),
+    account({ id: 3, username: 'ready' }),
+  ];
+
+  // "ready" is third by position but first by policy: the lab account is
+  // deferred and the spent one is not eligible at all.
+  assert.equal(nextCredential(credentials, {}, NOW).username, 'ready');
+
+  // Preferring the lab account must not drag it back to the front — that is
+  // the day the router is meant to leave it alone.
+  assert.equal(nextCredential(credentials, { preferredId: 1 }, NOW).username, 'ready');
+
+  // A restrained account is still better than nothing: using it sparingly is
+  // the point, so the router would reach for it rather than sit offline.
+  assert.equal(nextCredential(credentials.slice(0, 2), {}, NOW).username, 'lab');
+
+  // A blacked-out one never is. The router will not sign in with it, so naming
+  // it as next would be a lie the operator then has to debug.
+  const shuttered = [
+    account({ id: 1, username: 'lab', low_usage: 'blackout' }),
+    account({ id: 2, username: 'spent', allowance_spent: true }),
+  ];
+  assert.equal(nextCredential(shuttered, {}, NOW).username, 'spent');
+  assert.equal(nextCredential([shuttered[0]], {}, NOW), null);
+});
+
+test('a cooldown still wins over an ordinary ready account', () => {
+  const credentials = [
+    account({ id: 1, username: 'cooling', cooldown_until: NOW + 5 }),
+    account({ id: 2, username: 'ready' }),
+  ];
+  assert.equal(nextCredential(credentials, {}, NOW).username, 'ready');
+});

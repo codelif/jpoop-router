@@ -95,7 +95,7 @@ export function countdown(until, now = Date.now() / 1000) {
  */
 export function credentialState(
   credential,
-  { activeId = 0, nextId = 0 } = {},
+  { activeId = 0, nextId = 0, window: windowLabel = null } = {},
   now = Date.now() / 1000,
 ) {
   const verdict = credentialStatus(credential.last_status);
@@ -114,9 +114,48 @@ export function credentialState(
     };
   }
 
+  // The hours somebody needs this account themselves. Not a cap — the router
+  // signs out of it entirely, because the gateway grants one session per
+  // account and a session this router holds is one its owner cannot open.
+  if (credential.low_usage === 'blackout') {
+    return {
+      ...verdict,
+      status: 'muted',
+      headline: 'signed out for the day',
+      detail: windowLabel && `until ${windowLabel.end}`,
+      tone: 'off',
+      hint: `This is one of its low-usage days. Between ${windowLabel?.start ?? 'the window hours'} and ${windowLabel?.end ?? ''} the router stays signed out of it so its owner can use it, and it is not offered for login at all.`,
+    };
+  }
+
+  // The router's own allowance, not the portal's. Distinct from
+  // "quota_exceeded" on purpose: that one is the gateway refusing, this one is
+  // this router declining to spend more of the account than it said it would.
+  if (credential.allowance_spent) {
+    return {
+      ...verdict,
+      status: 'warning',
+      headline: 'allowance spent',
+      detail: 'resets at midnight',
+      tone: 'cooling',
+      hint: 'This account has spent the allowance this router gives it. It comes back at midnight; raise its allowance if you need it sooner.',
+    };
+  }
+
   const waiting = countdown(credential.cooldown_until, now);
   if (waiting) {
     return { ...verdict, headline: verdict.label, detail: `retry in ${waiting}`, tone: 'cooling' };
+  }
+
+  if (credential.low_usage === 'restrained') {
+    return {
+      ...verdict,
+      status: 'muted',
+      headline: 'low-usage day',
+      detail: windowLabel ? `signed out at ${windowLabel.start}` : 'tried last',
+      tone: 'next',
+      hint: 'Its owner needs it later today, so the router keeps to a small allowance, reaches for every other account first, and signs out of it when the window opens.',
+    };
   }
 
   if (credential.id === nextId) {
@@ -141,10 +180,13 @@ export function credentialState(
 /**
  * Resolves which credential the router will reach for next.
  *
- * LoginOrder rotates the enabled list to start at the preferred entry and
- * skips whatever is still cooling. Mirroring that here is what lets the page
- * say "next in line" rather than leaving the operator to work it out from a
- * position column and a set of timestamps.
+ * LoginOrder defers restrained accounts, puts blacked-out ones at the very
+ * back, rotates the ordinary ones to start at the preferred entry, and skips
+ * whatever is cooling or out of allowance. Mirroring that here is what lets the
+ * page say "next in line" rather than leaving the operator to work it out from
+ * a position column and a set of timestamps — and mirroring it *exactly* is why
+ * the partition happens before the rotation here too. A page that guesses
+ * differently from the router is worse than one that says nothing.
  */
 export function nextCredential(
   credentials,
@@ -154,17 +196,23 @@ export function nextCredential(
   const eligible = credentials.filter((credential) => credential.enabled);
   if (eligible.length === 0) return null;
 
-  const start = Math.max(
-    0,
-    eligible.findIndex((credential) => credential.id === (preferredId || activeId)),
-  );
-  const rotated = [...eligible.slice(start), ...eligible.slice(0, start)];
+  const rotate = (group) => {
+    const start = group.findIndex((c) => c.id === (preferredId || activeId));
+    return start <= 0 ? group : [...group.slice(start), ...group.slice(0, start)];
+  };
 
-  return (
-    rotated.find((c) => c.id !== activeId && !countdown(c.cooldown_until, now)) ??
-    rotated.find((c) => c.id !== activeId) ??
-    null
-  );
+  const ordered = [
+    ...rotate(eligible.filter((c) => !c.low_usage)),
+    ...rotate(eligible.filter((c) => c.low_usage === 'restrained')),
+    ...eligible.filter((c) => c.low_usage === 'blackout'),
+  ];
+
+  // A blacked-out account is never the answer, not even as a last resort: the
+  // router will not sign in with it, so naming it as "next" would be a lie.
+  const usable = (c) => c.id !== activeId && c.low_usage !== 'blackout';
+  const available = (c) => usable(c) && !c.allowance_spent && !countdown(c.cooldown_until, now);
+
+  return ordered.find(available) ?? ordered.find(usable) ?? null;
 }
 
 /**

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // minimal is a configuration that must always validate. Tests mutate a copy of
@@ -328,4 +329,107 @@ func writeTemp(t *testing.T, content string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestLimitsDistinguishAbsentFromZero(t *testing.T) {
+	// This is the one group of settings where an absent key and a written
+	// zero have to mean different things: the first inherits a default, the
+	// second is a site asking for no cap at all. Everywhere else in this file
+	// zero means "not set", which is why these are pointers.
+	cfg, err := Parse([]byte(minimal + `
+[limits]
+credential_daily     = "8GB"
+client_daily         = "0"
+low_usage_window_end = "13:30"
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	if got := cfg.Limits.Credential(); got != 8e9 {
+		t.Errorf("credential allowance = %d, want 8e9", got)
+	}
+	if got := cfg.Limits.Client(); got != 0 {
+		t.Errorf("client allowance = %d, want 0 — the file explicitly uncapped it", got)
+	}
+	if got := cfg.Limits.LowUsage(); got != DefaultLowUsageDaily {
+		t.Errorf("low-usage allowance = %d, want the default", got)
+	}
+	if got := cfg.Limits.WindowEnd(); got != 13*60+30 {
+		t.Errorf("window end = %d, want 13:30", got)
+	}
+
+	// A configuration with no [limits] at all still enforces something. An
+	// upgrade that silently stopped capping would spend a set of accounts flat
+	// before anybody noticed the section was missing.
+	bare, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bare.Limits.Client(); got != DefaultClientDaily {
+		t.Errorf("absent client allowance = %d, want %d", got, int64(DefaultClientDaily))
+	}
+}
+
+func TestDayTimeRejectsWhatIsNotATimeOfDay(t *testing.T) {
+	for _, bad := range []string{"17", "17h", "25:00", "17:60", "noon"} {
+		var at DayTime
+		if err := at.UnmarshalText([]byte(bad)); err == nil {
+			t.Errorf("%q was accepted as a time of day", bad)
+		}
+	}
+	var at DayTime
+	if err := at.UnmarshalText([]byte("07:05")); err != nil || at.Minutes != 425 {
+		t.Errorf("07:05 = %d (%v), want 425", at.Minutes, err)
+	}
+	if text, _ := at.MarshalText(); string(text) != "07:05" {
+		t.Errorf("MarshalText = %q, want 07:05", text)
+	}
+}
+
+func TestCooldownsCarryTheShippedDefaults(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, transient := cfg.Captive.Cooldowns()
+	if account != 5*time.Minute {
+		t.Errorf("account cooldown = %v, want 5m", account)
+	}
+	// The short one is what makes "retry the login limit" mean anything.
+	if transient != 5*time.Second {
+		t.Errorf("transient cooldown = %v, want 5s", transient)
+	}
+}
+
+func TestLowUsageWindowMustNotBeInverted(t *testing.T) {
+	// A window that ends before it starts would never open, and the accounts
+	// it was meant to protect would be used all day with nothing in the log to
+	// say why.
+	_, err := Parse([]byte(minimal + `
+[limits]
+low_usage_window_start = "17:00"
+low_usage_window_end   = "08:00"
+`))
+	if err == nil {
+		t.Fatal("an inverted low-usage window was accepted")
+	}
+	if !strings.Contains(err.Error(), "low_usage_window_start") {
+		t.Errorf("the error does not name the offending key: %v", err)
+	}
+
+	// The shipped hours, and the shape an operator is most likely to write.
+	cfg, err := Parse([]byte(minimal + `
+[limits]
+low_usage_window_start = "09:30"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Limits.WindowStart(); got != 9*60+30 {
+		t.Errorf("window start = %d, want 09:30", got)
+	}
+	if got := cfg.Limits.WindowEnd(); got != DefaultLowUsageWindowEnd {
+		t.Errorf("window end = %d, want the default", got)
+	}
 }

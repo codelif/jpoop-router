@@ -66,13 +66,55 @@ probe_url      = "http://connectivitycheck.gstatic.com/generate_204"
 probe_interval = "30s"
 probe_timeout  = "10s"
 login_timeout  = "15s"
-# A credential rejected for quota or a bad password waits this long.
+# A wrong password or a locked account needs a human, and retrying fast risks
+# tripping lockout upstream, so those wait this long.
 retry_cooldown = "5m"
-# A transient network failure deserves a much shorter penalty.
-error_cooldown = "1m"
+# Everything that can clear on its own — the gateway's login limit, an
+# unreachable portal, a garbled answer — waits only this long. The login limit
+# in particular ends the moment the other device signs out, and five minutes of
+# no internet is a steep price for a condition that clears in seconds.
+error_cooldown = "5s"
 # Caps backoff when every credential is failing, so a portal outage does not
 # turn into a probe flood.
 max_backoff = "10m"
+
+# ---------------------------------------------------------------------------
+# Daily allowances.
+#
+# Both reset at local midnight, and both can be overridden per account and per
+# device from the console. "0" means no cap; leaving a key out takes the
+# default shown here.
+#
+# The two figures measure different things and are not meant to add up: an
+# account's spend is read off the uplink interface, so it includes the router's
+# own traffic and tunnel overhead, while a device's comes from nftables
+# counters keyed on its address.
+# ---------------------------------------------------------------------------
+[limits]
+# What one captive account may carry before the router stops using it and
+# moves to the next one in the rotation.
+credential_daily = "4GB"
+# What one downstream device may move before it loses forwarding for the rest
+# of the day. It keeps its lease and can still reach the router.
+client_daily = "15GB"
+
+# A low-usage day is one where an account's owner needs it themselves — a lab,
+# a class, an exam. Mark those days per account in the console. On such a day:
+#
+#   midnight .. start   the router spends at most low_usage_daily on it, and
+#                       tries every other account first
+#   start .. end        it is signed out and not used at all
+#   end .. midnight     ordinary again, with whatever was spent earlier in the
+#                       day counted against the normal allowance
+#
+# The middle period is the important one, and it is not a cap. The gateway
+# grants one session per account and only the device that opened a session can
+# end it, so an account this router stays signed in with is one its owner
+# cannot sign in with at all — spending nothing on it would still lock them out
+# of their own account for the whole lab.
+low_usage_daily        = "1GB"
+low_usage_window_start = "08:00"
+low_usage_window_end   = "17:00"
 
 # ---------------------------------------------------------------------------
 # Egress.

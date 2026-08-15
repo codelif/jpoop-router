@@ -452,6 +452,33 @@ func (s *Server) handleBlockClient(w http.ResponseWriter, r *http.Request, _ ses
 	s.proxyWrite(w, r, ipc.MethodBlockClient, body)
 }
 
+// handleClientLimits sets a device's daily allowance. A null limit restores
+// the site default.
+func (s *Server) handleClientLimits(w http.ResponseWriter, r *http.Request, _ session) {
+	var body struct {
+		MAC      string `json:"mac"`
+		Limit    *int64 `json:"limit"`
+		Uncapped bool   `json:"uncapped"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.proxyWrite(w, r, ipc.MethodClientLimits, body)
+}
+
+// handleCredentialLimits sets an account's daily allowance and low-usage days.
+func (s *Server) handleCredentialLimits(w http.ResponseWriter, r *http.Request, _ session) {
+	var body struct {
+		ID           int64    `json:"id"`
+		Limit        *int64   `json:"limit"`
+		LowUsageDays []string `json:"low_usage_days"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.proxyWrite(w, r, ipc.MethodCredentialLimits, body)
+}
+
 func (s *Server) handleLabelClient(w http.ResponseWriter, r *http.Request, _ session) {
 	var body struct {
 		MAC   string `json:"mac"`

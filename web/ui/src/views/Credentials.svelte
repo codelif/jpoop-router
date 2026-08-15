@@ -19,6 +19,7 @@
   import { api, ApiError } from '$lib/api.js';
   import { bytes, duration } from '$lib/format.js';
   import { credentialState, nextCredential, parseAccountList } from '$lib/credentials.js';
+  import { windowHours } from '$lib/allowance.js';
 
   let { snapshot, act } = $props();
 
@@ -76,9 +77,14 @@
   const active = $derived(credentials.find((c) => c.id === activeId) ?? null);
   const next = $derived(nextCredential(credentials, { activeId, preferredId }, now));
 
+  const window = $derived(windowHours(snapshot.router?.limits));
+
   const states = $derived(
     new Map(
-      credentials.map((c) => [c.id, credentialState(c, { activeId, nextId: next?.id ?? 0 }, now)]),
+      credentials.map((c) => [
+        c.id,
+        credentialState(c, { activeId, nextId: next?.id ?? 0, window }, now),
+      ]),
     ),
   );
 
@@ -471,7 +477,11 @@
               expanded={expandedId === credential.id}
               events={eventsByUsername.get(credential.username) ?? []}
               reorderable={!query}
+              defaultAllowance={snapshot.router?.limits?.credential_daily ?? 0}
+              {window}
               onToggle={(enabled) => toggle(credential, enabled)}
+              onSetLimits={(limit, days) =>
+                act(() => api.credentialLimits(credential.id, limit, days), 'Allowance saved')}
               onPrefer={() =>
                 act(() => api.preferCredential(credential.id), 'Tried first from now on')}
               onArchive={() => (confirmArchive = credential.id)}
