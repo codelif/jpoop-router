@@ -8,6 +8,7 @@
   import PageHeader from '$lib/components/page-header.svelte';
   import EmptyState from '$lib/components/empty-state.svelte';
   import DescriptionList from '$lib/components/description-list.svelte';
+  import LinkQuality from '$lib/components/link-quality.svelte';
   import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
   import { api } from '$lib/api.js';
   import { bitrate, bytes, duration, signalQuality } from '$lib/format.js';
@@ -136,6 +137,8 @@
       />
     </Card.Content>
   </Card.Root>
+
+  <LinkQuality />
 
   <Card.Root class="lg:col-span-2">
     <Card.Header>

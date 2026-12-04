@@ -41,6 +41,7 @@ type Config struct {
 	Firmware   FirmwareConfig   `toml:"firmware"`
 	Time       TimeConfig       `toml:"time"`
 	Tuning     TuningConfig     `toml:"tuning"`
+	Shaping    ShapingConfig    `toml:"shaping"`
 	Paths      PathConfig       `toml:"paths"`
 }
 
@@ -127,6 +128,9 @@ type UplinkProfile struct {
 	Security  Security `toml:"security"`
 	SecretRef string   `toml:"secret_ref"`
 	Hidden    bool     `toml:"hidden"`
+	// nil leaves networkmanager's default, which on brcmfmac means power save
+	// on and latency spikes every time the radio dozes
+	Powersave *bool `toml:"powersave"`
 }
 
 // CaptiveConfig selects and tunes the captive portal driver.
@@ -134,10 +138,23 @@ type CaptiveConfig struct {
 	Driver   string `toml:"driver"`
 	Endpoint string `toml:"endpoint"`
 	ProbeURL string `toml:"probe_url"`
+	// ProbeAltURL is asked alongside ProbeURL, so one provider having a bad
+	// moment is not read as the session being gone
+	ProbeAltURL string `toml:"probe_alt_url"`
 
 	ProbeInterval Duration `toml:"probe_interval"`
 	ProbeTimeout  Duration `toml:"probe_timeout"`
 	LoginTimeout  Duration `toml:"login_timeout"`
+
+	// ProbeRounds and ProbeSpacing: how many failed rounds, how far apart,
+	// before connectivity is declared lost. one dropped packet used to be
+	// enough to tear down every client connection
+	ProbeRounds  int      `toml:"probe_rounds"`
+	ProbeSpacing Duration `toml:"probe_spacing"`
+
+	// KeepaliveInterval is how often the portal is asked whether our session
+	// is still live, the way its own login page does. 0 disables it
+	KeepaliveInterval *Duration `toml:"keepalive_interval"`
 
 	// RetryCooldown is how long a credential rejected for quota or bad
 	// password is skipped before being tried again.
@@ -303,6 +320,11 @@ type XrayConfig struct {
 	// invisible to it and will never fail the router open; clearing this is
 	// the one rollback that does not need a new build.
 	TunnelUDP bool `toml:"tunnel_udp"`
+
+	// PingRelay is the ping helper as the tunnel's far end sees it, normally
+	// its loopback. Empty leaves client pings to the campus, which drops them.
+	// See internal/pingrelay.
+	PingRelay string `toml:"ping_relay"`
 
 	// FailureThreshold is how many consecutive failed egress checks are
 	// tolerated before routing fails open to native.
@@ -536,6 +558,11 @@ type TuningConfig struct {
 	// wake the radio without serving the router's purpose.
 	QuietServices []string `toml:"quiet_services"`
 
+	// JournalMax keeps the journal across reboots, capped at this size. nil
+	// leaves the distribution's volatile journal, which forgets every boot.
+	JournalMax  *Size  `toml:"journal_max"`
+	JournalPath string `toml:"journal_path"`
+
 	// SysctlPath and GovernorUnit are where the rendered artefacts go.
 	SysctlPath   string `toml:"sysctl_path"`
 	GovernorUnit string `toml:"governor_unit"`
@@ -691,6 +718,14 @@ func (c *Config) applyDefaults() {
 
 	setDefault(&c.Captive.Driver, "none")
 	setDefault(&c.Captive.ProbeURL, "http://connectivitycheck.gstatic.com/generate_204")
+	setDefault(&c.Captive.ProbeAltURL, "http://cp.cloudflare.com/generate_204")
+	if c.Captive.ProbeRounds <= 0 {
+		c.Captive.ProbeRounds = 3
+	}
+	setDefaultDuration(&c.Captive.ProbeSpacing, 2*time.Second)
+	if c.Captive.KeepaliveInterval == nil {
+		c.Captive.KeepaliveInterval = &Duration{180 * time.Second}
+	}
 
 	setDefault((*string)(&c.Egress.Mode), string(EgressXray))
 	x := &c.Egress.Xray
@@ -731,6 +766,7 @@ func (c *Config) applyDefaults() {
 	setDefaultInt(&rl.GlobalBurst, 60)
 
 	c.applyFileserverDefaults()
+	c.applyShapingDefaults()
 
 	setDefault((*string)(&c.Time.Mode), string(TimeNone))
 	setDefaultInt(&c.Time.ListenBase, 11123)
@@ -748,6 +784,7 @@ func (c *Config) applyDefaults() {
 	setDefaultInt(&c.Tuning.DNSCacheSize, 10000)
 	setDefault(&c.Tuning.SysctlPath, "/etc/sysctl.d/60-pi-router.conf")
 	setDefault(&c.Tuning.GovernorUnit, "pi-router-tuning.service")
+	setDefault(&c.Tuning.JournalPath, "/etc/systemd/journald.conf.d/60-pi-router.conf")
 	setDefault(&c.Tuning.DNSCachePath,
 		"/etc/NetworkManager/dnsmasq-shared.d/pi-router-cache.conf")
 
@@ -896,6 +933,11 @@ func (c *Config) Validate() error {
 			add("captive.probe_url: %v", err)
 		}
 	}
+	if c.Captive.ProbeAltURL != "" {
+		if err := validateHTTPURL(c.Captive.ProbeAltURL); err != nil {
+			add("captive.probe_alt_url: %v", err)
+		}
+	}
 
 	switch c.Egress.Mode {
 	case EgressNative:
@@ -929,6 +971,11 @@ func (c *Config) Validate() error {
 		}
 		if _, _, err := net.SplitHostPort(x.SOCKSAddr); err != nil {
 			add("egress.xray.socks_addr %q is not host:port", x.SOCKSAddr)
+		}
+		if x.PingRelay != "" {
+			if _, _, err := net.SplitHostPort(x.PingRelay); err != nil {
+				add("egress.xray.ping_relay %q is not host:port", x.PingRelay)
+			}
 		}
 		if net.ParseIP(x.UpstreamDNS) == nil {
 			add("egress.xray.upstream_dns %q is not an IP address", x.UpstreamDNS)
@@ -1096,6 +1143,7 @@ func (c *Config) Validate() error {
 	}
 
 	c.validateFileserver(add)
+	c.validateShaping(add)
 
 	if len(problems) > 0 {
 		sort.Strings(problems)

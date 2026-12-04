@@ -8,6 +8,7 @@ import (
 
 	"github.com/jsimonetti/rtnetlink/v2"
 	"github.com/mdlayher/wifi"
+	"golang.org/x/sys/unix"
 )
 
 // LinkCounters is an interface's cumulative byte and packet counters.
@@ -358,4 +359,72 @@ func BandForFrequency(mhz int) string {
 	default:
 		return ""
 	}
+}
+
+// Readiness is whether an interface can actually carry traffic: carrier alone
+// is not enough, since a link that has just associated has no address yet and
+// every dial out of it fails with "network is unreachable".
+type Readiness struct {
+	Up      bool   `json:"up"`
+	Address string `json:"address,omitempty"`
+	Gateway string `json:"gateway,omitempty"`
+}
+
+// Ready reports whether the interface has carrier, an address and a default
+// route.
+func (r Readiness) Ready() bool { return r.Up && r.Address != "" && r.Gateway != "" }
+
+// Readiness reads the named interface's state in three dumps over the shared
+// connection.
+func (r *LinkReader) Readiness(name string) (Readiness, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.conn == nil {
+		return Readiness{}, errors.New("telemetry: link reader is closed")
+	}
+
+	links, err := r.conn.Link.List()
+	if err != nil {
+		return Readiness{}, fmt.Errorf("telemetry: listing links: %w", err)
+	}
+	var (
+		index uint32
+		state Readiness
+	)
+	for _, link := range links {
+		if link.Attributes != nil && link.Attributes.Name == name {
+			index = link.Index
+			state.Up = link.Attributes.OperationalState == rtnetlink.OperStateUp
+			break
+		}
+	}
+	if index == 0 {
+		return Readiness{}, fmt.Errorf("%w: %s", ErrNoInterface, name)
+	}
+
+	addresses, err := r.conn.Address.List()
+	if err != nil {
+		return state, fmt.Errorf("telemetry: listing addresses: %w", err)
+	}
+	for _, address := range addresses {
+		if address.Index == index && address.Family == unix.AF_INET &&
+			address.Attributes != nil && address.Attributes.Address != nil {
+			state.Address = address.Attributes.Address.String()
+			break
+		}
+	}
+
+	routes, err := r.conn.Route.List()
+	if err != nil {
+		return state, fmt.Errorf("telemetry: listing routes: %w", err)
+	}
+	for _, route := range routes {
+		if route.Family == unix.AF_INET && route.DstLength == 0 &&
+			route.Table == unix.RT_TABLE_MAIN &&
+			route.Attributes.OutIface == index && route.Attributes.Gateway != nil {
+			state.Gateway = route.Attributes.Gateway.String()
+			break
+		}
+	}
+	return state, nil
 }

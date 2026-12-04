@@ -18,6 +18,8 @@ import (
 	"github.com/codelif/pi-router/internal/egress"
 	"github.com/codelif/pi-router/internal/health"
 	"github.com/codelif/pi-router/internal/ipc"
+	"github.com/codelif/pi-router/internal/pingrelay"
+	"github.com/codelif/pi-router/internal/shaper"
 	"github.com/codelif/pi-router/internal/store"
 	"github.com/codelif/pi-router/internal/systemdx"
 	"github.com/codelif/pi-router/internal/telemetry"
@@ -48,6 +50,10 @@ type Daemon struct {
 	leases   *telemetry.LeaseWatcher
 
 	server *ipc.Server
+
+	pingRelay *pingrelay.Relay
+	shaper    *shaper.Shaper
+	autorate  *shaper.Autorate
 
 	// sections caches the parts of a snapshot that are slower to build than
 	// the dashboard's stream asks for them.
@@ -276,6 +282,38 @@ func (d *Daemon) startControlSocket() error {
 func (d *Daemon) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
+	if x := d.cfg.Egress.Xray; d.cfg.Egress.Mode == config.EgressXray && x.PingRelay != "" {
+		d.pingRelay = &pingrelay.Relay{
+			Iface: egress.PingRelayIface, Address: egress.PingRelayAddress,
+			Mark: egress.PingRelayMark, Table: egress.PingRelayTable, Priority: egress.PingRelayPriority,
+			SOCKS: x.SOCKSAddr, Remote: x.PingRelay, Log: d.log.With("component", "pingrelay"),
+		}
+		// pings are a nicety; losing them must never take the router down
+		wg.Go(func() {
+			if err := d.pingRelay.Run(ctx); err != nil {
+				d.log.Error("ping relay stopped", "error", err)
+			}
+		})
+	}
+
+	lan := d.cfg.Downstream.Interface
+	d.shaper = &shaper.Shaper{
+		LAN: lan, IFB: "ifb-" + lan, Router: d.cfg.Downstream.Address().String(),
+		Log: d.log.With("component", "shaper"),
+	}
+	// a router that can't shape still routes; caps just don't hold
+	if err := d.applyShaping(ctx); err != nil {
+		d.log.Error("shaping not installed", "error", err)
+	}
+	if s := d.cfg.Shaping; s.Autorate {
+		d.autorate = &shaper.Autorate{
+			Shaper: d.shaper, Reflector: s.Reflector,
+			DownMin: s.DownloadMin.Bits, DownMax: s.Download.Bits,
+			UpMin: s.UploadMin.Bits, UpMax: s.Upload.Bits,
+			Log: d.log.With("component", "autorate"),
+		}
+		wg.Go(func() { d.autorate.Run(ctx) })
+	}
 
 	wg.Go(func() {
 		if err := d.supervisor.Run(ctx); err != nil {
@@ -369,4 +407,17 @@ func (d *Daemon) WaitHealthy(ctx context.Context, timeout time.Duration) bool {
 		}
 	}
 	return false
+}
+
+// applyShaping installs the site's totals and every device's speed cap.
+func (d *Daemon) applyShaping(ctx context.Context) error {
+	rated, err := d.store.RatedClients(ctx)
+	if err != nil {
+		return err
+	}
+	plan := shaper.Plan{Down: d.cfg.Shaping.Download.Bits, Up: d.cfg.Shaping.Upload.Bits}
+	for _, c := range rated {
+		plan.Devices = append(plan.Devices, shaper.Device{MAC: c.MAC, Down: c.Down, Up: c.Up})
+	}
+	return d.shaper.Apply(ctx, plan)
 }

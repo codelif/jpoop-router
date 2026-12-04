@@ -346,3 +346,53 @@ func cleanError(err error) string {
 	}
 	return text
 }
+
+// Keepalive implements Keepaliver: the same request the portal's own page
+// makes on a timer.
+func (s *Sophos) Keepalive(ctx context.Context, client *http.Client, username string) (Liveness, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	query := url.Values{
+		"mode":        {"192"},
+		"username":    {strings.ToLower(username)},
+		"a":           {strconv.FormatInt(time.Now().UnixMilli(), 10)},
+		"producttype": {"0"},
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		s.endpoint+"/live?"+query.Encode(), nil)
+	if err != nil {
+		return "", err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return "", errors.New(cleanError(err))
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("the portal answered HTTP %d", response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4096))
+	if err != nil {
+		return "", errors.New(cleanError(err))
+	}
+	return parseLiveness(string(body))
+}
+
+func parseLiveness(body string) (Liveness, error) {
+	var answer struct {
+		Ack string `xml:"ack"`
+	}
+	if err := xml.Unmarshal([]byte(body), &answer); err != nil {
+		return "", fmt.Errorf("unreadable keepalive answer: %w", err)
+	}
+	switch strings.ToLower(strings.TrimSpace(answer.Ack)) {
+	case "ack":
+		return LiveAck, nil
+	case "live_off":
+		return LiveOff, nil
+	case "nack", "login_again":
+		return LiveLost, nil
+	}
+	return "", fmt.Errorf("unrecognised keepalive answer %q", collapse(answer.Ack, 40))
+}

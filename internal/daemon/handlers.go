@@ -32,6 +32,7 @@ func (d *Daemon) registerHandlers() {
 	s.Handle(ipc.MethodClients, d.handleClients)
 	s.Handle(ipc.MethodSessions, d.handleSessions)
 	s.Handle(ipc.MethodScan, d.handleScan)
+	s.Handle(ipc.MethodDiag, d.handleDiag)
 
 	s.Handle(ipc.MethodSaveCredential, d.handleSaveCredential)
 	s.Handle(ipc.MethodToggleCredential, d.handleToggleCredential)
@@ -52,6 +53,7 @@ func (d *Daemon) registerHandlers() {
 	s.Handle(ipc.MethodLabelClient, d.handleLabelClient)
 	s.Handle(ipc.MethodBlockClient, d.handleBlockClient)
 	s.Handle(ipc.MethodClientLimits, d.handleClientLimits)
+	s.Handle(ipc.MethodClientRates, d.handleClientRates)
 
 	s.Handle(ipc.MethodAuthVerify, d.handleAuthVerify)
 	s.Handle(ipc.MethodAuthSetPass, d.handleSetPassword)
@@ -687,6 +689,34 @@ func (d *Daemon) handleClientLimits(ctx context.Context, call *ipc.Call) (any, e
 		d.log.Error("applying the ruleset after an allowance change", "error", err)
 		return nil, ipc.Errorf(ipc.CodeUnavailable,
 			"the allowance was recorded but the packet filter could not be updated")
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+// handleClientRates caps a device's speed. Null or zero lifts a direction's
+// cap.
+func (d *Daemon) handleClientRates(ctx context.Context, call *ipc.Call) (any, error) {
+	var params struct {
+		MAC  string `json:"mac"`
+		Down *int64 `json:"down"`
+		Up   *int64 `json:"up"`
+	}
+	if err := call.Bind(&params); err != nil {
+		return nil, err
+	}
+	for _, rate := range []*int64{params.Down, params.Up} {
+		// tc can't shape below a few kbit, and a cap like that is a typo
+		if rate != nil && *rate > 0 && *rate < 64_000 {
+			return nil, ipc.Errorf(ipc.CodeInvalid, "a speed cap must be at least 64 kbit/s")
+		}
+	}
+	if err := d.store.SetClientRates(ctx, params.MAC, params.Down, params.Up, call.Actor()); err != nil {
+		return nil, asInvalid(err)
+	}
+	if err := d.applyShaping(ctx); err != nil {
+		d.log.Error("applying shaping after a speed cap change", "error", err)
+		return nil, ipc.Errorf(ipc.CodeUnavailable,
+			"the speed cap was recorded but the queues could not be updated")
 	}
 	return map[string]bool{"ok": true}, nil
 }

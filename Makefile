@@ -198,6 +198,19 @@ vps-install: ## Install the relay host's half of remote access
 		rm -rf $(VPS_DIR)'
 
 .PHONY: vps-status
+PING_RELAY_PORT ?= 24445
+
+.PHONY: vps-pingrelay
+vps-pingrelay: ssh-control ## Build and install the ping relay helper on the relay host
+	@mkdir -p $(BUILD_DIR)
+	CGO_ENABLED=0 GOOS=$(VPS_GOOS) GOARCH=$(VPS_GOARCH) go build -trimpath -ldflags '$(LDFLAGS)' \
+		-o $(BUILD_DIR)/pingrelay-$(VPS_GOARCH) ./cmd/pingrelay
+	$(SSH) $(VPS) 'rm -rf $(VPS_DIR) && mkdir -m 0700 -p $(VPS_DIR)'
+	$(SCP) -q $(BUILD_DIR)/pingrelay-$(VPS_GOARCH) deploy/vps/pingrelay-install.sh \
+		deploy/vps/templates/pi-router-pingrelay.service $(VPS):$(VPS_DIR)/
+	$(SSH) $(VPS) 'cd $(VPS_DIR) && $(VPS_SUDO) ./pingrelay-install.sh pingrelay-$(VPS_GOARCH) $(PING_RELAY_PORT); \
+		rm -rf $(VPS_DIR)'
+
 vps-status: ## Check the relay host end to end
 	@$(MAKE) --no-print-directory vps-stage
 	$(SSH) -t $(VPS) 'cd $(VPS_DIR) && $(VPS_SUDO) ./status.sh; rm -rf $(VPS_DIR)'

@@ -32,6 +32,7 @@ export const api = {
   clients: () => request('GET', '/api/clients'),
   sessions: () => request('GET', '/api/sessions'),
   scan: () => request('GET', '/api/uplink/scan'),
+  diag: (hours = 24) => request('GET', `/api/diag?hours=${hours}`),
   firmware: () => request('GET', '/api/firmware'),
   backups: () => request('GET', '/api/backups'),
   fileserver: () => request('GET', '/api/fileserver'),
@@ -58,6 +59,7 @@ export const api = {
   blockClient: (mac, blocked) => request('POST', '/api/clients/block', { mac, blocked }),
   clientLimits: (mac, limit, uncapped) =>
     request('POST', '/api/clients/limits', { mac, limit, uncapped }),
+  clientRates: (mac, down, up) => request('POST', '/api/clients/rates', { mac, down, up }),
 };
 
 /** Fifteen minutes at one sample per second, matching the router's own ring. */

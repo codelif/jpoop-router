@@ -43,6 +43,7 @@ func (w *bufferedResponse) Write(body []byte) (int, error) {
 var compressibleResponsePaths = map[string]struct{}{
 	"/api/usage":       {},
 	"/api/samples":     {},
+	"/api/diag":        {},
 	"/api/uplink/scan": {},
 	"/api/firmware":    {},
 	"/api/backups":     {},

@@ -279,6 +279,64 @@ var migrations = []migration{
 			`ALTER TABLE clients ADD COLUMN uncapped INTEGER NOT NULL DEFAULT 0`,
 		},
 	},
+	{
+		version: 4,
+		name:    "link telemetry",
+		stmts: []string{
+			// times here are unix milliseconds: a hiccup is a few hundred of
+			// them, and seconds would round most of it away
+			`CREATE TABLE probes (
+				id         INTEGER PRIMARY KEY,
+				at         INTEGER NOT NULL,
+				kind       TEXT    NOT NULL,
+				verdict    TEXT    NOT NULL,
+				latency_us INTEGER,
+				rounds     INTEGER,
+				target     TEXT    NOT NULL DEFAULT '',
+				detail     TEXT    NOT NULL DEFAULT ''
+			)`,
+			`CREATE INDEX probes_at ON probes(at)`,
+			`CREATE TABLE link_events (
+				id     INTEGER PRIMARY KEY,
+				at     INTEGER NOT NULL,
+				kind   TEXT    NOT NULL,
+				detail TEXT    NOT NULL DEFAULT ''
+			)`,
+			`CREATE INDEX link_events_at ON link_events(at)`,
+			// at is the minute's start in unix seconds
+			`CREATE TABLE link_minute (
+				at            INTEGER PRIMARY KEY,
+				signal_avg    INTEGER,
+				signal_min    INTEGER,
+				gw_sent       INTEGER NOT NULL DEFAULT 0,
+				gw_lost       INTEGER NOT NULL DEFAULT 0,
+				gw_rtt_avg_us INTEGER,
+				gw_rtt_max_us INTEGER,
+				tx_retries    INTEGER,
+				beacon_loss   INTEGER,
+				rx_bitrate    INTEGER,
+				tx_bitrate    INTEGER,
+				not_ready_s   INTEGER NOT NULL DEFAULT 0
+			)`,
+			`CREATE TABLE outages (
+				id         INTEGER PRIMARY KEY,
+				kind       TEXT    NOT NULL,
+				started_at INTEGER NOT NULL,
+				ended_at   INTEGER,
+				cause      TEXT    NOT NULL DEFAULT ''
+			)`,
+			`CREATE INDEX outages_started ON outages(started_at)`,
+		},
+	},
+	{
+		version: 5,
+		name:    "device rates",
+		stmts: []string{
+			// bits per second; null is no cap
+			`ALTER TABLE clients ADD COLUMN rate_down_bps INTEGER`,
+			`ALTER TABLE clients ADD COLUMN rate_up_bps INTEGER`,
+		},
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

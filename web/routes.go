@@ -70,6 +70,7 @@ func (s *Server) routes(version string) (http.Handler, error) {
 	mux.Handle("GET /api/events", s.authenticated(s.handleEvents))
 	mux.Handle("GET /api/usage", s.authenticated(compressResponse("/api/usage", s.handleUsage)))
 	mux.Handle("GET /api/samples", s.authenticated(compressResponse("/api/samples", s.handleSamples)))
+	mux.Handle("GET /api/diag", s.authenticated(compressResponse("/api/diag", s.handleDiag)))
 	mux.Handle("GET /api/clients", s.authenticated(s.handleClients))
 	mux.Handle("GET /api/sessions", s.authenticated(s.handleSessions))
 	mux.Handle("GET /api/uplink/scan", s.authenticated(compressResponse("/api/uplink/scan", s.handleScan)))
@@ -104,6 +105,7 @@ func (s *Server) routes(version string) (http.Handler, error) {
 	mux.Handle("POST /api/clients/label", s.authenticated(s.handleLabelClient))
 	mux.Handle("POST /api/clients/block", s.authenticated(s.handleBlockClient))
 	mux.Handle("POST /api/clients/limits", s.authenticated(s.handleClientLimits))
+	mux.Handle("POST /api/clients/rates", s.authenticated(s.handleClientRates))
 
 	// --- static UI ---
 	mux.Handle("GET /", s.staticHandler(assets))

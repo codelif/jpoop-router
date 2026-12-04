@@ -111,6 +111,7 @@ func (s *Supervisor) sample(ctx context.Context) {
 	if s.wireless != nil {
 		if wireless, err := s.wireless.Read(uplink); err == nil {
 			point.SignalDBm = wireless.SignalDBm
+			s.observeRadio(ctx, wireless)
 		}
 	}
 	point.TemperatureMC = s.readTemperature()
@@ -284,6 +285,9 @@ func (s *Supervisor) maintenance(ctx context.Context) {
 	}
 	if removed, err := s.store.PruneSamples(ctx, 14); err == nil && removed > 0 {
 		s.log.Debug("pruned old telemetry samples", "count", removed)
+	}
+	if removed, err := s.store.PruneTelemetry(ctx); err == nil && removed > 0 {
+		s.log.Debug("pruned old link telemetry", "count", removed)
 	}
 	if removed, err := s.store.PruneClients(ctx, 90); err == nil && removed > 0 {
 		s.log.Info("forgot long-absent clients", "count", removed)

@@ -451,8 +451,8 @@ func TestMigrationThreeUpgradesAnExistingRouter(t *testing.T) {
 	t.Cleanup(func() { upgraded.Close() })
 	upgraded.SetLimits(siteLimits)
 
-	if version, err := upgraded.SchemaVersion(ctx); err != nil || version != 3 {
-		t.Fatalf("upgraded schema version = %d (%v), want 3", version, err)
+	if version, err := upgraded.SchemaVersion(ctx); err != nil || version != len(migrations) {
+		t.Fatalf("upgraded schema version = %d (%v), want %d", version, err, len(migrations))
 	}
 
 	// Rows written before the columns existed must read as "no override", so

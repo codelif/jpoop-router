@@ -164,42 +164,166 @@ func Client(timeout time.Duration) *http.Client {
 	}
 }
 
-// Prober tests whether the router currently has unrestricted internet access.
-type Prober struct {
-	url    string
-	client *http.Client
+// Verdict is what a connectivity check concluded.
+type Verdict string
+
+// Verdicts.
+const (
+	// VerdictOnline: an endpoint answered exactly as promised.
+	VerdictOnline Verdict = "online"
+	// VerdictCaptive: something answered in the endpoints' place, which is
+	// the portal saying our session is gone.
+	VerdictCaptive Verdict = "captive"
+	// VerdictUnreachable: nothing answered at all. that is the uplink, not
+	// the session, and no account is to blame for it.
+	VerdictUnreachable Verdict = "unreachable"
+)
+
+// Check is the outcome of a full connectivity check.
+type Check struct {
+	Verdict Verdict
+	// Rounds is how many rounds it took to reach the verdict.
+	Rounds int
+	// Latency is the first good answer's round trip, zero when there was none.
+	Latency time.Duration
+	// Endpoint is which URL answered first, or the last error seen.
+	Endpoint string
+	Detail   string
 }
 
-// NewProber builds a connectivity prober.
-func NewProber(probeURL string, timeout time.Duration) *Prober {
-	return &Prober{url: probeURL, client: Client(timeout)}
+// Prober tests whether the router currently has unrestricted internet access.
+type Prober struct {
+	urls    []string
+	client  *http.Client
+	rounds  int
+	spacing time.Duration
+}
+
+// NewProber builds a connectivity prober. Empty urls are ignored.
+func NewProber(urls []string, timeout time.Duration, rounds int, spacing time.Duration) *Prober {
+	var kept []string
+	for _, u := range urls {
+		if u != "" {
+			kept = append(kept, u)
+		}
+	}
+	return &Prober{urls: kept, client: Client(timeout), rounds: max(rounds, 1), spacing: spacing}
 }
 
 // ErrProbeInconclusive means the probe could not be completed.
 var ErrProbeInconclusive = errors.New("captive: connectivity probe was inconclusive")
 
-// Online reports whether the probe endpoint answered exactly as expected.
+// Check runs up to the configured number of rounds and returns the first
+// definite answer.
+//
+// a portal interception is definite after one round: waiting longer only
+// keeps clients offline for a session that is already gone. silence is not,
+// since a wireless uplink drops a packet often enough that one quiet round
+// used to tear every client connection down.
+func (p *Prober) Check(ctx context.Context) Check {
+	var last Check
+	for round := 1; round <= p.rounds; round++ {
+		if round > 1 {
+			select {
+			case <-ctx.Done():
+				last.Rounds = round - 1
+				return last
+			case <-time.After(p.spacing):
+			}
+		}
+		last = p.round(ctx)
+		last.Rounds = round
+		if last.Verdict != VerdictUnreachable {
+			return last
+		}
+	}
+	return last
+}
+
+// Online reports whether a single round found the internet.
+func (p *Prober) Online(ctx context.Context) bool {
+	return p.round(ctx).Verdict == VerdictOnline
+}
+
+type answer struct {
+	url     string
+	status  int
+	err     error
+	latency time.Duration
+}
+
+// round asks every endpoint at once and settles on the first 204.
 //
 // The check is deliberately strict. A captive portal's whole purpose is to
 // answer requests it did not originate, so anything other than the exact
-// expected response — a redirect, a login page, a 200 with content where 204
-// was promised — means we are still behind the portal.
-func (p *Prober) Online(ctx context.Context) bool {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, p.url, nil)
+// expected response (a redirect, a login page, a 200 with content where 204
+// was promised) means we are still behind the portal.
+func (p *Prober) round(ctx context.Context) Check {
+	if len(p.urls) == 0 {
+		return Check{Verdict: VerdictUnreachable, Detail: "no probe endpoints are configured"}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	answers := make(chan answer, len(p.urls))
+	for _, target := range p.urls {
+		go func() {
+			answers <- p.ask(ctx, target)
+		}()
+	}
+
+	result := Check{Verdict: VerdictUnreachable}
+	for range p.urls {
+		got := <-answers
+		switch {
+		case got.err == nil && got.status == http.StatusNoContent:
+			return Check{Verdict: VerdictOnline, Latency: got.latency, Endpoint: got.url}
+		case got.err == nil:
+			result.Verdict = VerdictCaptive
+			result.Endpoint = got.url
+			result.Detail = fmt.Sprintf("%s answered HTTP %d instead of 204", got.url, got.status)
+		case result.Verdict == VerdictUnreachable:
+			result.Endpoint = got.url
+			result.Detail = got.err.Error()
+		}
+	}
+	return result
+}
+
+func (p *Prober) ask(ctx context.Context, target string) answer {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return false
+		return answer{url: target, err: err}
 	}
 	// Some portals serve cached 204s to known probe URLs; defeat any cache in
 	// the path so we are testing the network, not a stale answer.
 	request.Header.Set("Cache-Control", "no-cache")
 	request.Header.Set("Pragma", "no-cache")
 
+	started := time.Now()
 	response, err := p.client.Do(request)
 	if err != nil {
-		return false
+		return answer{url: target, err: err, latency: time.Since(started)}
 	}
-	defer func() {
-		response.Body.Close()
-	}()
-	return response.StatusCode == http.StatusNoContent
+	response.Body.Close()
+	return answer{url: target, status: response.StatusCode, latency: time.Since(started)}
+}
+
+// Liveness is a portal's answer to "is this session still live".
+type Liveness string
+
+// Liveness answers.
+const (
+	LiveAck Liveness = "ack"
+	// LiveLost means the portal no longer has a session for us.
+	LiveLost Liveness = "lost"
+	// LiveOff means the portal has keepalive switched off, so asking again
+	// tells us nothing.
+	LiveOff Liveness = "off"
+)
+
+// Keepaliver is a driver that can ask the portal about its session directly,
+// which is cheaper and more specific than inferring it from a probe.
+type Keepaliver interface {
+	Keepalive(ctx context.Context, client *http.Client, username string) (Liveness, error)
 }

@@ -37,13 +37,14 @@ Change it immediately — the console's **Control** page, or `sudo routerctl pas
 
 ```bash
 routerctl status              # one screen: uplink, egress, clients, services
+routerctl diag [--hours N]    # link quality, outages, probes, ping relay, shaping
 routerctl events -n 50        # recent health and audit events
 routerctl clients             # devices, live rates, today's traffic
 routerctl scan                # visible access points
 
 sudo routerctl health         # force a health cycle now
 sudo routerctl login          # force a captive portal login
-sudo routerctl egress direct  # stop tunnelling
+sudo routerctl egress direct  # steer new flows directly
 sudo routerctl egress tunnelled
 
 sudo routerctl converge --dry-run   # what has drifted from site.toml
@@ -52,11 +53,12 @@ sudo routerctl check                # validate configuration and secrets
 
 From the workstation: `make status`, `make logs`, `make converge-check`.
 
-The relay host, if remote access is enabled, has its own two:
+The relay host, if remote access or the ping relay is enabled, has its own targets:
 
 ```bash
-make vps-install VPS=relay      # apply deploy/vps/relay.env there
-make vps-status  VPS=relay      # check the whole path, hop by hop
+make vps-install VPS=relay                         # apply deploy/vps/relay.env there
+make vps-status  VPS=relay                         # check the whole path, hop by hop
+make vps-pingrelay VPS=relay VPS_GOARCH=arm64      # install the ICMP echo helper on the VPS
 ```
 
 ### Rolling out the VPS cache
@@ -157,13 +159,35 @@ sudo routerctl status
 sudo nft list table ip pi_router
 ```
 
-The fastest way out of a bad routing state is to remove interception entirely:
+The fastest way out of a bad routing state is to stop steering new flows into
+the tunnel:
 
 ```bash
 sudo routerctl egress direct
 ```
 
-Clients route directly and immediately. Then diagnose the tunnel at leisure.
+Steering flips a single element in the `tunnel_on` nftables set rather than
+reloading the table. Flows already established stay pinned to their original
+path via conntrack marks (`0x2` tunnel, `0x4` direct), while new flows go
+direct immediately. When the tunnel recovers, new flows return to it without
+tearing down active direct TCP sessions; direct UDP flows move back to the
+tunnel on the next datagram because campus drops direct UDP.
+
+### Checking link quality and hiccups
+
+Use `routerctl diag` (default 24 hours, or `--hours N`) to inspect recent
+smoothness and outages, or open the **Link quality** card on the console's
+**Uplink** page (backed by `GET /api/diag`):
+
+```bash
+sudo routerctl diag --hours 6
+```
+
+It prints current uplink, radio, steering, ping relay, and shaping/autorate
+state followed by gateway ping loss and RTT, signal averages, radio retries and
+beacon loss, recorded `uplink`/`captive`/`tunnel` outages, probe latency
+percentiles (p50/p95/max), link events, non-clean probes, and recent
+`wpa_supplicant`/`NetworkManager` disconnect lines with 802.11 reason codes.
 
 ### Name resolution is slow
 
@@ -196,23 +220,75 @@ If clients can route but resolve nothing, the tunnel is down and
 `tuning.dns_fallback` is empty — the cache has one upstream and it is closed.
 Add resolvers this network can reach and converge.
 
-### Latency is fine until somebody downloads
+### Bandwidth shaping, per-device speed caps, and autorate
 
-Measure it before changing anything:
+To keep one busy client from spiking everyone else's latency and to cap
+individual devices, configure `[shaping]` in `site.toml`:
 
-```bash
-scripts/bufferbloat.sh pi
+```toml
+[shaping]
+download = "45mbit"
+upload   = "40mbit"
+autorate = true
 ```
 
-It samples round-trip time to the relay host while idle and again under a real
-download, and reports the difference in p95 with a recommendation. Do not
-reach for a shaper on the strength of the qdisc counters: this router shows
-`backlog 0b 0p` and no AQM drops even while queueing badly, because the
-queues live in the wireless chip's firmware below the qdisc and in the campus
-access point above it. Neither is visible to `tc`.
+Rates accept only tc bit spellings (`bit`, `kbit`, `mbit`, `gbit`). Run
+`make converge` after enabling shaping so `tuning/modules` writes
+`/etc/modules-load.d/pi-router.conf` and loads the required kernel modules
+(`ifb`, `sch_htb`, `sch_cake`, `sch_fq_codel`, `cls_flower`, `cls_matchall`,
+`act_mirred`); `routerd` runs with `ProtectKernelModules=true` and cannot load
+them itself. Restart `routerd` if only `router.toml` changed.
 
-On this deployment the answer was +41 ms at p95, which is not worth 10-15% of
-a 54 Mbit link to fix.
+Per-device download and upload caps (in Mbit/s, minimum 0.064 Mbit/s, empty to
+lift) are set from the device sheet on the console's **Clients** page. Inspect
+the live queues and autorate state with:
+
+```bash
+sudo routerctl diag | grep shaping
+sudo /usr/sbin/tc -s class show dev eth0
+sudo /usr/sbin/tc -s class show dev ifb-eth0
+```
+
+When `autorate = true`, `routerd` times a TCP handshake to `shaping.reflector`
+(defaulting to the xray `server:port`) every second. If 2 of the last 3 probes
+exceed the rolling baseline by more than 20 ms while a direction is over 50%
+loaded, it cuts that direction's HTB ceiling to 90% of achieved throughput and
+holds for 3 seconds, ramping back up when latency is clean. Because `SetTotals`
+uses `tc class change`, autorate adjustments do not drop queued packets. If
+`download` and `upload` are unset and no devices are capped, the shaper removes
+its qdiscs and returns `eth0` to `mq`/`fq`.
+
+To measure bufferbloat directly before tuning ceilings, run
+`scripts/bufferbloat.sh pi`.
+
+### Client pings do not work (ping relay)
+
+Because the campus drops outbound ICMP and xray only carries TCP and UDP,
+client `ping` relies on `[egress.xray].ping_relay` (for example
+`"127.0.0.1:24445"`).
+
+Install the hardened helper on the VPS with:
+
+```bash
+make vps-pingrelay VPS=relay VPS_GOARCH=arm64
+```
+
+Verify the path on the router:
+
+```bash
+sudo routerctl diag | grep "ping relay"
+ip rule show pref 101
+ip route show table 102
+ip addr show dev pirelay0
+```
+
+`nftables` marks client ICMP echo requests with `0x8`; `ip rule` priority 101
+sends marked packets to table 102 via TUN `pirelay0`, and `routerd` forwards
+them over the xray SOCKS inbound to `pi-router-pingrelay` on the VPS loopback.
+Note that the VPS helper refuses non-public destination addresses, so pings to
+private or campus IPs time out when sent through the relay, and the VPS xray
+config must permit reaching `127.0.0.1:24445` (ideally blocking the rest of
+`127.0.0.0/8`).
 
 ### `ssh` to the router feels slow to get a prompt
 
@@ -451,6 +527,7 @@ be watching.
 | `/etc/pi-router/relay_known_hosts` | the relay host's pinned key |
 | `/etc/ssh/sshd_config.d/60-pi-router.conf` | keepalives on the router's own sshd |
 | `/etc/sysctl.d/60-pi-router.conf` | rendered from `[tuning]` |
+| `/etc/modules-load.d/pi-router.conf` | kernel modules for traffic shaping |
 | `/etc/systemd/system/pi-router-tuning.service` | pins the CPU governor |
 | `/etc/NetworkManager/dnsmasq-shared.d/pi-router-cache.conf` | the LAN resolver's cache |
 | `/var/lib/pi-router/router.db` | credentials, usage, events, sessions |

@@ -72,3 +72,45 @@ func TestGovernorUnitSurvivesReboot(t *testing.T) {
 		t.Errorf("systemd will expand $policy before sh sees it:\n%s", rendered)
 	}
 }
+
+// the cap is written in journald's own base-1024 units, so "64MiB" lands as 64M
+func TestJournalIsPersistentAndCapped(t *testing.T) {
+	rendered := renderJournal(load(t, site+"\n[tuning]\njournal_max = \"64MiB\"\n"))
+
+	for _, want := range []string{"Storage=persistent", "SystemMaxUse=64M"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("journal drop-in is missing %q:\n%s", want, rendered)
+		}
+	}
+}
+
+func TestPowersaveMapsToNetworkManagerEnum(t *testing.T) {
+	profile := func(extra string) string {
+		return strings.Replace(site, `security = "wpa-psk"
+secret_ref = "uplink.ap-5g.key"`, `security = "none"`+extra, 1)
+	}
+
+	for _, tc := range []struct {
+		extra string
+		want  string
+	}{
+		{"\npowersave = false", "disable"},
+		{"\npowersave = true", "enable"},
+		{"", ""},
+	} {
+		cfg := load(t, profile(tc.extra))
+		settings, err := (&Converger{cfg: cfg}).uplinkSettings(cfg.Uplink.Profiles[0])
+		if err != nil {
+			t.Fatalf("uplinkSettings: %v", err)
+		}
+		got := ""
+		for _, s := range settings {
+			if s.key == "802-11-wireless.powersave" {
+				got = s.value
+			}
+		}
+		if got != tc.want {
+			t.Errorf("powersave %q rendered %q, want %q", tc.extra, got, tc.want)
+		}
+	}
+}

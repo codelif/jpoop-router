@@ -56,7 +56,11 @@ func cmdConverge(ctx context.Context, opts options) error {
 	if err != nil {
 		return err
 	}
-	secrets, err := config.LoadSecrets(cfg.Paths.Secrets)
+	secretsPath := cfg.Paths.Secrets
+	if opts.secretsPath != "" {
+		secretsPath = opts.secretsPath
+	}
+	secrets, err := config.LoadSecrets(secretsPath)
 	if err != nil {
 		return fmt.Errorf("converge needs the secrets file: %w", err)
 	}
@@ -253,12 +257,15 @@ func readPassword(prompt string) (string, error) {
 		return string(raw), nil
 	}
 
-	scanner := bufio.NewScanner(os.Stdin)
-	if !scanner.Scan() {
+	if !stdinLines.Scan() {
 		return "", errors.New("no password was supplied on stdin")
 	}
-	return scanner.Text(), scanner.Err()
+	return stdinLines.Text(), stdinLines.Err()
 }
+
+// one scanner for the whole run: a fresh one per prompt buffers past its own
+// line, and the confirmation then finds stdin already drained
+var stdinLines = bufio.NewScanner(os.Stdin)
 
 func cmdFirmware(ctx context.Context, opts options) error {
 	if len(opts.args) == 0 {

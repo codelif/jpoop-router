@@ -376,7 +376,7 @@ func TestProberRequiresExactResponse(t *testing.T) {
 			server := httptest.NewServer(tt.handler)
 			defer server.Close()
 
-			prober := NewProber(server.URL, 5*time.Second)
+			prober := NewProber([]string{server.URL}, 5*time.Second, 1, 0)
 			if got := prober.Online(t.Context()); got != tt.want {
 				t.Errorf("Online() = %v, want %v", got, tt.want)
 			}
@@ -385,7 +385,7 @@ func TestProberRequiresExactResponse(t *testing.T) {
 }
 
 func TestProberHandlesUnreachableEndpoint(t *testing.T) {
-	prober := NewProber("http://127.0.0.1:1/generate_204", time.Second)
+	prober := NewProber([]string{"http://127.0.0.1:1/generate_204"}, time.Second, 1, 0)
 	if prober.Online(t.Context()) {
 		t.Error("an unreachable probe endpoint must not report online")
 	}
@@ -410,5 +410,54 @@ func TestNewSelectsDriver(t *testing.T) {
 	}
 	if _, err := New(config.CaptiveConfig{Driver: "meraki"}); err == nil {
 		t.Error("expected an error for an unknown driver")
+	}
+}
+
+func TestOneEndpointDownIsStillOnline(t *testing.T) {
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer good.Close()
+
+	prober := NewProber([]string{"http://127.0.0.1:1/generate_204", good.URL}, time.Second, 3, 10*time.Millisecond)
+	check := prober.Check(t.Context())
+	if check.Verdict != VerdictOnline || check.Rounds != 1 {
+		t.Errorf("check = %+v, want online in one round", check)
+	}
+}
+
+func TestInterceptionIsDefiniteSilenceIsNot(t *testing.T) {
+	portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://172.16.68.6:8090/", http.StatusFound)
+	}))
+	defer portal.Close()
+
+	// the portal answering is the session being gone; no point asking again
+	check := NewProber([]string{portal.URL}, time.Second, 3, 10*time.Millisecond).Check(t.Context())
+	if check.Verdict != VerdictCaptive || check.Rounds != 1 {
+		t.Errorf("check = %+v, want captive after one round", check)
+	}
+
+	check = NewProber([]string{"http://127.0.0.1:1/"}, time.Second, 3, 10*time.Millisecond).Check(t.Context())
+	if check.Verdict != VerdictUnreachable || check.Rounds != 3 {
+		t.Errorf("check = %+v, want unreachable after every round", check)
+	}
+}
+
+func TestKeepaliveAnswers(t *testing.T) {
+	wrap := func(ack string) string {
+		return `<?xml version='1.0' ?><liverequestresponse><ack><![CDATA[` + ack +
+			`]]></ack><livemessage><![CDATA[]]></livemessage></liverequestresponse>`
+	}
+	for ack, want := range map[string]Liveness{
+		"ack": LiveAck, "live_off": LiveOff, "login_again": LiveLost, "nack": LiveLost,
+	} {
+		got, err := parseLiveness(wrap(ack))
+		if err != nil || got != want {
+			t.Errorf("%s: got %q, %v; want %q", ack, got, err, want)
+		}
+	}
+	if _, err := parseLiveness(wrap("bogus")); err == nil {
+		t.Error("an unknown answer must be an error, not a verdict")
 	}
 }

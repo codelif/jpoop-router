@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -24,6 +25,11 @@ type Client struct {
 	// Uncapped exempts the device from the allowance while remembering
 	// whatever DailyLimit was set alongside it.
 	Uncapped bool `json:"uncapped"`
+
+	// RateDown and RateUp cap the device's speed in bits per second; nil is
+	// no cap.
+	RateDown *int64 `json:"rate_down"`
+	RateUp   *int64 `json:"rate_up"`
 
 	// Live rates, filled from the daemon's in-memory counters rather than
 	// the database.
@@ -152,7 +158,7 @@ func (s *Store) Clients(ctx context.Context, seenWithin time.Duration) ([]Client
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT c.mac, c.hostname, c.label, c.ip, c.first_seen_at, c.last_seen_at,
-			c.blocked, c.daily_limit_bytes, c.uncapped,
+			c.blocked, c.daily_limit_bytes, c.uncapped, c.rate_down_bps, c.rate_up_bps,
 			COALESCE(u.rx_bytes, 0), COALESCE(u.tx_bytes, 0)
 		FROM clients c
 		LEFT JOIN client_usage_daily u ON u.mac = c.mac AND u.day = ?
@@ -172,10 +178,11 @@ func (s *Store) Clients(ctx context.Context, seenWithin time.Duration) ([]Client
 			hostname sql.NullString
 			ip       sql.NullString
 			limit    sql.NullInt64
+			down, up sql.NullInt64
 		)
 		err := rows.Scan(&client.MAC, &hostname, &label, &ip,
 			&client.FirstSeenAt, &client.LastSeenAt, &client.Blocked,
-			&limit, &client.Uncapped,
+			&limit, &client.Uncapped, &down, &up,
 			&client.TodayRx, &client.TodayTx)
 		if err != nil {
 			return nil, err
@@ -187,6 +194,8 @@ func (s *Store) Clients(ctx context.Context, seenWithin time.Duration) ([]Client
 			value := limit.Int64
 			client.DailyLimit = &value
 		}
+		client.RateDown = nullablePositive(down)
+		client.RateUp = nullablePositive(up)
 		clients = append(clients, client)
 	}
 	return clients, rows.Err()
@@ -274,4 +283,83 @@ func (s *Store) PruneClients(ctx context.Context, retainDays int) (int64, error)
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+// SetClientRates caps a device's speed in bits per second; nil or zero lifts
+// that direction's cap.
+func (s *Store) SetClientRates(ctx context.Context, mac string, down, up *int64, actor string) error {
+	normalized := NormalizeMAC(mac)
+	if normalized == "" {
+		return ErrNotFound
+	}
+	down, up = positive(down), positive(up)
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx,
+			`UPDATE clients SET rate_down_bps = ?, rate_up_bps = ? WHERE mac = ?`,
+			nullableLimit(down), nullableLimit(up), normalized)
+		if err != nil {
+			return err
+		}
+		if affected, _ := result.RowsAffected(); affected == 0 {
+			return ErrNotFound
+		}
+		return addEventTx(ctx, tx, s.unix(), LevelInfo, "clients",
+			"Set the speed of "+normalized+" to "+describeRate(down)+" down, "+
+				describeRate(up)+" up", 0, actor)
+	})
+}
+
+// RatedClient is a device with a speed cap in at least one direction.
+type RatedClient struct {
+	MAC      string
+	Down, Up int64 // bits per second, 0 when that direction is uncapped
+}
+
+// RatedClients lists every device with a speed cap, for the shaper.
+func (s *Store) RatedClients(ctx context.Context) ([]RatedClient, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT mac, COALESCE(rate_down_bps, 0), COALESCE(rate_up_bps, 0)
+		FROM clients
+		WHERE rate_down_bps > 0 OR rate_up_bps > 0
+		ORDER BY mac`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var rated []RatedClient
+	for rows.Next() {
+		var c RatedClient
+		if err := rows.Scan(&c.MAC, &c.Down, &c.Up); err != nil {
+			return nil, err
+		}
+		rated = append(rated, c)
+	}
+	return rated, rows.Err()
+}
+
+func positive(v *int64) *int64 {
+	if v == nil || *v <= 0 {
+		return nil
+	}
+	return v
+}
+
+func nullablePositive(v sql.NullInt64) *int64 {
+	if !v.Valid || v.Int64 <= 0 {
+		return nil
+	}
+	value := v.Int64
+	return &value
+}
+
+func describeRate(v *int64) string {
+	switch {
+	case v == nil:
+		return "unlimited"
+	case *v >= 1e6:
+		return strconv.FormatFloat(float64(*v)/1e6, 'f', -1, 64) + " Mbit/s"
+	default:
+		return strconv.FormatFloat(float64(*v)/1e3, 'f', -1, 64) + " kbit/s"
+	}
 }

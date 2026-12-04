@@ -142,6 +142,8 @@ func run(argv []string) error {
 		return cmdClients(ctx, opts)
 	case "scan":
 		return cmdScan(ctx, opts)
+	case "diag":
+		return cmdDiag(ctx, opts)
 	case "egress":
 		return cmdEgress(ctx, opts)
 	case "health":

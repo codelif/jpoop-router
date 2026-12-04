@@ -91,8 +91,8 @@ func (c *Controller) tunnelExits() []string {
 // from one place: a digest computed without them would not change when a
 // device is blocked or when the tunnel's server resolves to a new address, and
 // the supervisor would never re-apply.
-func (c *Controller) Digest(tunnelling bool) string {
-	return RulesetDigest(c.cfg, tunnelling, c.blockedMACs(), c.tunnelExits())
+func (c *Controller) Digest() string {
+	return RulesetDigest(c.cfg, c.blockedMACs(), c.tunnelExits())
 }
 
 // Runner executes a privileged command. Injected so tests can assert on the
@@ -129,46 +129,59 @@ func New(cfg *config.Config, systemd *systemdx.Manager, runner Runner) *Controll
 	return &Controller{cfg: cfg, systemd: systemd, runner: runner}
 }
 
-// Apply moves the router into the requested mode.
+// Install loads the whole table and the policy route tproxy depends on.
 //
-// The ordering in each direction is deliberate and is the whole safety story:
+// steering says what the switch should hold in the fresh table, so a reload
+// never flips the mode as a side effect. a reload zeroes the counters but not
+// the pins, which live in conntrack.
 //
-//   - Turning tunnelling *on*, the proxy must be confirmed healthy before any
-//     interception rule exists, or clients are redirected into a listener that
-//     is not there and the network goes dark.
-//   - Turning tunnelling *off*, interception must be removed before the proxy
-//     is stopped, for exactly the same reason in reverse.
-func (c *Controller) Apply(ctx context.Context, mode Mode) error {
-	switch mode {
-	case ModeNative:
-		// Rules first, then the process.
-		if err := c.applyRuleset(ctx, false); err != nil {
-			return err
-		}
-		if err := c.removePolicyRoute(ctx); err != nil {
-			return err
-		}
-		if c.cfg.Egress.Xray.Unit != "" {
-			if err := c.systemd.Stop(ctx, c.cfg.Egress.Xray.Unit); err != nil {
-				// A tunnel that will not stop is not a reason to report
-				// failure: interception is already gone, so clients work.
-				return fmt.Errorf("egress: native mode applied but the tunnel did not stop: %w", err)
-			}
-		}
-		return nil
-
-	case ModeTunnelled:
-		if err := c.systemd.Start(ctx, c.cfg.Egress.Xray.Unit); err != nil {
-			return fmt.Errorf("egress: starting the tunnel: %w", err)
-		}
-		if err := c.installPolicyRoute(ctx); err != nil {
-			return err
-		}
-		return c.applyRuleset(ctx, true)
-
-	default:
-		return fmt.Errorf("egress: unknown mode %q", mode)
+// the policy route stays installed in both modes: flows pinned to the tunnel
+// keep using it after new flows have been steered direct.
+func (c *Controller) Install(ctx context.Context, steering bool) error {
+	if err := c.installPolicyRoute(ctx); err != nil {
+		return err
 	}
+	return c.applyRuleset(ctx, steering)
+}
+
+// Steer sends new flows through the tunnel or straight out, leaving every
+// existing flow on the path it started on.
+func (c *Controller) Steer(ctx context.Context, tunnel bool) error {
+	var command string
+	if tunnel {
+		command = fmt.Sprintf("add element ip %s %s { \"%s\" }",
+			TableName, SetTunnelOn, c.cfg.Downstream.Interface)
+	} else {
+		command = fmt.Sprintf("flush set ip %s %s", TableName, SetTunnelOn)
+	}
+	if _, err := c.runner.Run(ctx, "nft", command+"\n", "-f", "-"); err != nil {
+		return fmt.Errorf("egress: steering: %w", err)
+	}
+	return nil
+}
+
+// StopTunnel stops the proxy. only for an operator choosing native mode:
+// fail-open leaves it running, so flows pinned to it carry on and the next
+// probe has something to probe.
+func (c *Controller) StopTunnel(ctx context.Context) error {
+	if c.cfg.Egress.Xray.Unit == "" || c.systemd == nil {
+		return nil
+	}
+	if err := c.systemd.Stop(ctx, c.cfg.Egress.Xray.Unit); err != nil {
+		return fmt.Errorf("egress: stopping the tunnel: %w", err)
+	}
+	return nil
+}
+
+// RestartTunnel restarts the proxy process.
+func (c *Controller) RestartTunnel(ctx context.Context) error {
+	if c.cfg.Egress.Xray.Unit == "" || c.systemd == nil {
+		return nil
+	}
+	if err := c.systemd.Restart(ctx, c.cfg.Egress.Xray.Unit); err != nil {
+		return fmt.Errorf("egress: restarting the tunnel: %w", err)
+	}
+	return nil
 }
 
 // applyRuleset installs the nftables table atomically.
@@ -191,13 +204,18 @@ func (c *Controller) installPolicyRoute(ctx context.Context) error {
 	table := strconv.Itoa(xray.RouteTable)
 	mark := fmt.Sprintf("0x%x", xray.FWMark)
 
-	// `ip rule add` is not idempotent — it happily stacks duplicates — so
-	// delete any existing copy first and ignore the "not found" case.
-	c.runner.Run(ctx, "ip", "", "rule", "del", "priority", "100")
-
-	if _, err := c.runner.Run(ctx, "ip", "",
-		"rule", "add", "priority", "100", "fwmark", mark, "lookup", table); err != nil {
-		return fmt.Errorf("egress: adding the policy rule: %w", err)
+	// left alone when already right: between a delete and an add, a packet
+	// of a tunnel-pinned flow is forwarded raw, and the server answers it
+	// with a reset
+	existing, _ := c.runner.Run(ctx, "ip", "", "rule", "list", "priority", "100")
+	if !strings.Contains(string(existing), "fwmark "+mark+" lookup "+table) {
+		// `ip rule add` is not idempotent, it happily stacks duplicates, so
+		// delete any existing copy first and ignore the "not found" case.
+		c.runner.Run(ctx, "ip", "", "rule", "del", "priority", "100")
+		if _, err := c.runner.Run(ctx, "ip", "",
+			"rule", "add", "priority", "100", "fwmark", mark, "lookup", table); err != nil {
+			return fmt.Errorf("egress: adding the policy rule: %w", err)
+		}
 	}
 	if _, err := c.runner.Run(ctx, "ip", "",
 		"route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", table); err != nil {
@@ -354,29 +372,27 @@ type State struct {
 	LastChecked int64  `json:"last_checked,omitempty"`
 }
 
-// InterceptActive reports whether the interception rules are installed.
+// Steering reports whether new flows are being sent through the tunnel, and
+// whether the table is installed at all.
 //
 // This reads the kernel rather than trusting recorded state: after a manual
 // `nft flush ruleset`, or a crash between applying rules and recording it,
 // what the daemon believes and what the kernel is doing can diverge, and the
 // kernel is the one that decides whether packets reach the internet.
-func (c *Controller) InterceptActive(ctx context.Context) bool {
-	output, err := c.runner.Run(ctx, "nft", "", "list", "table", "ip", TableName)
+func (c *Controller) Steering(ctx context.Context) (steering, installed bool) {
+	output, err := c.runner.Run(ctx, "nft", "", "list", "set", "ip", TableName, SetTunnelOn)
 	if err != nil {
-		return false
+		return false, false
 	}
-	return strings.Contains(string(output), "tproxy")
+	return strings.Contains(string(output), `"`+c.cfg.Downstream.Interface+`"`), true
 }
 
 // EnsureTunnelRunning starts the tunnel process if it is not already up, and
 // reports whether it had to.
 //
-// This exists because of an asymmetry that is easy to miss: fail-open stops
-// the tunnel, and the only path that starts it again is the one taken after a
-// *successful* health probe — but the probe dials the tunnel's own inbound, so
-// it can never succeed while the process is stopped. Without this the router
-// fails open once and stays there for good, which turns a designed-for
-// degradation into a permanent one.
+// the probe dials the tunnel's own inbound, so it can never succeed while the
+// process is stopped: after a restart, a crash, or native mode, this is what
+// brings it back.
 func (c *Controller) EnsureTunnelRunning(ctx context.Context) (bool, error) {
 	unit := c.cfg.Egress.Xray.Unit
 	if unit == "" || c.systemd == nil {

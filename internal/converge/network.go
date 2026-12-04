@@ -115,6 +115,14 @@ func (c *Converger) uplinkSettings(profile config.UplinkProfile) ([]setting, err
 	if profile.Hidden {
 		settings = append(settings, setting{key: "802-11-wireless.hidden", value: "yes"})
 	}
+	if profile.Powersave != nil {
+		// by name, since that is what nmcli reads back; the numbers drift forever
+		value := "disable"
+		if *profile.Powersave {
+			value = "enable"
+		}
+		settings = append(settings, setting{key: "802-11-wireless.powersave", value: value})
+	}
 
 	switch profile.Security {
 	case config.SecurityNone:

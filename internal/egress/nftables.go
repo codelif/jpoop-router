@@ -17,6 +17,16 @@ import (
 // NetworkManager installs are left strictly alone.
 const TableName = "pi_router"
 
+// SetTunnelOn is the steering switch, see RenderRuleset.
+const SetTunnelOn = "tunnel_on"
+
+// Conntrack mark bits that pin a flow to its path.
+const (
+	CtTunnel  = 0x2
+	CtDirect  = 0x4
+	CtPinMask = CtTunnel | CtDirect
+)
+
 // RenderRuleset builds the complete nftables ruleset for transparent egress.
 //
 // The whole table is emitted as a single `nft -f` input including its own
@@ -81,25 +91,33 @@ func RenderRuleset(cfg *config.Config, tunnelling bool, blocked, exits []string)
 	}
 	b.WriteString("  }\n")
 
-	if tunnelling {
-		elements := mergeBypass(xray.Bypass, exits)
-
-		b.WriteString("  set bypass {\n")
-		b.WriteString("    type ipv4_addr\n")
-		b.WriteString("    flags interval\n")
-		if len(elements) > 0 {
-			b.WriteString("    elements = {\n")
-			for i, element := range elements {
-				separator := ","
-				if i == len(elements)-1 {
-					separator = ""
-				}
-				fmt.Fprintf(&b, "      %s%s\n", element, separator)
+	elements := mergeBypass(xray.Bypass, exits)
+	b.WriteString("  set bypass {\n")
+	b.WriteString("    type ipv4_addr\n")
+	b.WriteString("    flags interval\n")
+	if len(elements) > 0 {
+		b.WriteString("    elements = {\n")
+		for i, element := range elements {
+			separator := ","
+			if i == len(elements)-1 {
+				separator = ""
 			}
-			b.WriteString("    }\n")
+			fmt.Fprintf(&b, "      %s%s\n", element, separator)
 		}
-		b.WriteString("  }\n")
+		b.WriteString("    }\n")
 	}
+	b.WriteString("  }\n")
+
+	// the steering switch. holding the downstream interface means new flows
+	// go through the tunnel, empty means they go direct. flipping it is one
+	// element, so a mode change never reloads the table and never touches a
+	// flow that is already running
+	fmt.Fprintf(&b, "  set %s {\n", SetTunnelOn)
+	b.WriteString("    type ifname\n")
+	if tunnelling {
+		fmt.Fprintf(&b, "    elements = { \"%s\" }\n", downstream)
+	}
+	b.WriteString("  }\n")
 
 	// The router's own NTP, when the network blocks it.
 	//
@@ -176,103 +194,115 @@ func RenderRuleset(cfg *config.Config, tunnelling bool, blocked, exits []string)
 	fmt.Fprintf(&b, "    update @%s { ip daddr }\n", telemetry.SetClientDownload)
 	b.WriteString("  }\n")
 
-	if tunnelling {
-		// Redirect client DNS. Without this, clients that name a public
-		// resolver keep using it and every lookup leaks to the campus
-		// segment, regardless of the tunnel carrying their traffic.
-		//
-		// Where it points is the difference between a cache and a toll. The
-		// tunnel's own resolver inbound is a dokodemo-door: it forwards and
-		// forgets, so the same name asked twice costs two round trips. When
-		// the site has asked for a cache, the redirect lands on the resolver
-		// NetworkManager already runs on this address instead, which caches
-		// and forwards its own misses through that same inbound — see
-		// internal/converge/dns.go. A hit then costs nothing.
-		//
-		// `redirect` rewrites the destination to the local address on the
-		// inbound interface, which is the address that resolver is bound to,
-		// so a client insisting on 8.8.8.8 is served by the cache too.
-		resolverPort := xray.DNSPort
-		if cfg.Tuning.DNSCache {
-			resolverPort = 53
-		}
-		b.WriteString("  chain dns_redirect {\n")
-		b.WriteString("    type nat hook prerouting priority dstnat; policy accept;\n")
-		fmt.Fprintf(&b, "    iifname \"%s\" udp dport 53 counter redirect to :%d\n",
-			downstream, resolverPort)
-		fmt.Fprintf(&b, "    iifname \"%s\" tcp dport 53 counter redirect to :%d\n",
-			downstream, resolverPort)
-		b.WriteString("  }\n")
-
-		// Not "tproxy": nft reserves that word for the statement, and a chain
-		// named with it fails to parse the whole ruleset — which, because the
-		// ruleset is applied atomically, means interception silently never
-		// comes up and the router quietly runs in the clear.
-		b.WriteString("  chain tproxy_prerouting {\n")
-		b.WriteString("    type filter hook prerouting priority mangle; policy accept;\n")
-		fmt.Fprintf(&b, "    iifname != \"%s\" return\n", downstream)
-		b.WriteString("    fib daddr type local return\n")
-
-		// DNS is already redirected above; it must not also be tproxied.
-		b.WriteString("    meta l4proto { tcp, udp } th dport 53 counter return\n")
-
-		// Never tunnel traffic aimed at the LAN, the uplink's own subnet, or
-		// any special-use range: doing so breaks local access and can loop
-		// the tunnel's own packets back into itself.
-		b.WriteString("    ip daddr @bypass counter return\n")
-
-		if xray.BlockQUIC {
-			// Rejecting rather than dropping makes browsers fall back to TCP
-			// immediately instead of stalling for a timeout on every
-			// connection. Measured on this router, the ICMP comes back in
-			// about two milliseconds.
-			//
-			// This is no longer about capability — with TunnelUDP the proxy
-			// carries QUIC perfectly well — so it stays ahead of the UDP rule
-			// below deliberately: when both are set, blocking wins, or the
-			// setting would be a lie.
-			b.WriteString("    udp dport 443 counter reject with icmp type port-unreachable\n")
-		}
-
-		fmt.Fprintf(&b,
-			"    meta l4proto tcp counter tproxy ip to %s:%d meta mark set 0x%x accept\n",
-			routerIP, xray.TProxyPort, xray.FWMark)
-
-		if xray.TunnelUDP {
-			// Client UDP, carried rather than refused.
-			//
-			// This chain used to say UDP tproxy "does not deliver on this
-			// kernel". It does. A socket bound to the router's own address
-			// with IP_TRANSPARENT receives tproxied UDP, and the destination
-			// the client aimed at survives in IP_RECVORIGDSTADDR — verified
-			// here against a foreign destination, three datagrams sent and
-			// three delivered. What the earlier attempt was missing is not
-			// recorded; what matters is that the wildcard bind it concluded
-			// was necessary is not, so the proxy port stays off the uplink.
-			//
-			// Broadcast and multicast must never reach a transparent proxy.
-			// mDNS, SSDP and their neighbours are local by definition, and
-			// handing them to a tunnel is pointless at best and a way to
-			// publish the shape of the LAN at worst. The bypass set covers
-			// 224/4 and 240/4, but a site that replaces the default set
-			// loses that, and UDP is where the loss would be felt.
-			b.WriteString("    meta pkttype != unicast counter return\n")
-			fmt.Fprintf(&b,
-				"    meta l4proto udp counter tproxy ip to %s:%d meta mark set 0x%x accept\n",
-				routerIP, xray.TProxyPort, xray.FWMark)
-		} else {
-			// Refused explicitly, as QUIC is, and for the same reason: a
-			// fast, visible failure beats a silent black hole. Letting it
-			// past would be worse still — client UDP would leave in the
-			// clear across a WEP segment, which is the exact thing the
-			// tunnel exists to prevent.
-			//
-			// DNS is unaffected either way: it returned above, and is
-			// carried by the redirect to the tunnel's own resolver.
-			b.WriteString("    meta l4proto udp counter reject with icmp type port-unreachable\n")
-		}
-		b.WriteString("  }\n")
+	// Redirect client DNS. Without this, clients that name a public
+	// resolver keep using it and every lookup leaks to the campus segment,
+	// regardless of the tunnel carrying their traffic.
+	//
+	// Where it points is the difference between a cache and a toll. The
+	// tunnel's own resolver inbound is a dokodemo-door: it forwards and
+	// forgets, so the same name asked twice costs two round trips. When the
+	// site has asked for a cache, the redirect lands on the resolver
+	// NetworkManager already runs on this address instead, which caches and
+	// forwards its own misses through that same inbound, falling back to
+	// the campus resolvers, see internal/converge/dns.go. That works whether
+	// or not the tunnel is steering, so the cache redirect is unconditional:
+	// the campus drops port 53 to the internet, and a client insisting on
+	// 8.8.8.8 would otherwise lose names the moment the router failed open.
+	//
+	// `redirect` rewrites the destination to the local address on the
+	// inbound interface, which is the address that resolver is bound to.
+	b.WriteString("  chain dns_redirect {\n")
+	b.WriteString("    type nat hook prerouting priority dstnat; policy accept;\n")
+	match := fmt.Sprintf("iifname @%s", SetTunnelOn)
+	resolverPort := xray.DNSPort
+	if cfg.Tuning.DNSCache {
+		match = fmt.Sprintf("iifname \"%s\"", downstream)
+		resolverPort = 53
 	}
+	fmt.Fprintf(&b, "    %s udp dport 53 counter redirect to :%d\n", match, resolverPort)
+	fmt.Fprintf(&b, "    %s tcp dport 53 counter redirect to :%d\n", match, resolverPort)
+	b.WriteString("  }\n")
+
+	// Not "tproxy": nft reserves that word for the statement, and a chain
+	// named with it fails to parse the whole ruleset, which, because the
+	// ruleset is applied atomically, means interception silently never
+	// comes up and the router quietly runs in the clear.
+	b.WriteString("  chain tproxy_prerouting {\n")
+	b.WriteString("    type filter hook prerouting priority mangle; policy accept;\n")
+	fmt.Fprintf(&b, "    iifname != \"%s\" return\n", downstream)
+	b.WriteString("    fib daddr type local return\n")
+
+	// DNS is already redirected above; it must not also be tproxied.
+	b.WriteString("    meta l4proto { tcp, udp } th dport 53 counter return\n")
+
+	// Never tunnel traffic aimed at the LAN, the uplink's own subnet, or any
+	// special-use range: doing so breaks local access and can loop the
+	// tunnel's own packets back into itself.
+	b.WriteString("    ip daddr @bypass counter return\n")
+
+	// Broadcast and multicast must never reach a transparent proxy. mDNS,
+	// SSDP and their neighbours are local by definition. The bypass set
+	// covers 224/4 and 240/4, but a site that replaces the default set loses
+	// that.
+	b.WriteString("    meta pkttype != unicast counter return\n")
+
+	if xray.PingRelay != "" {
+		// the campus drops icmp to the internet, so echo requests are routed
+		// into the relay's device instead; see internal/pingrelay
+		fmt.Fprintf(&b, "    icmp type echo-request counter meta mark set meta mark | 0x%x return\n", PingRelayMark)
+	}
+
+	// Pinning. A flow is stamped tunnel or direct on its first packet and
+	// keeps that for life, so failing open or coming back only steers new
+	// flows. Before this, every flip replaced the table and stopped or
+	// started the proxy, and every open connection on the LAN died with it.
+	// The marks live in conntrack, not in this table, so reloading the table
+	// does not forget them either.
+	fmt.Fprintf(&b, "    ct state new ct mark & 0x%x == 0 iifname @%s ct mark set ct mark | 0x%x\n",
+		CtPinMask, SetTunnelOn, CtTunnel)
+	fmt.Fprintf(&b, "    ct state new ct mark & 0x%x == 0 ct mark set ct mark | 0x%x\n",
+		CtPinMask, CtDirect)
+
+	if xray.TunnelUDP {
+		// UDP pinned direct is pinned to a black hole: the campus drops it.
+		// So once the tunnel is back, direct UDP moves over. Safe because
+		// UDP has no connection to break, the proxy takes it from the next
+		// datagram on.
+		fmt.Fprintf(&b, "    meta l4proto udp ct mark & 0x%x == 0x%x iifname @%s ct mark set ct mark & 0x%x | 0x%x\n",
+			CtPinMask, CtDirect, SetTunnelOn, ^uint32(CtPinMask), CtTunnel)
+	}
+
+	fmt.Fprintf(&b, "    ct mark & 0x%x == 0x%x return\n", CtPinMask, CtDirect)
+	// flows older than pinning carry no stamp; they follow the switch, which
+	// is what they did before
+	fmt.Fprintf(&b, "    ct mark & 0x%x == 0 iifname != @%s return\n", CtPinMask, SetTunnelOn)
+
+	if xray.BlockQUIC {
+		// Rejecting rather than dropping makes browsers fall back to TCP
+		// immediately instead of stalling for a timeout on every connection.
+		// Ahead of the UDP rule below deliberately: when both are set,
+		// blocking wins, or the setting would be a lie.
+		b.WriteString("    udp dport 443 counter reject with icmp type port-unreachable\n")
+	}
+
+	fmt.Fprintf(&b,
+		"    meta l4proto tcp counter tproxy ip to %s:%d meta mark set 0x%x accept\n",
+		routerIP, xray.TProxyPort, xray.FWMark)
+
+	if xray.TunnelUDP {
+		// A socket bound to the router's own address with IP_TRANSPARENT
+		// receives tproxied UDP, and the destination the client aimed at
+		// survives in IP_RECVORIGDSTADDR, so the proxy port stays off the
+		// uplink.
+		fmt.Fprintf(&b,
+			"    meta l4proto udp counter tproxy ip to %s:%d meta mark set 0x%x accept\n",
+			routerIP, xray.TProxyPort, xray.FWMark)
+	} else {
+		// Refused explicitly, as QUIC is, and for the same reason: a fast,
+		// visible failure beats a silent black hole.
+		b.WriteString("    meta l4proto udp counter reject with icmp type port-unreachable\n")
+	}
+	b.WriteString("  }\n")
 
 	b.WriteString("}\n")
 	return b.String()
@@ -347,7 +377,9 @@ func mergeBypass(prefixes, exits []string) []string {
 // make the supervisor re-apply — no separate path is needed to push it. The
 // tunnel exits are part of it for the same reason: the tunnel's server can
 // resolve to a new address without the configuration changing at all.
-func RulesetDigest(cfg *config.Config, tunnelling bool, blocked, exits []string) string {
-	sum := sha256.Sum256([]byte(RenderRuleset(cfg, tunnelling, blocked, exits)))
+//
+// Steering is left out: flipping it is an element change, not a reload.
+func RulesetDigest(cfg *config.Config, blocked, exits []string) string {
+	sum := sha256.Sum256([]byte(RenderRuleset(cfg, false, blocked, exits)))
 	return hex.EncodeToString(sum[:12])
 }

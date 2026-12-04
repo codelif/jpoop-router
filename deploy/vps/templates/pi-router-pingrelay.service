@@ -1,0 +1,46 @@
+# Installed by deploy/vps/pingrelay-install.sh. Local edits are overwritten.
+
+[Unit]
+Description=pi-router ping relay
+Documentation=file:///usr/share/doc/pi-router/remote-access.md
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/pi-router-pingrelay/pingrelay --listen 127.0.0.1:@PORT@
+Restart=always
+RestartSec=2s
+
+# a raw icmp socket is the one privilege this needs
+DynamicUser=true
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=64M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

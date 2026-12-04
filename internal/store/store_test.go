@@ -768,3 +768,122 @@ func TestDuplicateUsernameRejected(t *testing.T) {
 		t.Fatalf("error = %v, want a duplicate complaint", err)
 	}
 }
+
+func TestOutagesOpenOnceAndCloseOnce(t *testing.T) {
+	database, ctx := newTestStore(t)
+
+	database.OpenOutage(ctx, "uplink", "no route", 1000)
+	// a second report of the same outage must not start a second one
+	database.OpenOutage(ctx, "uplink", "still no route", 2000)
+	database.OpenOutage(ctx, "tunnel", "probe failed", 1500)
+	database.CloseOutage(ctx, "uplink", 5000)
+
+	outages, err := database.Outages(ctx, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outages) != 2 {
+		t.Fatalf("outages = %+v, want two", outages)
+	}
+	if outages[0].Kind != "uplink" || outages[0].StartedAt != 1000 || outages[0].EndedAt != 5000 {
+		t.Errorf("uplink outage = %+v", outages[0])
+	}
+	if outages[1].EndedAt != 0 {
+		t.Errorf("tunnel outage closed by an uplink recovery: %+v", outages[1])
+	}
+
+	// a restart closes whatever was left open
+	database.CloseOutage(ctx, "", 9000)
+	outages, _ = database.Outages(ctx, 0, 0)
+	if outages[1].EndedAt != 9000 {
+		t.Errorf("tunnel outage after restart = %+v", outages[1])
+	}
+}
+
+func TestClientRates(t *testing.T) {
+	store, ctx := newTestStore(t)
+
+	if err := store.ObserveLeases(ctx, []Lease{
+		{MAC: "aa:bb:cc:dd:ee:01", IP: "192.168.50.10", Hostname: "laptop"},
+		{MAC: "aa:bb:cc:dd:ee:02", IP: "192.168.50.11", Hostname: "phone"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	int64Ptr := func(v int64) *int64 { return &v }
+
+	// unknown and malformed MACs must return ErrNotFound
+	if err := store.SetClientRates(ctx, "aa:bb:cc:dd:ee:99", int64Ptr(5_000_000), nil, "test"); err != ErrNotFound {
+		t.Fatalf("unknown MAC error = %v, want ErrNotFound", err)
+	}
+	if err := store.SetClientRates(ctx, "not-a-mac", int64Ptr(5_000_000), nil, "test"); err != ErrNotFound {
+		t.Fatalf("malformed MAC error = %v, want ErrNotFound", err)
+	}
+
+	// set caps on both devices (uppercase MAC tests normalization)
+	if err := store.SetClientRates(ctx, "AA:BB:CC:DD:EE:01", int64Ptr(4_000_000), int64Ptr(3_000_000), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetClientRates(ctx, "aa:bb:cc:dd:ee:02", int64Ptr(2_000_000), nil, "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	rated, err := store.RatedClients(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rated) != 2 {
+		t.Fatalf("rated = %+v, want 2 entries", rated)
+	}
+	if rated[0] != (RatedClient{MAC: "aa:bb:cc:dd:ee:01", Down: 4_000_000, Up: 3_000_000}) {
+		t.Errorf("rated[0] = %+v", rated[0])
+	}
+	if rated[1] != (RatedClient{MAC: "aa:bb:cc:dd:ee:02", Down: 2_000_000, Up: 0}) {
+		t.Errorf("rated[1] = %+v", rated[1])
+	}
+
+	// verify Clients() also returns RateDown/RateUp
+	clients, err := store.Clients(ctx, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byMAC := make(map[string]Client, len(clients))
+	for _, c := range clients {
+		byMAC[c.MAC] = c
+	}
+	if c := byMAC["aa:bb:cc:dd:ee:01"]; c.RateDown == nil || *c.RateDown != 4_000_000 || c.RateUp == nil || *c.RateUp != 3_000_000 {
+		t.Errorf("client 01 rates = %v/%v, want 4M/3M", c.RateDown, c.RateUp)
+	}
+	if c := byMAC["aa:bb:cc:dd:ee:02"]; c.RateDown == nil || *c.RateDown != 2_000_000 || c.RateUp != nil {
+		t.Errorf("client 02 rates = %v/%v, want 2M/nil", c.RateDown, c.RateUp)
+	}
+
+	// zero lifts upload cap while keeping download cap
+	if err := store.SetClientRates(ctx, "aa:bb:cc:dd:ee:01", int64Ptr(4_000_000), int64Ptr(0), "test"); err != nil {
+		t.Fatal(err)
+	}
+	// nil lifts download cap on second device, removing it from RatedClients
+	if err := store.SetClientRates(ctx, "aa:bb:cc:dd:ee:02", nil, int64Ptr(0), "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	rated, err = store.RatedClients(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rated) != 1 || rated[0] != (RatedClient{MAC: "aa:bb:cc:dd:ee:01", Down: 4_000_000, Up: 0}) {
+		t.Fatalf("rated after lifting = %+v", rated)
+	}
+
+	// lifting remaining cap leaves RatedClients empty
+	if err := store.SetClientRates(ctx, "aa:bb:cc:dd:ee:01", nil, nil, "test"); err != nil {
+		t.Fatal(err)
+	}
+	rated, err = store.RatedClients(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rated) != 0 {
+		t.Fatalf("rated after lifting all = %+v, want empty", rated)
+	}
+}

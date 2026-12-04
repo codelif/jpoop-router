@@ -9,13 +9,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/codelif/pi-router/internal/captive"
 	"github.com/codelif/pi-router/internal/config"
+	"github.com/codelif/pi-router/internal/egress"
 	"github.com/codelif/pi-router/internal/store"
+	"github.com/codelif/pi-router/internal/telemetry"
 )
 
 func TestRingWrapsAndPreservesOrder(t *testing.T) {
@@ -137,6 +140,7 @@ func newHarness(t *testing.T, results map[string]captive.Result) *harness {
 
 	cfg := mustConfig(t)
 	cfg.Captive.ProbeURL = probe.URL
+	cfg.Captive.ProbeAltURL = ""
 
 	key := make([]byte, store.KeySize)
 	rand.Read(key)
@@ -258,7 +262,7 @@ func TestLoginRotatesPastExhaustedAccounts(t *testing.T) {
 		}
 	}()
 
-	if ok, _ := h.supervisor.attemptLogin(h.ctx); !ok {
+	if !h.supervisor.attemptLogin(h.ctx).ok {
 		t.Fatal("login should have succeeded on the third credential")
 	}
 	if got := h.driver.order; len(got) != 3 {
@@ -296,7 +300,7 @@ func TestLoginSkipsCredentialsInCooldown(t *testing.T) {
 	}
 
 	h.online.Store(true)
-	if ok, _ := h.supervisor.attemptLogin(h.ctx); !ok {
+	if !h.supervisor.attemptLogin(h.ctx).ok {
 		t.Fatal("login should have succeeded")
 	}
 	for _, tried := range h.driver.order {
@@ -326,7 +330,7 @@ func TestLoginSkipsAccountsThatHaveSpentTheirAllowance(t *testing.T) {
 	}
 
 	h.online.Store(true)
-	if ok, _ := h.supervisor.attemptLogin(h.ctx); !ok {
+	if !h.supervisor.attemptLogin(h.ctx).ok {
 		t.Fatal("login should have succeeded on the account with allowance left")
 	}
 	for _, tried := range h.driver.order {
@@ -448,7 +452,8 @@ func TestARetryablePassAsksToComeStraightBack(t *testing.T) {
 	h.addCredential(t, "one")
 	h.addCredential(t, "two")
 
-	ok, retryable := h.supervisor.attemptLogin(h.ctx)
+	pass := h.supervisor.attemptLogin(h.ctx)
+	ok, retryable := pass.ok, pass.retryable
 	if ok {
 		t.Fatal("login cannot succeed when every account is in use elsewhere")
 	}
@@ -464,7 +469,7 @@ func TestARetryablePassAsksToComeStraightBack(t *testing.T) {
 	h.addCredential(t, "one")
 	h.addCredential(t, "two")
 
-	if _, retryable := h.supervisor.attemptLogin(h.ctx); retryable {
+	if h.supervisor.attemptLogin(h.ctx).retryable {
 		t.Error("a rejected password in the pass should rule out the fast retry")
 	}
 }
@@ -482,15 +487,17 @@ func TestUnreachableGatewayStopsTheRotation(t *testing.T) {
 	h.addCredential(t, "second")
 	h.addCredential(t, "third")
 
-	if ok, _ := h.supervisor.attemptLogin(h.ctx); ok {
-		t.Fatal("login cannot succeed against an unreachable gateway")
+	pass := h.supervisor.attemptLogin(h.ctx)
+	if pass.ok || !pass.unreachable {
+		t.Fatalf("pass = %+v, want unreachable", pass)
 	}
 	if got := h.driver.order; len(got) != 1 {
 		t.Fatalf("tried %v, want to stop after the first", got)
 	}
 
+	// not even the one that was tried: nothing is known about it
 	credentials, _ := h.store.Credentials(h.ctx)
-	for _, credential := range credentials[1:] {
+	for _, credential := range credentials {
 		if credential.LastStatus != store.StatusUnknown {
 			t.Errorf("%s status = %q, want it left untouched",
 				credential.Username, credential.LastStatus)
@@ -505,7 +512,7 @@ func TestReleaseSessionSignsOutAndHandsOver(t *testing.T) {
 	id := h.addCredential(t, "holder")
 
 	h.online.Store(true)
-	if ok, _ := h.supervisor.attemptLogin(h.ctx); !ok {
+	if !h.supervisor.attemptLogin(h.ctx).ok {
 		t.Fatal("the first login should have succeeded")
 	}
 
@@ -558,7 +565,7 @@ func TestReportedSuccessMustBeConfirmed(t *testing.T) {
 	// router convinced it is online while every client sees the portal.
 	h.online.Store(false)
 
-	if ok, _ := h.supervisor.attemptLogin(h.ctx); ok {
+	if h.supervisor.attemptLogin(h.ctx).ok {
 		t.Fatal("an unconfirmed login should not be treated as success")
 	}
 	credential, err := h.store.Credential(h.ctx, id)
@@ -576,7 +583,7 @@ func TestReportedSuccessMustBeConfirmed(t *testing.T) {
 func TestLoginWithNoCredentialsIsLogged(t *testing.T) {
 	h := newHarness(t, nil)
 
-	if ok, _ := h.supervisor.attemptLogin(h.ctx); ok {
+	if h.supervisor.attemptLogin(h.ctx).ok {
 		t.Fatal("login cannot succeed with no credentials")
 	}
 	events, err := h.store.Events(h.ctx, 10)
@@ -594,7 +601,7 @@ func TestAllCredentialsCoolingIsNotAnError(t *testing.T) {
 	h.store.RecordFailure(h.ctx, id, store.StatusRejected, "invalid")
 
 	before, _ := h.store.Events(h.ctx, 100)
-	if ok, _ := h.supervisor.attemptLogin(h.ctx); ok {
+	if h.supervisor.attemptLogin(h.ctx).ok {
 		t.Fatal("login should not succeed while everything is cooling")
 	}
 	after, _ := h.store.Events(h.ctx, 100)
@@ -673,4 +680,78 @@ func itoa(value int64) string {
 		value /= 10
 	}
 	return string(digits)
+}
+
+// nftRecorder stands in for nft and ip, answering the steering query.
+type nftRecorder struct {
+	steering bool
+	stdin    []string
+	commands []string
+}
+
+func (r *nftRecorder) Run(_ context.Context, name, stdin string, args ...string) ([]byte, error) {
+	command := name + " " + strings.Join(args, " ")
+	r.commands = append(r.commands, command)
+	if stdin != "" {
+		r.stdin = append(r.stdin, stdin)
+	}
+	if command == "nft list set ip pi_router tunnel_on" && r.steering {
+		return []byte(`elements = { "eth0" }`), nil
+	}
+	return nil, nil
+}
+
+func TestLosingTheSessionNeverTouchesSteering(t *testing.T) {
+	// without a session the campus lets nothing out, so going direct buys
+	// nothing and cuts every flow on the LAN. this was the every-few-minutes
+	// hiccup.
+	h := newHarness(t, map[string]captive.Result{
+		"first": {Outcome: captive.OutcomeNetworkError, Message: "no route to host"},
+	})
+	h.addCredential(t, "first")
+	runner := &nftRecorder{steering: true}
+	h.supervisor.egress = egress.New(h.supervisor.cfg, nil, runner)
+
+	h.online.Store(false)
+	h.supervisor.runCycle(h.ctx, reasonTick)
+
+	for _, stdin := range runner.stdin {
+		if strings.Contains(stdin, "tunnel_on") || strings.Contains(stdin, "table") {
+			t.Errorf("steering was touched over a lost session: %q", stdin)
+		}
+	}
+	if h.supervisor.unreachableFails != 1 {
+		t.Errorf("unreachable fails = %d, want the short ladder engaged", h.supervisor.unreachableFails)
+	}
+}
+
+func TestFailingOpenIsOneElementFlip(t *testing.T) {
+	h := newHarness(t, nil)
+	runner := &nftRecorder{steering: true}
+	h.supervisor.egress = egress.New(h.supervisor.cfg, nil, runner)
+
+	h.supervisor.failOpen(h.ctx, "the tunnel stopped carrying traffic")
+
+	if len(runner.stdin) != 1 || runner.stdin[0] != "flush set ip pi_router tunnel_on\n" {
+		t.Errorf("fail-open wrote %q, want one set flush", runner.stdin)
+	}
+	if state := h.supervisor.State(); state.EffectiveMode != "native" || state.Intercepting {
+		t.Errorf("state after failing open = %+v", state)
+	}
+}
+
+func TestMinuteRollsOverRepeatedly(t *testing.T) {
+	var m minute
+	m.radio(telemetry.Wireless{Connected: true, SignalDBm: -70, TransmitRetry: 10}, true)
+	m.ping(2*time.Millisecond, false)
+	first := m.take(60)
+	if first.GwSent != 1 || first.SignalAvg != -70 {
+		t.Fatalf("first minute = %+v", first)
+	}
+	m.radio(telemetry.Wireless{Connected: true, SignalDBm: -72, TransmitRetry: 15}, true)
+	second := m.take(120)
+	if second.GwSent != 0 || second.TxRetries != 5 {
+		t.Fatalf("second minute = %+v", second)
+	}
+	m.take(180)
 }

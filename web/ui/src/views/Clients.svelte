@@ -13,9 +13,10 @@
   import PageHeader from '$lib/components/page-header.svelte';
   import EmptyState from '$lib/components/empty-state.svelte';
   import AllowanceField from '$lib/components/allowance-field.svelte';
+  import RateFields from '$lib/components/rate-fields.svelte';
   import ArrowUpDownIcon from '@lucide/svelte/icons/arrow-up-down';
   import { api } from '$lib/api.js';
-  import { bytes, bitrateShort, dateTime, since } from '$lib/format.js';
+  import { bytes, bitrate, bitrateShort, dateTime, since } from '$lib/format.js';
   import { share, unlimited } from '$lib/allowance.js';
 
   let { snapshot, act } = $props();
@@ -148,10 +149,20 @@
                   <span class="text-muted-foreground block text-[10px]">{client.mac}</span>
                 </Table.Cell>
                 <Table.Cell data-label="Down" class="tnum text-right whitespace-nowrap">
-                  {bitrateShort(client.rx_bps)}
+                  <span class="block">{bitrateShort(client.rx_bps)}</span>
+                  {#if client.rate_down}
+                    <span class="text-muted-foreground block text-[10px]">
+                      cap {bitrate(client.rate_down)}
+                    </span>
+                  {/if}
                 </Table.Cell>
                 <Table.Cell data-label="Up" class="tnum text-right whitespace-nowrap">
-                  {bitrateShort(client.tx_bps)}
+                  <span class="block">{bitrateShort(client.tx_bps)}</span>
+                  {#if client.rate_up}
+                    <span class="text-muted-foreground block text-[10px]">
+                      cap {bitrate(client.rate_up)}
+                    </span>
+                  {/if}
                 </Table.Cell>
                 <Table.Cell data-label="Today">
                   <!-- One series, one colour. A ramp keyed to size would
@@ -176,7 +187,7 @@
 </Card.Root>
 
 <Sheet.Root open={detail !== null} onOpenChange={(v) => !v && (selected = null)}>
-  <Sheet.Content side="right" class="w-full sm:max-w-md">
+  <Sheet.Content side="right" class="w-full overflow-y-auto pb-6 sm:max-w-md">
     {#if detail}
       <Sheet.Header>
         <Sheet.Title>{detail.label || detail.hostname || detail.mac}</Sheet.Title>
@@ -276,6 +287,17 @@
               midnight, or as soon as you raise the number above.
             </p>
           {/if}
+        </div>
+
+        <div class="space-y-3 border-t pt-4">
+          <RateFields
+            id="device-rate"
+            key={detail.mac}
+            down={detail.rate_down ?? null}
+            up={detail.rate_up ?? null}
+            onSave={(down, up) =>
+              act(() => api.clientRates(detail.mac, down, up), 'Speed cap saved')}
+          />
         </div>
 
         <div class="border-t pt-4">

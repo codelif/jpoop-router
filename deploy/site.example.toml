@@ -43,6 +43,9 @@ band       = "a"
 priority   = 100
 security   = "wep"
 secret_ref = "uplink.ap-5g.key"
+# false turns wireless power save off; omitted leaves NetworkManager's default,
+# which on a Raspberry Pi means latency spikes whenever the radio dozes.
+powersave  = false
 
 [[uplink.profile]]
 name       = "ap-2g"
@@ -63,8 +66,18 @@ secret_ref = "uplink.ap-2g.key"
 driver         = "sophos"
 endpoint       = "http://172.16.68.6:8090"
 probe_url      = "http://connectivitycheck.gstatic.com/generate_204"
-probe_interval = "30s"
-probe_timeout  = "10s"
+# Asked alongside probe_url, so one provider having a bad moment is not taken
+# for the session being gone.
+probe_alt_url  = "http://cp.cloudflare.com/generate_204"
+probe_interval = "10s"
+probe_timeout  = "5s"
+# Silence is only called an outage after this many rounds, this far apart. The
+# portal answering in the probe's place is acted on at once.
+probe_rounds   = 3
+probe_spacing  = "2s"
+# How often to ask the portal whether our session is live, as its own page
+# does. Switches itself off if the portal answers live_off. "0s" disables it.
+keepalive_interval = "180s"
 login_timeout  = "15s"
 # A wrong password or a locked account needs a human, and retrying fast risks
 # tripping lockout upstream, so those wait this long.
@@ -75,7 +88,8 @@ retry_cooldown = "5m"
 # no internet is a steep price for a condition that clears in seconds.
 error_cooldown = "5s"
 # Caps backoff when every credential is failing, so a portal outage does not
-# turn into a probe flood.
+# turn into a probe flood. An unreachable gateway is not that: it is retried on
+# its own ladder capped at 30s, and no account is charged for it.
 max_backoff = "10m"
 
 # ---------------------------------------------------------------------------
@@ -158,6 +172,12 @@ tunnel_udp = true
 # turning it off means each connection becomes its own stream to the tunnel
 # server, and a browser opens many.
 block_quic = false
+# The campus drops ICMP to the internet and the tunnel carries only TCP and
+# UDP, so without this every ping from the LAN times out. With it, echo
+# requests go through the tunnel to a helper on the server's loopback that
+# pings for real; see `make vps-pingrelay`. The server's xray must be allowed
+# to dial its own loopback. Leave empty to turn it off.
+ping_relay = "127.0.0.1:24445"
 
 failure_threshold = 2
 check_interval    = "30s"
@@ -321,6 +341,33 @@ dns_min_ttl    = "120s"
 # its coexistence arbitration costs airtime; avahi is mDNS chatter on both
 # interfaces.
 quiet_services = ["avahi-daemon.service", "bluetooth.service"]
+
+# Keep the journal across reboots, capped at this size. Omitted leaves the
+# distribution's volatile journal, which forgets everything at each boot.
+journal_max    = "64MiB"
+
+# ---------------------------------------------------------------------------
+# Bandwidth shaping.
+#
+# Shares the LAN's bandwidth fairly across uncapped devices (CAKE) and lets
+# the console set per-device download/upload caps (HTB + fq_codel). Rates use
+# tc bit spellings only (bit, kbit, mbit, gbit).
+#
+# Set download and upload slightly below the uplink's usable speed so the
+# bottleneck queue sits on the router instead of upstream. Leave both empty
+# to only enforce per-device caps set in the console.
+# ---------------------------------------------------------------------------
+[shaping]
+# download = "45mbit"
+# upload   = "40mbit"
+# Adjust totals dynamically when TCP handshake RTT to reflector grows under
+# load. Floors default to one third of download/upload; reflector defaults to
+# egress.xray server:port.
+# autorate     = true
+# download_min = "15mbit"
+# upload_min   = "13mbit"
+# reflector    = "tunnel.example.net:443"
+# modules_path = "/etc/modules-load.d/pi-router.conf"
 
 # ---------------------------------------------------------------------------
 # Paths. Defaults suit a package install; override only for testing.

@@ -101,6 +101,7 @@ const (
 	MethodClients  = "clients"
 	MethodSessions = "sessions"
 	MethodScan     = "uplink.scan"
+	MethodDiag     = "diag"
 
 	MethodSaveCredential      = "credential.save"
 	MethodToggleCredential    = "credential.toggle"
@@ -121,6 +122,7 @@ const (
 	MethodLabelClient  = "client.label"
 	MethodBlockClient  = "client.block"
 	MethodClientLimits = "client.limits"
+	MethodClientRates  = "client.rates"
 
 	MethodAuthVerify    = "auth.verify"
 	MethodAuthSetPass   = "auth.password"
@@ -177,6 +179,7 @@ var registry = map[string]Access{
 	MethodClients:  AccessRead,
 	MethodSessions: AccessRead,
 	MethodScan:     AccessRead,
+	MethodDiag:     AccessRead,
 
 	MethodArchivedCredentials: AccessRead,
 
@@ -189,6 +192,7 @@ var registry = map[string]Access{
 	MethodRestoreCredential:  AccessMutate,
 	MethodCredentialLimits:   AccessMutate,
 	MethodClientLimits:       AccessMutate,
+	MethodClientRates:        AccessMutate,
 	MethodSetEgressMode:      AccessMutate,
 	MethodRestartTunnel:      AccessMutate,
 	MethodRunHealth:          AccessMutate,

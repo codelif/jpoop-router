@@ -2,6 +2,7 @@ package egress
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"strings"
 	"testing"
@@ -167,8 +168,8 @@ func TestBypassMergeCannotProduceOverlaps(t *testing.T) {
 // cycle, for nothing.
 func TestBypassMergeIsOrderStable(t *testing.T) {
 	cfg := testConfig(t)
-	forwards := RulesetDigest(cfg, true, nil, []string{"140.245.4.242", "93.184.216.34"})
-	backwards := RulesetDigest(cfg, true, nil, []string{"93.184.216.34", "140.245.4.242"})
+	forwards := RulesetDigest(cfg, nil, []string{"140.245.4.242", "93.184.216.34"})
+	backwards := RulesetDigest(cfg, nil, []string{"93.184.216.34", "140.245.4.242"})
 
 	if forwards != backwards {
 		t.Errorf("digest depends on resolver ordering: %s vs %s", forwards, backwards)
@@ -176,27 +177,58 @@ func TestBypassMergeIsOrderStable(t *testing.T) {
 
 	// And it must still change when the addresses genuinely do, or a rebuilt
 	// tunnel server would never be picked up.
-	if moved := RulesetDigest(cfg, true, nil, []string{"140.245.4.243"}); moved == forwards {
+	if moved := RulesetDigest(cfg, nil, []string{"140.245.4.243"}); moved == forwards {
 		t.Error("digest should change when an exit resolves elsewhere")
 	}
 }
 
-func TestRenderRulesetNative(t *testing.T) {
-	ruleset := RenderRuleset(testConfig(t), false, nil, nil)
+func TestSteeringIsTheOnlyDifferenceBetweenModes(t *testing.T) {
+	cfg := testConfig(t)
+	tunnelled := RenderRuleset(cfg, true, nil, nil)
+	native := RenderRuleset(cfg, false, nil, nil)
 
-	// Native mode must contain no interception at all: this is the fail-open
-	// path, and any leftover rule would keep clients pointed at a proxy that
-	// is about to stop.
-	for _, forbidden := range []string{"tproxy", "redirect to", "@bypass"} {
-		if strings.Contains(ruleset, forbidden) {
-			t.Errorf("native ruleset must not contain %q:\n%s", forbidden, ruleset)
-		}
+	// a mode change is an element flip, never a reload: a reload used to be
+	// what killed every open connection on the LAN
+	element := "    elements = { \"eth0\" }\n"
+	if !strings.Contains(tunnelled, element) {
+		t.Fatalf("tunnelled ruleset does not steer eth0:\n%s", tunnelled)
+	}
+	if strings.Replace(tunnelled, element, "", 1) != native {
+		t.Error("the two modes differ in more than the steering element")
+	}
+	if RulesetDigest(cfg, nil, nil) != RulesetDigest(cfg, nil, nil) {
+		t.Error("digest is not stable")
 	}
 
 	// Accounting is the router's own bookkeeping and survives both modes.
-	if !strings.Contains(ruleset, "client_upload") ||
-		!strings.Contains(ruleset, "client_download") {
+	if !strings.Contains(native, "client_upload") || !strings.Contains(native, "client_download") {
 		t.Error("per-client accounting should exist in native mode too")
+	}
+}
+
+func TestFlowsArePinnedBeforeTheyAreProxied(t *testing.T) {
+	ruleset := RenderRuleset(testConfig(t), true, nil, nil)
+	stamp := strings.Index(ruleset, "ct state new ct mark & 0x6 == 0 iifname @tunnel_on ct mark set ct mark | 0x2")
+	direct := strings.Index(ruleset, "ct mark & 0x6 == 0x4 return")
+	tproxy := strings.Index(ruleset, "meta l4proto tcp counter tproxy")
+	if stamp < 0 || direct < 0 || tproxy < 0 || !(stamp < direct && direct < tproxy) {
+		t.Errorf("want stamp, then the direct return, then tproxy:\n%s", ruleset)
+	}
+}
+
+func TestSteerFlipsOneElement(t *testing.T) {
+	runner := &recordingRunner{}
+	controller := New(testConfig(t), nil, runner)
+	controller.Steer(t.Context(), true)
+	controller.Steer(t.Context(), false)
+	if len(runner.calls) != 2 {
+		t.Fatalf("calls = %v", runner.commandOrder())
+	}
+	if got := runner.calls[0].stdin; got != "add element ip pi_router tunnel_on { \"eth0\" }\n" {
+		t.Errorf("steering on = %q", got)
+	}
+	if got := runner.calls[1].stdin; got != "flush set ip pi_router tunnel_on\n" {
+		t.Errorf("steering off = %q", got)
 	}
 }
 
@@ -307,38 +339,54 @@ func TestInstallPolicyRouteIsIdempotent(t *testing.T) {
 	// converges would accumulate identical rules forever. The delete first is
 	// what keeps it idempotent.
 	order := runner.commandOrder()
-	if len(order) < 3 {
-		t.Fatalf("expected at least 3 commands, got %v", order)
+	if len(order) < 4 {
+		t.Fatalf("expected at least 4 commands, got %v", order)
 	}
-	if !strings.HasPrefix(order[0], "ip rule del") {
-		t.Errorf("first command = %q, want a rule delete", order[0])
+	if !strings.HasPrefix(order[1], "ip rule del") {
+		t.Errorf("second command = %q, want a rule delete", order[1])
 	}
-	if !strings.Contains(order[1], "rule add priority 100 fwmark 0x1 lookup 100") {
-		t.Errorf("second command = %q", order[1])
-	}
-	if !strings.Contains(order[2], "route replace local 0.0.0.0/0 dev lo table 100") {
+	if !strings.Contains(order[2], "rule add priority 100 fwmark 0x1 lookup 100") {
 		t.Errorf("third command = %q", order[2])
+	}
+	if !strings.Contains(order[3], "route replace local 0.0.0.0/0 dev lo table 100") {
+		t.Errorf("fourth command = %q", order[3])
+	}
+
+	// a rule already in place is not touched: deleting it even briefly
+	// sends tunnel-pinned packets out raw
+	runner = &recordingRunner{output: map[string]string{
+		"ip rule list priority 100": "100:\tfrom all fwmark 0x1 lookup 100\n",
+	}}
+	controller = New(testConfig(t), nil, runner)
+	if err := controller.installPolicyRoute(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range runner.commandOrder() {
+		if strings.HasPrefix(command, "ip rule del") || strings.HasPrefix(command, "ip rule add") {
+			t.Errorf("rewrote a correct rule: %q", command)
+		}
 	}
 }
 
-func TestInterceptActiveReadsTheKernel(t *testing.T) {
-	// What the daemon believes and what the kernel is doing can diverge after
-	// a manual flush or a crash mid-apply, and the kernel is what decides
-	// whether packets reach the internet.
+func TestSteeringReadsTheKernel(t *testing.T) {
+	key := "nft list set ip " + TableName + " " + SetTunnelOn
 	runner := &recordingRunner{output: map[string]string{
-		"nft list table ip " + TableName: "table ip pi_router { chain tproxy { tproxy ip to ... } }",
+		key: "table ip pi_router { set tunnel_on { type ifname\n elements = { \"eth0\" } } }",
 	}}
-	controller := New(testConfig(t), nil, runner)
-	if !controller.InterceptActive(t.Context()) {
-		t.Error("interception should be detected when tproxy rules are present")
+	if steering, installed := New(testConfig(t), nil, runner).Steering(t.Context()); !steering || !installed {
+		t.Error("steering should be read from the set's element")
 	}
 
 	runner = &recordingRunner{output: map[string]string{
-		"nft list table ip " + TableName: "table ip pi_router { chain accounting { } }",
+		key: "table ip pi_router { set tunnel_on { type ifname } }",
 	}}
-	controller = New(testConfig(t), nil, runner)
-	if controller.InterceptActive(t.Context()) {
-		t.Error("interception should not be detected without tproxy rules")
+	if steering, installed := New(testConfig(t), nil, runner).Steering(t.Context()); steering || !installed {
+		t.Error("an empty set is installed but not steering")
+	}
+
+	runner = &recordingRunner{fail: map[string]error{key: errors.New("no such table")}}
+	if _, installed := New(testConfig(t), nil, runner).Steering(t.Context()); installed {
+		t.Error("a missing table is not installed")
 	}
 }
 
@@ -582,5 +630,22 @@ func TestBroadcastAndMulticastAreNeverTunnelled(t *testing.T) {
 	}
 	if udpRule < 0 || guard > udpRule {
 		t.Error("the guard must precede the UDP tproxy rule to have any effect")
+	}
+}
+
+func TestPingsAreMarkedForTheRelayInBothModes(t *testing.T) {
+	cfg := testConfig(t)
+	if strings.Contains(RenderRuleset(cfg, true, nil, nil), "echo-request") {
+		t.Fatal("pings are marked with no relay configured")
+	}
+	cfg.Egress.Xray.PingRelay = "127.0.0.1:24445"
+	for _, steering := range []bool{true, false} {
+		ruleset := RenderRuleset(cfg, steering, nil, nil)
+		mark := strings.Index(ruleset, "icmp type echo-request counter meta mark set meta mark | 0x8 return")
+		bypass := strings.Index(ruleset, "ip daddr @bypass counter return")
+		pin := strings.Index(ruleset, "ct state new ct mark")
+		if mark < 0 || !(bypass < mark && mark < pin) {
+			t.Errorf("steering=%v: want the mark after the bypass and before pinning:\n%s", steering, ruleset)
+		}
 	}
 }

@@ -95,14 +95,19 @@ is worse than one that carries it unprotected.
 
 Concretely:
 
-- No connectivity at all → interception comes down first, then a login is
-  attempted. Leaving clients pointed at a proxy that cannot reach its server
-  means they cannot even see the portal to authenticate against.
-- Tunnel unhealthy for N consecutive checks → interception removed, clients
-  route directly, the console says so prominently.
-- Applying direct mode → rules first, then stop the tunnel process.
-- Applying tunnelled mode → start the process, confirm health, *then* install
-  interception.
+- No connectivity at all -> steering stops first, then a login is attempted.
+  Leaving clients pointed at a proxy that cannot reach its server means they
+  cannot even see the portal to authenticate against.
+- Tunnel unhealthy for N consecutive checks -> steering switches off, new flows
+  route directly, and the console reports the difference.
+- Applying direct or tunnelled mode -> flips a single element in the `tunnel_on`
+  nftables set instead of reloading the table. New flows are stamped in
+  conntrack (`0x2` tunnel, `0x4` direct) on their first packet and keep that
+  path for life, so failing open or recovering does not drop established TCP
+  sessions. Direct UDP flows are re-stamped to tunnel when it recovers, since
+  the campus drops direct UDP.
+- Applying tunnelled mode -> starts the tunnel process, confirms health, and
+  then adds the downstream interface to `tunnel_on`.
 
 The console distinguishes **requested** mode from **effective** mode, which is
 how an operator sees at a glance that something failed open.
@@ -214,6 +219,56 @@ Everything on the one-second path reads the kernel directly:
 The lease watch is on the *directory*, not the file: dnsmasq rewrites leases by
 writing a temporary file and renaming over the original, which destroys any
 inode-based watch on the first update.
+
+### Diagnostics
+
+To measure periodic drops and link quality over hours, the daemon records
+probes, link events, one-minute link rollups (gateway ping RTT/loss, signal,
+radio retries/beacon loss, no-route seconds), and open/closed outages in SQLite
+(`probes`, `link_events`, `link_minute`, `outages`). `routerctl diag` and
+`GET /api/diag` summarize these alongside live ping relay and shaping/autorate
+counters, and the console's Uplink page renders them in the Link quality card.
+
+### Ping relay
+
+Because the campus blocks outbound ICMP and xray carries only TCP and UDP,
+`internal/pingrelay` relays LAN ICMP echo requests through the tunnel:
+
+1. `nftables` marks client echo requests with `0x8` in `tproxy_prerouting`.
+2. `ip rule` priority 101 routes marked packets via table 102 into the TUN
+   device `pirelay0` (with IPv6 disabled on the interface).
+3. `routerd` reads echo requests from `pirelay0` and forwards them over xray's
+   SOCKS inbound to `pi-router-pingrelay` listening on VPS loopback
+   (`127.0.0.1:24445` by default).
+4. The VPS helper (running with `CAP_NET_RAW` only) performs the real ping for
+   public destinations and returns the reply, which `routerd` writes back to
+   `pirelay0`. Non-public destinations are refused by the helper.
+
+### Bandwidth shaping and autorate
+
+`internal/shaper` manages queues on the LAN side (`eth0` egress for download,
+and an IFB device `ifb-eth0` fed by an `eth0` ingress `matchall`/`mirred`
+filter for upload). Shaping on the LAN side is required because uplink traffic
+on `wlan0` is a single encrypted tunnel stream with no per-client visibility.
+
+Each direction uses the same HTB hierarchy:
+
+```
+1: htb default fffe
+├─ 1:fffd  router's own LAN traffic (flower src_ip/dst_ip), unshaped, fq_codel
+└─ 1:1     total ceiling (configured rate, or link speed)
+   ├─ 1:fffe  uncapped devices, CAKE unlimited besteffort dual-dsthost/srchost
+   └─ 1:10+   one class per capped device (flower dst_mac/src_mac), fq_codel
+```
+
+Every class uses `quantum 1514` so spare bandwidth is shared evenly per class.
+`Apply` rebuilds only when the rendered tc plan changes (cleaning up `ingress`
+and `root` qdiscs first, and clearing everything on install failure so a broken
+qdisc cannot blackhole the LAN). When `shaping.autorate` is enabled, a loop
+times a TCP handshake to `shaping.reflector` every second, tracks a rolling
+baseline RTT, cuts a busy direction's ceiling via `tc class change` (zero
+queue drops) when 2 of 3 probes exceed baseline by over 20 ms, and grows back
+toward the configured ceiling when latency stays clean.
 
 ### Name resolution
 
@@ -400,6 +455,7 @@ Telemetry never forks. Control operations do, deliberately:
 
 - `nft -f -` for the whole ruleset, piped on stdin so the change is atomic
 - `ip rule` / `ip route` for policy routing
+- `tc -batch -` for LAN shaping and autorate ceiling updates
 - `nmcli` for NetworkManager profiles
 - `dpkg-divert` for firmware
 

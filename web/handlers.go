@@ -233,6 +233,10 @@ func (s *Server) handleSamples(w http.ResponseWriter, r *http.Request, _ session
 	})
 }
 
+func (s *Server) handleDiag(w http.ResponseWriter, r *http.Request, _ session) {
+	s.proxyRead(w, r, ipc.MethodDiag, map[string]any{"hours": intParam(r, "hours", 24)})
+}
+
 func (s *Server) handleClients(w http.ResponseWriter, r *http.Request, _ session) {
 	s.proxyRead(w, r, ipc.MethodClients, nil)
 }
@@ -464,6 +468,20 @@ func (s *Server) handleClientLimits(w http.ResponseWriter, r *http.Request, _ se
 		return
 	}
 	s.proxyWrite(w, r, ipc.MethodClientLimits, body)
+}
+
+// handleClientRates caps a device's speed in bits per second. Null lifts a
+// direction's cap.
+func (s *Server) handleClientRates(w http.ResponseWriter, r *http.Request, _ session) {
+	var body struct {
+		MAC  string `json:"mac"`
+		Down *int64 `json:"down"`
+		Up   *int64 `json:"up"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.proxyWrite(w, r, ipc.MethodClientRates, body)
 }
 
 // handleCredentialLimits sets an account's daily allowance and low-usage days.

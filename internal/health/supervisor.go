@@ -10,6 +10,11 @@
 // clients able to reach the internet by the most direct route available. A
 // router that protects traffic it can no longer carry is worse than one that
 // carries it unprotected.
+//
+// The second principle is that nothing already running gets cut. Flows are
+// pinned to the path they started on (see egress.RenderRuleset), failing open
+// only steers new ones, and nothing fails open over a fault that direct
+// routing would suffer from just the same.
 package health
 
 import (
@@ -41,6 +46,9 @@ const (
 	RuntimeEffectiveMode   = "effective_egress_mode"
 	RuntimeIntercepting    = "intercepting"
 	RuntimeLastCycleAt     = "last_cycle_at"
+	// RuntimeGatewayReachable dedupes "gateway unreachable" events, which
+	// would otherwise land every few seconds while the ladder retries
+	RuntimeGatewayReachable = "gateway_reachable"
 
 	// SettingEgressMode is the operator's requested mode, which differs from
 	// the effective mode whenever the tunnel is unhealthy and we have failed
@@ -77,6 +85,25 @@ type Supervisor struct {
 	retryBursts int
 	retryTimer  *time.Timer
 
+	// unreachableFails counts cycles in a row where the gateway could not be
+	// reached at all. those retry on their own short ladder, since waiting
+	// ten minutes for a gateway that came back after five seconds is the
+	// "switching takes minutes" the operator kept seeing.
+	unreachableFails int
+
+	// uplink is the last readiness the link watcher saw.
+	uplink      telemetry.Readiness
+	uplinkReady bool
+	uplinkSeen  bool
+
+	// lastTunnelProbe paces the tunnel check, which has its own interval:
+	// the captive check runs far more often than the egress check endpoint
+	// would tolerate being asked.
+	lastTunnelProbe time.Time
+
+	minute minute
+	radio  radioState
+
 	// appliedRuleset is the digest of the ruleset last installed. The
 	// configuration can change the rules without changing the mode — a new
 	// bypass prefix, the NTP redirects, a device running out of allowance — and
@@ -112,7 +139,15 @@ const (
 	reasonModeSet reason = "mode-change"
 	reasonStartup reason = "startup"
 	reasonRetry   reason = "retry"
+	// reasonSwitch: a session was just given up on purpose, so the next
+	// login goes ahead without first asking whether we are online.
+	reasonSwitch reason = "switch"
+	// reasonSessionLost: the portal itself said our session is gone.
+	reasonSessionLost reason = "session-lost"
 )
+
+// maxUnreachableRetry caps the retry ladder for an unreachable gateway.
+const maxUnreachableRetry = 30 * time.Second
 
 // maxRetryBursts caps how many cycles in a row may skip the backoff because
 // the failure looked like it would clear on its own. About a minute of trying
@@ -133,6 +168,11 @@ type State struct {
 	Intercepting   bool      `json:"intercepting"`
 	LastCycle      time.Time `json:"last_cycle"`
 	LastError      string    `json:"last_error,omitempty"`
+
+	// CaptiveVerdict is the last connectivity check's conclusion.
+	CaptiveVerdict string              `json:"captive_verdict,omitempty"`
+	UplinkReady    bool                `json:"uplink_ready"`
+	Uplink         telemetry.Readiness `json:"uplink"`
 
 	RxBps int64 `json:"rx_bps"`
 	TxBps int64 `json:"tx_bps"`
@@ -162,8 +202,10 @@ func New(opts Options) *Supervisor {
 		egress:  opts.Egress,
 		captive: opts.Captive,
 		prober: captive.NewProber(
-			opts.Config.Captive.ProbeURL,
+			[]string{opts.Config.Captive.ProbeURL, opts.Config.Captive.ProbeAltURL},
 			opts.Config.Captive.ProbeTimeout.Or(10*time.Second),
+			opts.Config.Captive.ProbeRounds,
+			opts.Config.Captive.ProbeSpacing.Or(2*time.Second),
 		),
 		links:       opts.Links,
 		wireless:    opts.Wireless,
@@ -179,7 +221,10 @@ func New(opts Options) *Supervisor {
 func (s *Supervisor) State() State {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.state
+	state := s.state
+	state.Uplink = s.uplink
+	state.UplinkReady = s.uplinkReady
+	return state
 }
 
 // History returns the in-memory per-second series.
@@ -218,9 +263,11 @@ func (s *Supervisor) notify() {
 }
 
 // Trigger requests an immediate health cycle.
-func (s *Supervisor) Trigger() {
+func (s *Supervisor) Trigger() { s.request(reasonManual) }
+
+func (s *Supervisor) request(why reason) {
 	select {
-	case s.trigger <- reasonManual:
+	case s.trigger <- why:
 	default:
 	}
 }
@@ -282,7 +329,12 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 	// Watch for link state changes so a reconnecting uplink is noticed
 	// immediately rather than at the next scheduled cycle.
+	// whatever was open when the daemon stopped was not watched since
+	s.store.CloseOutage(ctx, "", time.Now().UnixMilli())
+
 	linkEvents := s.watchLinks(ctx)
+	go s.keepalive(ctx)
+	go s.pingGateway(ctx)
 
 	s.runCycle(ctx, reasonStartup)
 
@@ -298,6 +350,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 		case <-rollupTicker.C:
 			s.rollup(ctx)
+			s.flushMinute(ctx)
 
 		case <-maintenanceTicker.C:
 			s.maintenance(ctx)
@@ -313,12 +366,20 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		case why := <-s.trigger:
 			backoffUntil = s.runCycle(ctx, why)
 
-		case event := <-linkEvents:
-			if event {
-				s.log.Info("uplink came up; checking connectivity immediately")
+		case event, ok := <-linkEvents:
+			if !ok {
+				linkEvents = nil
+				continue
+			}
+			s.recordLinkEvent(ctx, event)
+			if event.ready {
+				s.log.Info("uplink is ready; checking connectivity immediately",
+					"address", event.state.Address, "gateway", event.state.Gateway)
+				s.unreachableFails = 0
 				backoffUntil = s.runCycle(ctx, reasonLinkUp)
 			} else {
-				s.log.Warn("uplink went down")
+				s.log.Warn("uplink lost its address or route",
+					"up", event.state.Up, "address", event.state.Address)
 				s.recordLinkDown(ctx)
 			}
 		}
@@ -343,19 +404,29 @@ func (s *Supervisor) runCycle(ctx context.Context, why reason) time.Time {
 		s.notify()
 	}()
 
-	online, retryable := s.ensureCaptive(ctx)
+	online, pass := s.ensureCaptive(ctx, why)
 	if !online {
-		// No internet at all. Interception must come down: leaving clients
-		// pointed at a proxy that cannot reach its server means they cannot
-		// even see the portal to authenticate against.
-		s.failOpen(ctx, "no upstream connectivity")
+		// Deliberately no fail-open here. Without a session the campus lets
+		// nothing out, so direct routing reaches exactly as far as the tunnel
+		// does, and flipping would only cut every flow on the LAN. Clients
+		// can still see the portal: it is in the bypass set.
+		switch {
+		case !s.uplinkIsReady():
+			// the watcher calls the next cycle the moment the route is back
+			s.retryBursts = 0
+			return time.Time{}
 
-		// A pass that failed only on conditions which end by themselves —
-		// the gateway's login limit is the one that happens — is worth coming
-		// straight back to. Growing the exponential backoff over it would
-		// leave the network down for minutes over something that clears in
-		// seconds, which is what the old policy did.
-		if retryable && s.retryBursts < maxRetryBursts {
+		case pass.unreachable:
+			s.unreachableFails++
+			_, transient := s.cfg.Captive.Cooldowns()
+			delay := transient << min(s.unreachableFails-1, 6)
+			s.scheduleRetry(min(delay, maxUnreachableRetry))
+			return time.Time{}
+
+		case pass.retryable && s.retryBursts < maxRetryBursts:
+			// A pass that failed only on conditions which end by themselves,
+			// the gateway's login limit is the one that happens, is worth
+			// coming straight back to.
 			s.retryBursts++
 			_, transient := s.cfg.Captive.Cooldowns()
 			s.scheduleRetry(transient)
@@ -366,6 +437,7 @@ func (s *Supervisor) runCycle(ctx context.Context, why reason) time.Time {
 		s.captiveFails++
 		return time.Now().Add(s.backoff())
 	}
+	s.unreachableFails = 0
 	s.captiveFails = 0
 	s.retryBursts = 0
 
@@ -402,31 +474,61 @@ func (s *Supervisor) backoff() time.Duration {
 
 // ensureCaptive makes sure the router has real internet access, logging in if
 // the portal has expired.
-func (s *Supervisor) ensureCaptive(ctx context.Context) (online, retryable bool) {
-	online = s.prober.Online(ctx)
-	now := time.Now()
+func (s *Supervisor) ensureCaptive(ctx context.Context, why reason) (bool, loginPass) {
+	var check captive.Check
+	switch why {
+	case reasonSwitch, reasonSessionLost:
+		// we already know: asking would only add the probe's round trip to
+		// the time every client spends offline
+		check = captive.Check{Verdict: captive.VerdictCaptive, Detail: "the session was " + string(why)}
+	default:
+		check = s.prober.Check(ctx)
+		s.recordProbe(ctx, "captive", check)
+	}
+	s.store.SetRuntime(ctx, RuntimeCaptiveCheckAt, fmt.Sprint(time.Now().Unix()))
 
-	s.store.SetRuntime(ctx, RuntimeCaptiveCheckAt, fmt.Sprint(now.Unix()))
+	s.mu.Lock()
+	s.state.CaptiveVerdict = string(check.Verdict)
+	s.mu.Unlock()
 
-	if online {
-		s.setCaptive(ctx, true)
+	if check.Verdict == captive.VerdictOnline {
+		s.setCaptive(ctx, true, "")
 		s.store.TouchActive(ctx)
-		return true, false
+		return true, loginPass{}
 	}
 
-	// The portal intercepts by answering requests it did not originate, so a
-	// failed probe means we are behind it again. Interception must come down
-	// before attempting a login, or the login request itself gets tunnelled
-	// into a proxy that cannot reach anything.
-	s.failOpen(ctx, "captive session expired")
-	s.setCaptive(ctx, false)
-
-	ok, retryable := s.attemptLogin(ctx)
-	if ok {
-		s.setCaptive(ctx, true)
-		return true, false
+	message := "Captive session expired"
+	if check.Verdict == captive.VerdictUnreachable {
+		message = "Upstream connectivity lost: " + check.Detail
 	}
-	return false, retryable
+	s.setCaptive(ctx, false, message)
+
+	if !s.uplinkIsReady() {
+		// no address or no route: every login would fail with "network is
+		// unreachable", and that used to be charged to the accounts
+		return false, loginPass{}
+	}
+
+	// The router's own requests are never tunnelled, so a login needs no
+	// change to client routing first. It used to fail open here, cutting
+	// every client flow, for nothing.
+	pass := s.attemptLogin(ctx)
+	if pass.ok {
+		s.setCaptive(ctx, true, "")
+		return true, pass
+	}
+	return false, pass
+}
+
+// loginPass is what one walk through the credentials concluded.
+type loginPass struct {
+	ok bool
+	// retryable: every account reached failed on something that ends by
+	// itself
+	retryable bool
+	// unreachable: the gateway could not be reached, so no account was
+	// judged at all
+	unreachable bool
 }
 
 // attemptLogin tries each enabled credential in turn.
@@ -436,18 +538,18 @@ func (s *Supervisor) ensureCaptive(ctx context.Context) (online, retryable bool)
 // caller uses it to decide between trying again in seconds and backing off,
 // because those two cases used to be indistinguishable from up here and both
 // got the exponential backoff.
-func (s *Supervisor) attemptLogin(ctx context.Context) (ok, retryable bool) {
+func (s *Supervisor) attemptLogin(ctx context.Context) loginPass {
 	candidates, err := s.store.LoginOrder(ctx)
 	if err != nil {
 		s.log.Error("could not read credentials", "error", err)
 		s.store.AddEvent(ctx, store.LevelError, "captive",
 			"Could not read stored credentials", 0, "")
-		return false, false
+		return loginPass{}
 	}
 	if len(candidates) == 0 {
 		s.store.AddEvent(ctx, store.LevelError, "captive",
 			"No enabled captive credentials are available", 0, "")
-		return false, false
+		return loginPass{}
 	}
 
 	client := captive.Client(s.cfg.Captive.LoginTimeout.Or(15 * time.Second))
@@ -470,9 +572,26 @@ func (s *Supervisor) attemptLogin(ctx context.Context) (ok, retryable bool) {
 			continue
 		}
 
+		started := time.Now()
+		result := s.captive.Login(ctx, client, candidate.Username, candidate.Password)
+		s.recordLogin(ctx, candidate.Username, result, time.Since(started))
+
+		// A transport failure is not a verdict on this account: the gateway
+		// is unreachable for every account. It is not charged to this one,
+		// and the rest of the list is not walked, or a dozen healthy
+		// credentials end up in cooldown with nothing left to try.
+		if result.Outcome == captive.OutcomeNetworkError {
+			s.log.Warn("the campus gateway is unreachable; not trying further credentials",
+				"error", result.Message)
+			s.store.Transition(ctx, RuntimeGatewayReachable, "0", store.LevelWarning, "captive",
+				"The campus gateway is unreachable: "+result.Message)
+			return loginPass{unreachable: true}
+		}
+		s.store.Transition(ctx, RuntimeGatewayReachable, "1", store.LevelInfo, "captive",
+			"The campus gateway is reachable again")
+
 		tried++
 		s.store.RecordAttempt(ctx, candidate.ID)
-		result := s.captive.Login(ctx, client, candidate.Username, candidate.Password)
 
 		if result.Outcome == captive.OutcomeAccepted {
 			// The portal claiming success is not the same as having
@@ -492,7 +611,7 @@ func (s *Supervisor) attemptLogin(ctx context.Context) (ok, retryable bool) {
 				message = "Captive login switched to " + candidate.Username
 			}
 			s.store.AddEvent(ctx, store.LevelInfo, "captive", message, candidate.ID, "")
-			return true, false
+			return loginPass{ok: true}
 		}
 
 		status := outcomeToStatus(result.Outcome)
@@ -507,19 +626,6 @@ func (s *Supervisor) attemptLogin(ctx context.Context) (ok, retryable bool) {
 		}
 		s.store.AddEvent(ctx, level, "credentials",
 			candidate.Username+": "+result.Message, candidate.ID, "")
-
-		// A transport failure is not a verdict on this account — the gateway
-		// is unreachable for every account. Walking the rest of the list would
-		// mark a dozen healthy credentials as failed and put all of them into
-		// cooldown, so the next cycle has nothing left to try. Stop here and
-		// let the caller's backoff handle it.
-		if result.Outcome == captive.OutcomeNetworkError {
-			s.log.Warn("the campus gateway is unreachable; not trying further credentials",
-				"error", result.Message)
-			s.store.AddEvent(ctx, store.LevelError, "captive",
-				"The campus gateway is unreachable: "+result.Message, 0, "")
-			return false, false
-		}
 	}
 
 	if skipped == len(candidates) {
@@ -527,14 +633,14 @@ func (s *Supervisor) attemptLogin(ctx context.Context) (ok, retryable bool) {
 		// midnight. That is the policy working, not a new failure, so it does
 		// not deserve an error event of its own.
 		s.log.Info("every credential is waiting", "count", skipped)
-		return false, false
+		return loginPass{}
 	}
 	s.store.AddEvent(ctx, store.LevelError, "captive",
 		"Captive login failed for all enabled credentials", 0, "")
 
 	// Every account we actually reached failed for something that can end on
 	// its own. Worth coming straight back rather than backing off.
-	return false, tried > 0 && transientFailures == tried
+	return loginPass{retryable: tried > 0 && transientFailures == tried}
 }
 
 // ReleaseSession signs the given credential out of the captive portal.
@@ -551,6 +657,14 @@ func (s *Supervisor) attemptLogin(ctx context.Context) (ok, retryable bool) {
 // it still owns a session it has disowned is worse than a stale session
 // upstream — which the portal will time out on its own anyway.
 func (s *Supervisor) ReleaseSession(ctx context.Context, id int64) error {
+	err := s.signOut(ctx, id)
+	// straight to the next login: the session is known gone, so the probe
+	// that used to come first only added its own delay
+	s.request(reasonSwitch)
+	return err
+}
+
+func (s *Supervisor) signOut(ctx context.Context, id int64) error {
 	cred, err := s.store.Credential(ctx, id)
 	if err != nil {
 		return err
@@ -573,10 +687,7 @@ func (s *Supervisor) ReleaseSession(ctx context.Context, id int64) error {
 		s.store.AddEvent(ctx, store.LevelInfo, "captive",
 			"Signed "+cred.Username+" out of the campus portal", id, "")
 	}
-
-	// The router has just given up its own internet access. Take the next
-	// credential immediately rather than waiting out the probe interval.
-	s.Trigger()
+	s.recordLinkNote(ctx, "logout", cred.Username)
 	return logoutErr
 }
 
@@ -592,7 +703,7 @@ func (s *Supervisor) ReleaseSession(ctx context.Context, id int64) error {
 // signed in with is one its owner cannot sign in with at all — leaving it held
 // through their lab is precisely the harm the window exists to prevent.
 //
-// The lag is at most one cycle, the probe interval, thirty seconds by default.
+// The lag is at most one cycle, the probe interval.
 func (s *Supervisor) releaseUnavailableSession(ctx context.Context) {
 	active, err := s.store.Runtime(ctx, store.RuntimeActiveCredential, "")
 	if err != nil || active == "" {
@@ -631,9 +742,17 @@ func (s *Supervisor) releaseUnavailableSession(ctx context.Context) {
 	}
 	s.store.AddEvent(ctx, store.LevelInfo, "captive",
 		cred.Username+" "+reason+"; handing the session to the next account", id, "")
-	if err := s.ReleaseSession(ctx, id); err != nil {
+	if err := s.signOut(ctx, id); err != nil {
 		s.log.Warn("releasing an unavailable session",
 			"credential", cred.Username, "error", err)
+	}
+	// sign the next one in within the same cycle; the gap clients see is
+	// one login, not a probe interval plus a login
+	if s.attemptLogin(ctx).ok {
+		s.setCaptive(ctx, true, "")
+	} else {
+		s.setCaptive(ctx, false, "Captive session handed on, and no account could take it")
+		s.request(reasonRetry)
 	}
 }
 
@@ -654,17 +773,33 @@ func (s *Supervisor) confirmOnline(ctx context.Context) bool {
 	return false
 }
 
-// ensureTunnel brings up tunnelled egress, or fails open if it cannot.
+// ensureTunnel keeps new flows on the tunnel, or steers them direct when the
+// tunnel stops carrying traffic.
 func (s *Supervisor) ensureTunnel(ctx context.Context) {
+	// with no table yet, nothing is installed until the probe has spoken: a
+	// guess either way is wrong for someone, and guessing direct after an
+	// upgrade sends every flow the old table was tunnelling out raw
+	steering, installed := s.egress.Steering(ctx)
+	if installed {
+		var err error
+		if steering, err = s.ensureRuleset(ctx, steering); err != nil {
+			return
+		}
+	}
+
+	// the check endpoint rate-limits a datacentre address asked too often,
+	// so a healthy steering tunnel is only re-checked on its own interval
+	interval := s.cfg.Egress.Xray.CheckInterval.Or(30 * time.Second)
+	s.mu.RLock()
+	healthy := s.state.TunnelHealthy
+	s.mu.RUnlock()
+	if installed && steering && healthy && time.Since(s.lastTunnelProbe) < interval {
+		s.setEffectiveMode(ctx, string(egress.ModeTunnelled), true)
+		return
+	}
+
 	// Before probing, make sure there is something to probe. The check dials
-	// the tunnel's own inbound, so a stopped tunnel fails it every time — and
-	// the only code that starts the tunnel runs after the check passes. Left
-	// as it was, the first fail-open was permanent: the router would report
-	// "xray requested, native effective" for ever, with a healthy uplink and
-	// nothing obviously wrong.
-	//
-	// This is also the recovery path after a restart, since routerd stops the
-	// tunnel when it fails open and does not remember that it did.
+	// the tunnel's own inbound, so a stopped tunnel fails it every time.
 	if started, err := s.egress.EnsureTunnelRunning(ctx); err != nil {
 		s.log.Error("starting the tunnel", "error", err)
 		s.store.AddEvent(ctx, store.LevelError, "egress",
@@ -682,6 +817,8 @@ func (s *Supervisor) ensureTunnel(ctx context.Context) {
 
 	probe := s.egress.ProbeTunnel(ctx)
 	now := time.Now()
+	s.lastTunnelProbe = now
+	s.recordTunnelProbe(ctx, probe)
 
 	s.store.SetRuntime(ctx, RuntimeTunnelCheckAt, fmt.Sprint(now.Unix()))
 	s.store.SetRuntime(ctx, RuntimeTunnelEgress, probe.EgressIP)
@@ -703,43 +840,45 @@ func (s *Supervisor) ensureTunnel(ctx context.Context) {
 		s.store.Transition(ctx, RuntimeTunnelHealthy, "1",
 			store.LevelInfo, "egress", "Tunnel is healthy")
 
-		desired := s.egress.Digest(true)
-		if !s.egress.InterceptActive(ctx) || s.appliedDigest() != desired {
-			if err := s.egress.Apply(ctx, egress.ModeTunnelled); err != nil {
-				s.log.Error("enabling tunnelled egress", "error", err)
+		if !installed {
+			if _, err := s.ensureRuleset(ctx, true); err != nil {
+				return
+			}
+			s.recordSteer(ctx, true, "")
+		} else if !steering {
+			if err := s.egress.Steer(ctx, true); err != nil {
+				s.log.Error("steering new flows into the tunnel", "error", err)
 				s.store.AddEvent(ctx, store.LevelError, "egress",
-					"Could not enable tunnelled routing: "+err.Error(), 0, "")
-				s.failOpen(ctx, "could not enable interception")
+					"Could not steer new connections into the tunnel: "+err.Error(), 0, "")
 				return
 			}
 			s.store.AddEvent(ctx, store.LevelInfo, "egress",
-				"Transparent routing enabled", 0, "")
-			// The ruleset was replaced, which zeroes the per-device counters.
-			s.meter.Reset()
-			s.setAppliedDigest(desired)
+				"New connections go through the tunnel again", 0, "")
+			s.recordSteer(ctx, true, "")
 		}
 		s.setEffectiveMode(ctx, string(egress.ModeTunnelled), true)
 		return
 	}
 
 	// A check that answered through the tunnel without naming an address
-	// proves the tunnel is carrying traffic — see egress.Probe.Inconclusive.
+	// proves the tunnel is carrying traffic, see egress.Probe.Inconclusive.
 	// It leaves the egress address unconfirmed, so it cannot count as health
-	// either: the failure counter is left exactly where it was, and the next
-	// cycle decides. Counting it as a failure is what fails a working router
-	// open the moment its check endpoint starts rate-limiting.
+	// either: the failure counter is left exactly where it was.
+	if !installed {
+		if _, err := s.ensureRuleset(ctx, false); err != nil {
+			return
+		}
+	}
+
 	if probe.Inconclusive {
 		s.mu.Lock()
 		s.state.LastError = probe.Err.Error()
 		s.mu.Unlock()
 		s.log.Warn("tunnel check did not report an address; tunnel carried the "+
-			"request, so interception stays", "error", probe.Err)
+			"request, so steering stays", "error", probe.Err)
 		return
 	}
 
-	// A single failed probe is not enough: a transient packet loss on a
-	// campus link is common, and tearing down the tunnel on every blip would
-	// flap the whole network.
 	s.mu.Lock()
 	s.state.TunnelFailures++
 	failures := s.state.TunnelFailures
@@ -755,6 +894,9 @@ func (s *Supervisor) ensureTunnel(ctx context.Context) {
 	if failures < threshold {
 		s.log.Warn("tunnel probe failed",
 			"failures", failures, "threshold", threshold, "error", probe.Err)
+		// look again soon rather than at the next interval: a minute of a
+		// dead tunnel is a minute of dead new connections
+		s.lastTunnelProbe = time.Time{}
 		return
 	}
 
@@ -765,59 +907,92 @@ func (s *Supervisor) ensureTunnel(ctx context.Context) {
 	s.failOpen(ctx, detail)
 }
 
-// failOpen removes interception so clients reach the internet directly.
+// ensureRuleset installs the table when it is missing or stale, and reports
+// whether it is steering into the tunnel.
+//
+// A reload keeps whatever steering the kernel already has, so re-rendering
+// for a blocked device never flips the mode on the side. fresh says what to
+// steer when there was no table at all.
+func (s *Supervisor) ensureRuleset(ctx context.Context, fresh bool) (bool, error) {
+	steering, installed := s.egress.Steering(ctx)
+	desired := s.egress.Digest()
+	if installed && s.appliedDigest() == desired {
+		return steering, nil
+	}
+	if !installed {
+		steering = fresh
+	}
+	if err := s.egress.Install(ctx, steering); err != nil {
+		s.log.Error("installing the ruleset", "error", err)
+		s.store.AddEvent(ctx, store.LevelError, "egress",
+			"Could not install the packet filter: "+err.Error(), 0, "")
+		return steering, err
+	}
+	// A reload zeroes the per-device counters. The meter has to be told, or
+	// the next sample reads the reset as an enormous negative delta.
+	s.meter.Reset()
+	s.setAppliedDigest(desired)
+	return steering, nil
+}
+
+// failOpen steers new flows straight out the uplink.
 //
 // This is the single most important behaviour in the package. Whatever has
-// gone wrong, the outcome must be a working network: an unprotected client is
-// recoverable, a client with no connectivity at all cannot even be used to fix
-// the problem.
+// gone wrong with the tunnel, new connections must work. What it no longer
+// does is stop the tunnel or reload the table: flows already on the tunnel
+// stay there, and if the tunnel was fine after all (a check endpoint having a
+// bad minute) they never notice anything happened.
 func (s *Supervisor) failOpen(ctx context.Context, why string) {
-	if !s.egress.InterceptActive(ctx) {
+	steering, installed := s.egress.Steering(ctx)
+	if !installed || !steering {
 		s.setEffectiveMode(ctx, string(egress.ModeNative), false)
 		return
 	}
 
-	if err := s.egress.Apply(ctx, egress.ModeNative); err != nil {
+	if err := s.egress.Steer(ctx, false); err != nil {
 		// Even this failing is worth surfacing loudly: it means clients may
 		// be stranded, which is the one outcome the design exists to prevent.
 		s.log.Error("could not fail open", "error", err, "reason", why)
 		s.store.AddEvent(ctx, store.LevelError, "egress",
-			"Could not remove transparent routing: "+err.Error(), 0, "")
+			"Could not steer new connections direct: "+err.Error(), 0, "")
 		return
 	}
-	s.meter.Reset()
-	s.setAppliedDigest(s.egress.Digest(false))
+	s.recordSteer(ctx, false, why)
 
+	message := "New connections go direct: " + why
 	changed, _ := s.store.Transition(ctx, RuntimeTunnelHealthy, "0",
-		store.LevelWarning, "egress", "Failing open to direct routing: "+why)
+		store.LevelWarning, "egress", message)
 	if !changed {
-		s.store.AddEvent(ctx, store.LevelWarning, "egress",
-			"Failing open to direct routing: "+why, 0, "")
+		s.store.AddEvent(ctx, store.LevelWarning, "egress", message, 0, "")
 	}
 	s.setEffectiveMode(ctx, string(egress.ModeNative), false)
 }
 
 // applyNative puts the router into operator-selected native mode.
-//
-// Applied only when something differs. This runs on every cycle while native
-// mode is selected, and re-applying the ruleset replaces the table — which
-// zeroes the per-device counters, so an unconditional apply quietly discarded
-// a sample of every device's accounting every thirty seconds.
 func (s *Supervisor) applyNative(ctx context.Context, why string) {
-	desired := s.egress.Digest(false)
-	if s.appliedDigest() == desired && !s.egress.InterceptActive(ctx) {
-		s.setEffectiveMode(ctx, string(egress.ModeNative), false)
+	steering, err := s.ensureRuleset(ctx, false)
+	if err != nil {
+		return
+	}
+	s.mu.RLock()
+	settled := s.state.EffectiveMode == string(egress.ModeNative)
+	s.mu.RUnlock()
+	if !steering && settled {
 		return
 	}
 
-	if err := s.egress.Apply(ctx, egress.ModeNative); err != nil {
-		s.log.Error("applying native mode", "error", err)
-		s.store.AddEvent(ctx, store.LevelError, "egress",
-			"Could not apply native routing: "+err.Error(), 0, "")
-		return
+	if steering {
+		if err := s.egress.Steer(ctx, false); err != nil {
+			s.log.Error("applying native mode", "error", err)
+			s.store.AddEvent(ctx, store.LevelError, "egress",
+				"Could not apply native routing: "+err.Error(), 0, "")
+			return
+		}
 	}
-	s.meter.Reset()
-	s.setAppliedDigest(s.egress.Digest(false))
+	// the operator asked for no tunnel, so it goes, and flows on it with it
+	if err := s.egress.StopTunnel(ctx); err != nil {
+		s.log.Warn("stopping the tunnel for native mode", "error", err)
+	}
 	s.setEffectiveMode(ctx, string(egress.ModeNative), false)
 	s.store.Transition(ctx, RuntimeEffectiveMode, string(egress.ModeNative),
 		store.LevelInfo, "egress", "Native routing active: "+why)
@@ -827,22 +1002,13 @@ func (s *Supervisor) applyNative(ctx context.Context, why string) {
 // has changed, and does nothing at all otherwise.
 //
 // The comparison is the whole point. This is called from the one-second
-// sampling path, and ReapplyRuleset replaces the nftables table — which zeroes
-// every per-device counter. Applying unconditionally here would destroy the
-// accounting the allowance is computed from, once a second, forever.
-//
-// Two things move the set on their own: a device crossing its allowance, and
-// local midnight, when the day's usage rows stop matching and the set empties
-// itself.
+// sampling path, and ReapplyRuleset replaces the nftables table, which zeroes
+// every per-device counter.
 func (s *Supervisor) syncDenied(ctx context.Context) {
-	s.mu.RLock()
-	tunnelling := s.state.EffectiveMode == string(egress.ModeTunnelled)
-	applied := s.appliedRuleset
-	s.mu.RUnlock()
-
+	applied := s.appliedDigest()
 	// Empty means nothing has been applied yet, and the first health cycle
 	// will do it. Applying from here instead would race that cycle for no gain.
-	if applied == "" || s.egress.Digest(tunnelling) == applied {
+	if applied == "" || s.egress.Digest() == applied {
 		return
 	}
 	if err := s.ReapplyRuleset(ctx); err != nil {
@@ -850,31 +1016,15 @@ func (s *Supervisor) syncDenied(ctx context.Context) {
 	}
 }
 
-// ReapplyRuleset re-installs the packet filter in whatever mode is currently
-// effective.
-//
-// For changes that alter the ruleset without altering the mode: blocking a
-// device, and a device running out of allowance. It reads the effective mode
-// rather than the requested one, so re-applying while failed open does not
-// quietly drag the router back into tunnelling a tunnel that is still broken.
+// ReapplyRuleset re-installs the packet filter, keeping whatever steering the
+// kernel has.
 func (s *Supervisor) ReapplyRuleset(ctx context.Context) error {
-	s.mu.Lock()
-	tunnelling := s.state.EffectiveMode == string(egress.ModeTunnelled)
-	s.mu.Unlock()
-
-	mode := egress.ModeNative
-	if tunnelling {
-		mode = egress.ModeTunnelled
-	}
-	if err := s.egress.Apply(ctx, mode); err != nil {
+	steering, _ := s.egress.Steering(ctx)
+	if err := s.egress.Install(ctx, steering); err != nil {
 		return err
 	}
-
-	// Applying replaces the table, which zeroes the per-device counters. The
-	// meter has to be told, or the next sample reads the reset as an enormous
-	// negative delta.
 	s.meter.Reset()
-	s.setAppliedDigest(s.egress.Digest(tunnelling))
+	s.setAppliedDigest(s.egress.Digest())
 	return nil
 }
 
@@ -899,10 +1049,7 @@ func (s *Supervisor) SetMode(ctx context.Context, mode string, actor string) err
 	s.state.RequestedMode = mode
 	s.mu.Unlock()
 
-	select {
-	case s.trigger <- reasonModeSet:
-	default:
-	}
+	s.request(reasonModeSet)
 	return nil
 }
 
@@ -913,23 +1060,20 @@ func (s *Supervisor) RestartTunnel(ctx context.Context, actor string) error {
 		return errors.New("the tunnel is disabled in native mode")
 	}
 
-	// Interception comes down first: restarting the process underneath live
-	// interception strands every client for the duration.
+	// new flows go direct while the process is down; the ones on it are
+	// lost with it, which is what restarting means
 	s.failOpen(ctx, "restarting the tunnel")
-
-	if err := s.egress.Apply(ctx, egress.ModeTunnelled); err != nil {
-		return fmt.Errorf("restarting the tunnel: %w", err)
+	if err := s.egress.RestartTunnel(ctx); err != nil {
+		return err
 	}
 	s.store.AddEvent(ctx, store.LevelWarning, "admin", "Restarted the tunnel", 0, actor)
 
 	s.mu.Lock()
 	s.state.TunnelFailures = 0
 	s.mu.Unlock()
+	s.lastTunnelProbe = time.Time{}
 
-	select {
-	case s.trigger <- reasonManual:
-	default:
-	}
+	s.request(reasonManual)
 	return nil
 }
 
@@ -944,18 +1088,22 @@ func (s *Supervisor) requestedMode(ctx context.Context) string {
 	return mode
 }
 
-func (s *Supervisor) setCaptive(ctx context.Context, online bool) {
+func (s *Supervisor) setCaptive(ctx context.Context, online bool, message string) {
 	s.mu.Lock()
 	s.state.CaptiveOnline = online
 	s.state.CaptiveChecked = time.Now()
 	s.mu.Unlock()
 
-	value := "0"
-	level, message := store.LevelWarning, "Captive session expired"
+	value, level := "0", store.LevelWarning
+	if message == "" {
+		message = "Captive session expired"
+	}
 	if online {
 		value, level, message = "1", store.LevelInfo, "Captive session is online"
 	}
-	s.store.Transition(ctx, RuntimeCaptiveOnline, value, level, "captive", message)
+	if changed, _ := s.store.Transition(ctx, RuntimeCaptiveOnline, value, level, "captive", message); changed {
+		s.recordOutage(ctx, !online, "captive", message)
+	}
 }
 
 func (s *Supervisor) setEffectiveMode(ctx context.Context, mode string, intercepting bool) {
@@ -973,7 +1121,7 @@ func (s *Supervisor) setEffectiveMode(ctx context.Context, mode string, intercep
 }
 
 func (s *Supervisor) recordLinkDown(ctx context.Context) {
-	s.setCaptive(ctx, false)
+	s.setCaptive(ctx, false, "The uplink lost its address or route")
 	s.store.MarkWANUnavailable(ctx)
 	s.notify()
 }
